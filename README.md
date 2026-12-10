@@ -434,7 +434,8 @@ The DLSS upgrade remains in the game bin after removing the mod. To restore the 
 
 ## Credits
 
-
+Thanks to Atsuko for helping with many optimizations
+Thanks to Heurazy for the enemy physics combat.
 
 ## Development and license
 
