@@ -12,7 +12,7 @@ namespace BannerlordVR.VR.Physics
         // fights, motion controls as they are. It needs the panel's motion
         // controls (VrPhysicalCombat) on as well.
         public static readonly bool Configured = VrConfig.Bool("enemy_physics", true);
-        public static bool Active = VrConfig.Bool("enemy_physics_active", true);
+        public static bool Active = VrConfig.Bool("enemy_physics_active", false);
         public static bool Enabled => Configured && Active && VrPhysicalCombat.Enabled;
         public static readonly int Capacity = Math.Max(1, Math.Min(12, VrConfig.Int("enemy_physics_max_agents", 6)));
         public static readonly int ScanBudget = Math.Max(16, Math.Min(512, VrConfig.Int("enemy_physics_scan_budget", 128)));
@@ -41,6 +41,10 @@ namespace BannerlordVR.VR.Physics
         public static readonly float MaxForce = Read("enemy_physics_max_force", 350, 20, 800);
         public static readonly float BreakDistance = Read("enemy_physics_break_distance", 0.65f, 0.2f, 1.2f);
         public static readonly bool WeaponDamage = VrConfig.Bool("enemy_physics_weapon_damage", true);
+        // A swing's kill plays the vanilla death animation: no forced ragdoll,
+        // kill push or corpse kept physical (a rider's kill always does). The
+        // VR panel's box; 0: the swing's kill falls as a ragdoll.
+        public static bool SwingVanillaDeath = VrConfig.Bool("enemy_physics_swing_vanilla_death", true);
         public static readonly bool LivingRagdolls = VrConfig.Bool("enemy_physics_living_ragdoll", true);
         public static readonly bool ActiveBalance = VrConfig.Bool("enemy_physics_active_balance", false);
         // Blade & Sorcery creature drive: every ragdoll body pinned to the
@@ -96,6 +100,15 @@ namespace BannerlordVR.VR.Physics
         public static readonly bool SolidShields = VrConfig.Bool("enemy_physics_solid_shields", true);
         // Enemy blades stop the player's blade and parry by contact (B&S).
         public static readonly bool SolidWeapons = VrConfig.Bool("enemy_physics_solid_weapons", true);
+        // VR Settings box: the same solid enemy blades (BladeClash) with the
+        // physics box off - no ragdolls, stabs or damage of its own; the mod's
+        // own block decides the engine's hit.
+        public static bool WeaponBlocking = VrConfig.Bool("enemy_weapon_blocking", false);
+        public static bool Clash => Enabled ? SolidWeapons : Configured && WeaponBlocking && VrPhysicalCombat.Enabled;
+        // Arrows stuck in the player drawn on the body shown and pulled out by
+        // hand with the physics box off too (StuckMissiles; VrGrab's grip).
+        public static readonly bool PlayerArrows = VrConfig.Bool("player_arrows", true);
+        public static bool OwnArrows => Configured && PlayerArrows && !Enabled;
         // Enemy shield plates from the shield's own entity box, not VrBlade's fit.
         // Off: the weapon entity's box sat 0.93 m and 77 deg off the shield drawn.
         public static readonly bool EntityShieldPlates = VrConfig.Bool("enemy_physics_entity_shield_plates", false);

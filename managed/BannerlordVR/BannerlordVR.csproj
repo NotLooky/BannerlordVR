@@ -15,8 +15,8 @@
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <AutoGenerateBindingRedirects>false</AutoGenerateBindingRedirects>
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
-    <AssemblyVersion>0.2.7.0</AssemblyVersion>
-    <FileVersion>0.2.7.0</FileVersion>
+    <AssemblyVersion>0.3.5.0</AssemblyVersion>
+    <FileVersion>0.3.5.0</FileVersion>
     <Deterministic>true</Deterministic>
     <DebugType>portable</DebugType>
 
@@ -47,7 +47,18 @@
          today). Safe because 0Harmony is not strong-named, so the loader
          ignores the reference version entirely. -->
     <PackageReference Include="Lib.Harmony" Version="2.2.2" />
+
+    <!-- Compile-time only, ships nothing. BannedSymbols.txt lists the engine
+         accessors that index native memory unchecked (a bad index is a process
+         kill, not an exception); calling one directly is a build error - go
+         through NativeGuard's Safe* versions. -->
+    <PackageReference Include="Microsoft.CodeAnalysis.BannedApiAnalyzers" Version="3.3.4" PrivateAssets="all" />
+    <AdditionalFiles Include="BannedSymbols.txt" />
   </ItemGroup>
+
+  <PropertyGroup>
+    <WarningsAsErrors>$(WarningsAsErrors);RS0030</WarningsAsErrors>
+  </PropertyGroup>
 
   <PropertyGroup>
     <ShipHarmonyPrivately>false</ShipHarmonyPrivately>
@@ -83,8 +94,12 @@
 
     <!-- ViewModelCollection also lives in bin\ -->
     <GameReference Include="TaleWorlds.MountAndBlade.ViewModelCollection" />
+    <!-- The VR Settings window's dropdowns (SelectorVM) -->
+    <GameReference Include="TaleWorlds.Core.ViewModelCollection" />
     <!-- TEST 645: the pre-battle formation marker widget (DeployMarkerCullPatch) -->
     <GameReference Include="TaleWorlds.MountAndBlade.GauntletUI.Widgets" />
+    <!-- TEST 1470: Steam P2P for the co-op pose (VrCoopPose); only touched with Co-op loaded -->
+    <GameReference Include="Steamworks.NET" />
 
     <!-- The View layer lives in the Native MODULE folder, not bin\ -->
     <NativeModuleReference Include="TaleWorlds.MountAndBlade.View" />
@@ -130,7 +145,9 @@
       <DeployBin Include="$(OutputPath)BannerlordVR.pdb" Condition="Exists('$(OutputPath)BannerlordVR.pdb')" />
       <DeployBin Include="$(OutputPath)0Harmony.dll" Condition="'$(ShipHarmonyPrivately)' == 'true' And Exists('$(OutputPath)0Harmony.dll')" />
       <DeployNative Include="$(MSBuildThisFileDirectory)..\..\build\native\*.dll" />
-      <DeployModule Include="$(MSBuildThisFileDirectory)..\..\module\**\*" />
+      <!-- Not the default cfg: the writer below makes it, keeping the poses the mod saved
+           into the deployed one; copying the repo's over it first lost them (2026-11-24). -->
+      <DeployModule Include="$(MSBuildThisFileDirectory)..\..\module\**\*" Exclude="$(MSBuildThisFileDirectory)..\..\module\BannerlordVR.default.cfg" />
     </ItemGroup>
     <Copy SourceFiles="@(DeployBin)" DestinationFolder="$(ModuleDeployDir)\bin\Win64_Shipping_Client\" SkipUnchangedFiles="true" />
     <Copy SourceFiles="@(DeployNative)" DestinationFolder="$(ModuleDeployDir)\bin\Win64_Shipping_Client\" SkipUnchangedFiles="true" Condition="'@(DeployNative)' != ''" />

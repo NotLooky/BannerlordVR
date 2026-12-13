@@ -1,9 +1,13 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Text;
 using BannerlordVR.Interop;
 using TaleWorlds.Core;
 using TaleWorlds.Library;
 using TaleWorlds.MountAndBlade;
+using TaleWorlds.ObjectSystem;
 using TaleWorlds.InputSystem;
 using TaleWorlds.ScreenSystem;
 
@@ -79,8 +83,9 @@ namespace BannerlordVR.VR
             private set => VrInputManager.PanelOpen = value;
         }
 
-        /// <summary>Both triggers held this long opens or closes the panel.</summary>
-        private static readonly float HoldSeconds = VrConfig.Float("menu_hold_seconds", 2f);
+        /// <summary>Both sticks clicked in and held this long opens or closes the
+        /// panel (TEST 964).</summary>
+        private static readonly float HoldSeconds = VrConfig.Float("menu_hold_seconds", 1.5f);
         private static long _bothSince;
         private static bool _holdFired;
         private static bool _scrollLogged;
@@ -105,8 +110,13 @@ namespace BannerlordVR.VR
                 if (Input.IsKeyPressed(ToggleKey))
                     NativeMethods.bvr_overlay_toggle();
 
-                TriggerHold();
+                StickHold();
+
                 Open = NativeMethods.bvr_overlay_visible() != 0;
+
+                // TEST 1083: place by hand lives in the open panel (or settings window).
+                if (!Open && !VrOptionsScreen.IsOpen)
+                    VrHolsterView.CancelPlace();
                 if (!_cursorBroken)
                 {
                     try
@@ -148,6 +158,23 @@ namespace BannerlordVR.VR
         /// </summary>
         private static void Push()
         {
+            BvrOverlayState state = Snapshot();
+            NativeMethods.bvr_overlay_push(ref state);
+        }
+
+        /// <summary>The settings window (VrOptionsScreen) is a second panel: it edits
+        /// a copy of this and hands it back here, through the same apply-and-save
+        /// path as the in-headset panel, then pushes so native and the in-headset
+        /// panel see it too.</summary>
+        internal static void Edit(BvrOverlayState state)
+        {
+            Apply(state);
+            Push();
+        }
+
+        /// <summary>What Push sends: the game's truth, as the panel shows it.</summary>
+        internal static BvrOverlayState Snapshot()
+        {
             var state = new BvrOverlayState
             {
                 WorldScale = _worldScale,
@@ -156,7 +183,7 @@ namespace BannerlordVR.VR
                 StereoPending = VrRenderMode.ChangePending ? 1 : 0,
 
                 CalibState = (int)VrHandCalibration.State,
-                CalibHand = (int)VrHandCalibration.Editing,
+                CalibHand = (int)VrHandSlots.Side(VrHandCalibration.Editing),
                 CalibProgress = VrHandCalibration.Progress,
                 CalibSpread = VrHandCalibration.SpreadDegrees,
                 CalibHave = VrHandCalibration.HaveMask,
@@ -188,7 +215,9 @@ namespace BannerlordVR.VR
                 SharpenMode = _sharpenMode,
                 DlssPreset = _dlssPreset,
                 GripToggle = VrGrip.Toggle ? 1 : 0,
+                OriginalWeight = VrWeight.Original ? 1 : 0,
                 EnemyPhysics = Physics.VrEnemyPhysics.PanelState,
+                EnemySwingVanillaDeath = Physics.VrEnemyPhysics.SwingPanelState,
                 WristHudWidth = _wristWidth,
                 MapHandUiWidth = _mapHandWidth,
                 Vrs = _vrs,
@@ -201,12 +230,23 @@ namespace BannerlordVR.VR
 
                 HeadUp = VrCameraDriver.HeadOffsetUp,
                 HeadUpMounted = VrCameraDriver.HeadOffsetMountedUp,
+                HeadForwardMounted = VrCameraDriver.HeadOffsetMountedForward,
+                MountedCameraLimited = VrCameraDriver.MountedCameraLimited ? 1 : 0,
+                WorldCollision = VrWorldCollide.Enabled ? 1 : 0,
                 ArmScale = VrArmIk.ArmScale,
+                DynamicArmLength = VrArmIk.DynamicLength ? 1 : 0,
+                ImprovedArmIk = VrArmIk.ImprovedIk ? 1 : 0,
                 BodyWeight = VrHeadBody.WeightS,
+                ChestFollowsHead = VrHeadBody.ChestFollowsHead ? 1 : 0,
                 HudHitMarker = BannerlordVR.Patches.CrosshairPatch.HitMarker ? 1 : 0,
                 HudPrompts = VrHeadHud.Prompts ? 1 : 0,
+                BattleChat = Patches.BattleChatPatch.Show ? 1 : 0,
+                SolidLongShafts = VrBlade.SolidLongShafts ? 1 : 0,
+                CatchKeepsSpot = VrThrow.CatchKeepsSpot ? 1 : 0,
                 HandFingers = VrHandMesh.Enabled ? 1 : 0,
                 DpadThumbrest = VrGamepad.DpadThumbrest ? 1 : 0,
+                MiddleThumbrest = VrGamepad.MiddleThumbrest ? 1 : 0,
+                LeftHanded = VrHandSlots.PreferLeft ? 1 : 0,
                 UiWorldScaleBattle = VrUiSplit.BattleScale,
                 UiWorldScaleMap = VrUiSplit.MapScale,
                 OwnShieldBash = VrCollide.OwnShield ? 1 : 0,
@@ -245,14 +285,26 @@ namespace BannerlordVR.VR
             state.ToolStatus = _toolStatus;
             state.ToolProfile = VrSkinnedWeapon.Profile;
             Slots(ref state);
-            if (_toolMode == 0)
+            if (VrAmmoPose.ToolKind(_toolMode, _toolHand) is string ammoKind)
+            {
+                // TEST 1240: an arrow or bolt in this hand - it, or the hand holding it.
+                state.ToolLive = VrAmmoPose.ToolSnapshot(ammoKind, state.ToolValue, out string label);
+                state.ToolLabel = label;
+            }
+            else if (_toolMode == 0)
             {
                 state.ToolLive = VrSkinnedWeapon.ToolSnapshot(_toolHand, state.ToolValue, out string label);
                 state.ToolLabel = label;
             }
+            else if (_toolMode == 2)
+            {
+                // TEST 960: the hand's own pose while it holds a weapon.
+                state.ToolLive = VrSkinnedWeapon.HandToolSnapshot(_toolHand, state.ToolValue, out string label);
+                state.ToolLabel = label;
+            }
             else
             {
-                VrHandCalibration.Adjustment((HandRole)_toolHand, out Vec3 o, out Vec3 e);
+                VrHandCalibration.Adjustment(VrHandSlots.Side((HandRole)_toolHand), out Vec3 o, out Vec3 e);
                 state.ToolValue[0] = o.x;
                 state.ToolValue[1] = o.y;
                 state.ToolValue[2] = o.z;
@@ -265,7 +317,19 @@ namespace BannerlordVR.VR
                                   + (VrMotionHands.Enabled ? "." : " - motion controls are off, so it has no effect.");
             }
 
-            NativeMethods.bvr_overlay_push(ref state);
+            // TEST 1070: the Holsters tab, live - the picked slot's spot and pose.
+            state.HolsterClassic = VrHolsterView.Mode | (VrHolsterView.TwoSwordShoulder ? VrHolsterView.TwoSwordBit : 0)
+                                   | (VrHolsterView.HipOneEach ? VrHolsterView.HipOneBit : 0);
+            state.HolsterSlot = _holsterSlot;
+            state.HolsterValue = new float[6];
+            state.HolsterLive = VrHolsterView.ToolSnapshot(_holsterSlot, state.HolsterValue,
+                                                           out string holsterLabel, out int zone);
+            state.HolsterZone = zone;
+            state.HolsterLabel = holsterLabel;
+            state.HolsterStatus = _holsterStatus;
+            state.HideShoulders = VrBodyHide.HideShoulders ? 1 : 0;
+            state.FarWeaponLod0 = VrLodProbe.On ? 1 : 0;
+            return state;
         }
 
         /// <summary>
@@ -330,11 +394,46 @@ namespace BannerlordVR.VR
                 PushPendingIfChanged();
             }
 
+            MonitorView();
+
             if (NativeMethods.bvr_overlay_poll(out BvrOverlayState panel) != (int)BvrStatus.Ok)
                 return;
 
+            Apply(panel);
+        }
+
+        private static bool _monitorViewMissing;
+
+        /// <summary>TEST 1300: the in-headset panel's Monitor View lives in native; save
+        /// what it changed.</summary>
+        private static void MonitorView()
+        {
+            if (_monitorViewMissing)
+                return;
+            try
+            {
+                if (NativeMethods.bvr_poll_monitor_view(out int eye, out int aspect, out float zoom, out float smooth,
+                                                         out int screens) == 0)
+                    return;
+                VrConfig.Save("monitor_view_eye", eye.ToString(CultureInfo.InvariantCulture));
+                VrConfig.Save("monitor_view_aspect", aspect.ToString(CultureInfo.InvariantCulture));
+                VrConfig.Save("monitor_view_zoom", Format(zoom));
+                VrConfig.Save("monitor_view_smooth", Format(smooth));
+                VrConfig.Save("monitor_view_screens", screens != 0 ? "1" : "0");
+            }
+            catch (EntryPointNotFoundException)
+            {
+                _monitorViewMissing = true;
+            }
+        }
+
+        /// <summary>Applies and saves whatever differs between `panel` and the game -
+        /// the in-headset panel's poll, or the settings window's edit.</summary>
+        private static void Apply(BvrOverlayState panel)
+        {
             Calibrate((BvrCalibCommand)panel.CalibCommand, panel);
             Tool(panel);
+            HolsterTool(panel);
 
             if (panel.GripController != VrHandCalibration.Controller)
             {
@@ -362,6 +461,23 @@ namespace BannerlordVR.VR
                 VrConfig.Save("hands_only", handsOnly ? "1" : "0");
                 VrLog.Info("VR panel: hands-only is now " + (handsOnly ? "ON" : "off")
                            + ", saved. Only has an effect while the body is hidden.");
+            }
+
+            bool hideShoulders = panel.HideShoulders != 0;     // TEST 1090
+            if (hideShoulders != VrBodyHide.HideShoulders)
+            {
+                VrBodyHide.SetHideShoulders(hideShoulders);
+                VrConfig.Save("hide_shoulders", hideShoulders ? "1" : "0");
+                VrLog.Info("VR panel: shoulder pads, capes and scarves " + (hideShoulders ? "hidden (shadow kept)" : "shown")
+                           + ", saved.");
+            }
+
+            bool farWeaponLod0 = panel.FarWeaponLod0 != 0;     // TEST 1145
+            if (farWeaponLod0 != VrLodProbe.On)
+            {
+                VrLodProbe.Set(farWeaponLod0);
+                VrConfig.Save("far_weapon_lod0", farWeaponLod0 ? "1" : "0");
+                VrLog.Info("VR panel: far weapons full detail " + (farWeaponLod0 ? "ON" : "off") + ", saved.");
             }
 
             bool motionHands = panel.MotionHands != 0;
@@ -462,11 +578,30 @@ namespace BannerlordVR.VR
                 VrLog.Info("VR panel: sharpening " + Format(_sharpen) + ", saved.");
             }
             Physics.VrEnemyPhysics.FromPanel(panel.EnemyPhysics);
+            Physics.VrEnemyPhysics.SwingFromPanel(panel.EnemySwingVanillaDeath);
             if ((panel.GripToggle != 0) != VrGrip.Toggle)
             {
                 VrGrip.Toggle = panel.GripToggle != 0;
                 VrConfig.Save("grip_toggle", VrGrip.Toggle ? "1" : "0");
                 VrLog.Info("VR panel: toggle battle grips " + (VrGrip.Toggle ? "ON" : "off") + ", saved.");
+            }
+            if ((panel.OriginalWeight != 0) != VrWeight.Original)
+            {
+                VrWeight.SetOriginal(panel.OriginalWeight != 0);
+                VrConfig.Save("weight_original", VrWeight.Original ? "1" : "0");
+                VrLog.Info("VR panel: original weapon weight " + (VrWeight.Original ? "ON" : "off") + ", saved.");
+            }
+            if ((panel.MountedCameraLimited != 0) != VrCameraDriver.MountedCameraLimited)
+            {
+                VrCameraDriver.MountedCameraLimited = panel.MountedCameraLimited != 0;
+                VrConfig.Save("mounted_camera_limit_enabled", VrCameraDriver.MountedCameraLimited ? "1" : "0");
+                VrLog.Info("VR panel: mounted camera limit " + (VrCameraDriver.MountedCameraLimited ? "ON" : "off (public release movement)") + ", saved.");
+            }
+            if ((panel.WorldCollision != 0) != VrWorldCollide.Enabled)   // TEST 853
+            {
+                VrWorldCollide.Enabled = panel.WorldCollision != 0;
+                VrConfig.Save("world", VrWorldCollide.Enabled ? "1" : "0");
+                VrLog.Info("VR panel: solid world " + (VrWorldCollide.Enabled ? "ON" : "off") + ", saved.");
             }
             int sharpenMode = panel.SharpenMode == 1 ? 1 : 0;   // TEST 790
             if (sharpenMode != _sharpenMode)
@@ -565,16 +700,30 @@ namespace BannerlordVR.VR
                            + " m, forward " + Format(VrCameraDriver.HeadOffsetForward) + " m, saved.");
             }
 
-            // TEST 442: the saddle's own height.
-            if (Math.Abs(panel.HeadUpMounted - VrCameraDriver.HeadOffsetMountedUp) > 1e-4f)
+            // The saddle's independent camera placement.
+            if (Math.Abs(panel.HeadUpMounted - VrCameraDriver.HeadOffsetMountedUp) > 1e-4f
+                || Math.Abs(panel.HeadForwardMounted - VrCameraDriver.HeadOffsetMountedForward) > 1e-4f)
             {
                 VrCameraDriver.HeadOffsetMountedUp = VrCameraDriver.ClampOffset(panel.HeadUpMounted);
+                VrCameraDriver.HeadOffsetMountedForward = VrCameraDriver.ClampOffset(panel.HeadForwardMounted);
                 VrConfig.Save("head_offset_mounted_up_m", Format(VrCameraDriver.HeadOffsetMountedUp));
+                VrConfig.Save("head_offset_mounted_forward_m", Format(VrCameraDriver.HeadOffsetMountedForward));
                 VrLog.Info("VR panel: head camera on a mount up "
-                           + Format(VrCameraDriver.HeadOffsetMountedUp) + " m, saved.");
+                           + Format(VrCameraDriver.HeadOffsetMountedUp) + " m, forward "
+                           + Format(VrCameraDriver.HeadOffsetMountedForward) + " m, saved.");
             }
 
             // TEST 450: the arms' length.
+            if ((panel.ImprovedArmIk != 0) != VrArmIk.ImprovedIk)
+            {
+                VrArmIk.ImprovedIk = panel.ImprovedArmIk != 0;
+                VrConfig.Save("arm_ik_improved", VrArmIk.ImprovedIk ? "1" : "0");
+            }
+            if ((panel.DynamicArmLength != 0) != VrArmIk.DynamicLength)
+            {
+                VrArmIk.DynamicLength = panel.DynamicArmLength != 0;
+                VrConfig.Save("arm_length_dynamic", VrArmIk.DynamicLength ? "1" : "0");
+            }
             if (Math.Abs(panel.ArmScale - VrArmIk.ArmScale) > 1e-4f)
             {
                 VrArmIk.ArmScale = panel.ArmScale;
@@ -589,6 +738,11 @@ namespace BannerlordVR.VR
                 VrConfig.Save("body_weight_s", Format(VrHeadBody.WeightS));
                 VrLog.Info("VR panel: upper body weight " + Format(VrHeadBody.WeightS) + " s, saved.");
             }
+            if ((panel.ChestFollowsHead != 0) != VrHeadBody.ChestFollowsHead)
+            {
+                VrHeadBody.ChestFollowsHead = panel.ChestFollowsHead != 0;
+                VrConfig.Save("chest_follow_head", VrHeadBody.ChestFollowsHead ? "1" : "0");
+            }
 
             // TEST 462: the hit marker and the pickup prompt.
             bool hitMarker = panel.HudHitMarker != 0;
@@ -597,6 +751,30 @@ namespace BannerlordVR.VR
                 BannerlordVR.Patches.CrosshairPatch.HitMarker = hitMarker;
                 VrConfig.Save("hud_hit_marker", hitMarker ? "1" : "0");
                 VrLog.Info("VR panel: hit marker " + (hitMarker ? "ON" : "off") + ", saved.");
+            }
+
+            bool shafts = panel.SolidLongShafts != 0;   // TEST 1038
+            if (shafts != VrBlade.SolidLongShafts)
+            {
+                VrBlade.SolidLongShafts = shafts;
+                VrConfig.Save("handle_body_two_handed", shafts ? "1" : "0");
+                VrLog.Info("VR panel: solid shafts on two-handed weapons " + (shafts ? "ON" : "off") + ", saved.");
+            }
+
+            bool catchSpot = panel.CatchKeepsSpot != 0;   // TEST 1052
+            if (catchSpot != VrThrow.CatchKeepsSpot)
+            {
+                VrThrow.CatchKeepsSpot = catchSpot;
+                VrConfig.Save("catch_keep_spot", catchSpot ? "1" : "0");
+                VrLog.Info("VR panel: catch keeps the hand's spot " + (catchSpot ? "ON" : "off") + ", saved.");
+            }
+
+            bool battleChat = panel.BattleChat != 0;
+            if (battleChat != Patches.BattleChatPatch.Show)
+            {
+                Patches.BattleChatPatch.Show = battleChat;
+                VrConfig.Save("battle_chat", battleChat ? "1" : "0");
+                VrLog.Info("VR panel: chat in battles " + (battleChat ? "ON" : "off") + ", saved.");
             }
 
             bool prompts = panel.HudPrompts != 0;
@@ -622,6 +800,18 @@ namespace BannerlordVR.VR
                 VrConfig.Save("dpad_thumbrest", thumbrest ? "1" : "0");
                 VrLog.Info("VR panel: D-pad on left thumbrest + right stick " + (thumbrest ? "ON" : "off") + ", saved.");
             }
+
+            // TEST 1005: the right thumbrest as the middle mouse button.
+            bool middle = panel.MiddleThumbrest != 0;
+            if (middle != VrGamepad.MiddleThumbrest)
+            {
+                VrGamepad.MiddleThumbrest = middle;
+                VrConfig.Save("middle_thumbrest", middle ? "1" : "0");
+                VrLog.Info("VR panel: middle mouse on the right thumbrest " + (middle ? "ON" : "off") + ", saved.");
+            }
+
+            if ((panel.LeftHanded != 0) != VrHandSlots.PreferLeft)
+                VrHandSlots.SetPreferLeft(panel.LeftHanded != 0);
 
             // TEST 645: shield bashing (TEST 642).
             bool bash = panel.OwnShieldBash != 0;
@@ -831,11 +1021,11 @@ namespace BannerlordVR.VR
                     break;
 
                 case BvrCalibCommand.SelectMain:
-                    VrHandCalibration.Select(HandRole.Main);
+                    VrHandCalibration.Select(VrHandSlots.Side(HandRole.Main));
                     break;
 
                 case BvrCalibCommand.SelectOff:
-                    VrHandCalibration.Select(HandRole.Off);
+                    VrHandCalibration.Select(VrHandSlots.Side(HandRole.Off));
                     break;
 
                 default:
@@ -868,20 +1058,28 @@ namespace BannerlordVR.VR
             if (panel.ToolProfile != VrSkinnedWeapon.Profile)
             {
                 VrSkinnedWeapon.SetProfile(panel.ToolProfile);
-                status = "Now using " + (VrSkinnedWeapon.Profile == 0 ? "Original" : "Profile " + VrSkinnedWeapon.Profile) + ".";
+                status = "Now using " + VrSkinnedWeapon.ProfileLabel(VrSkinnedWeapon.Profile) + ".";
             }
 
             if (command >= BvrToolCommand.Equip0 && command <= BvrToolCommand.Sheathe)
             {
                 status = Equip(command);
             }
+            else if (command != BvrToolCommand.None && VrAmmoPose.ToolKind(_toolMode, _toolHand) is string ammoKind)
+            {
+                status = VrAmmoPose.ToolCommand(ammoKind, command, v);    // TEST 1240/1250b
+            }
             else if (command != BvrToolCommand.None && _toolMode == 0)
             {
                 status = VrSkinnedWeapon.ToolCommand(_toolHand, command, v);
             }
+            else if (command != BvrToolCommand.None && _toolMode == 2)
+            {
+                status = VrSkinnedWeapon.HandToolCommand(_toolHand, command, v);
+            }
             else if (command != BvrToolCommand.None)
             {
-                var role = (HandRole)_toolHand;
+                var role = VrHandSlots.Side((HandRole)_toolHand);
                 switch (command)
                 {
                     case BvrToolCommand.Adjust:
@@ -909,12 +1107,67 @@ namespace BannerlordVR.VR
             if (status != null)
                 _toolStatus = status;
 
-            int mode = panel.ToolMode == 1 ? 1 : 0;
+            int mode = panel.ToolMode == 1 || panel.ToolMode == 2 ? panel.ToolMode : 0;
             int hand = panel.ToolHand == 1 ? 1 : 0;
             if (mode != _toolMode || hand != _toolHand)
                 _toolStatus = string.Empty;
             _toolMode = mode;
             _toolHand = hand;
+        }
+
+        // TEST 1070: the Holsters tab's slot (the panel's, echoed back) and the last
+        // thing a button did.
+        private static int _holsterSlot;
+        private static string _holsterStatus = string.Empty;
+
+        /// <summary>The holster mode, then a command for the slot it was clicked
+        /// under, then the slot follows the panel.</summary>
+        private static void HolsterTool(BvrOverlayState panel)
+        {
+            // TEST 1108: HolsterClassic carries the mode (0 ours, 1 classic, 2 the game's spots).
+            int mode = panel.HolsterClassic & 0xFF;
+            bool twoSword = (panel.HolsterClassic & VrHolsterView.TwoSwordBit) != 0;   // TEST 1135
+            if (twoSword != VrHolsterView.TwoSwordShoulder)
+            {
+                VrHolsterView.SetTwoSwordShoulder(twoSword);
+                VrConfig.Save("holster_twohanded_sword_shoulder", twoSword ? "1" : "0");
+                VrLog.Info("VR panel: two-handed swords " + (twoSword ? "on the shoulders" : "where the game hangs them") + ", saved.");
+            }
+            bool hipOne = (panel.HolsterClassic & VrHolsterView.HipOneBit) != 0;
+            if (hipOne != VrHolsterView.HipOneEach)
+            {
+                VrHolsterView.SetHipOneEach(hipOne);
+                VrConfig.Save("holster_hip_one_each", hipOne ? "1" : "0");
+                VrLog.Info("VR panel: hips take " + (hipOne ? "one weapon each, more go to the shoulders" : "more weapons, further out") + ", saved.");
+            }
+            if (mode == VrHolsterView.ModeOurs)
+                mode = VrHolsterView.ModeGame;      // hidden since 2026-11-09
+            if (mode != VrHolsterView.Mode && mode >= 0 && mode <= 2)
+            {
+                VrHolsterView.SetMode(mode);
+                VrConfig.Save("holster_mode", mode.ToString(CultureInfo.InvariantCulture));
+                VrConfig.Save("holster_classic", mode == VrHolsterView.ModeClassic ? "1" : "0");
+                _holsterStatus = mode == VrHolsterView.ModeClassic ? "Classic holsters: where the game hangs them, as in v0.2.7."
+                               : "Original: every weapon where the game hangs it; your spots and poses still apply.";
+                VrLog.Info("VR panel: holster mode " + mode + " (0 ours, 1 classic, 2 the game's spots), saved.");
+            }
+
+            // TEST 1083: the slot first - picking a weapon sends its Place with it.
+            int slot = panel.HolsterSlot >= 0 && panel.HolsterSlot < 4 ? panel.HolsterSlot : 0;
+            if (slot != _holsterSlot)
+            {
+                _holsterStatus = string.Empty;
+                VrHolsterView.CancelPlace();   // armed for the old pick; a Place sent with this pick re-arms below
+            }
+            _holsterSlot = slot;
+
+            string status = VrHolsterView.ToolCommand(_holsterSlot, (BvrHolsterCommand)panel.HolsterCommand,
+                                                      panel.HolsterValue ?? new float[6]);
+            if (status != null)
+                _holsterStatus = status;
+            status = VrHolsterView.TakePlaceNote();
+            if (status != null)
+                _holsterStatus = status;
         }
 
         /// <summary>TEST 751: the player's four weapon slots and which one the main
@@ -1015,19 +1268,20 @@ namespace BannerlordVR.VR
         private static bool _cursorBroken;
         private static ScreenBase _cursorScreen;
 
-        /// <summary>Both triggers held for HoldSeconds toggles the panel, once per
-        /// hold - they have to be let go before it can fire again.</summary>
-        private static void TriggerHold()
+        /// <summary>TEST 964: both sticks clicked in for HoldSeconds toggles the
+        /// panel, once per hold - they have to be let go before it can fire again.
+        /// It was both triggers, which are a grab, a held weapon or a crossbow in
+        /// two hands, so only empty hands could open it; the sticks are free in
+        /// any hold. VrGamepad keeps the chord from the game and the recentre.</summary>
+        private static void StickHold()
         {
             if (HoldSeconds <= 0f
                 || NativeMethods.bvr_get_input_state(out BvrInputState input) != (int)BvrStatus.Ok)
                 return;
 
-            // TEST 370b: under grip_hold both grips are also a sword and a shield,
-            // or a crossbow held in two hands - only empty hands open the panel.
+            const int click = (int)BvrButton.ThumbClick;
             bool both = input.Left.IsActive != 0 && input.Right.IsActive != 0
-                        && input.Left.Trigger >= 0.7f && input.Right.Trigger >= 0.7f
-                        && !VrGrab.Holding(VrHand.Left) && !VrGrab.Holding(VrHand.Right);
+                        && (input.Left.Buttons & click) != 0 && (input.Right.Buttons & click) != 0;
             if (!both)
             {
                 _bothSince = 0L;
@@ -1046,7 +1300,7 @@ namespace BannerlordVR.VR
             NativeMethods.bvr_overlay_toggle();
             NativeMethods.bvr_trigger_haptic((int)VrHand.Left, 0.5f, 0.08f);
             NativeMethods.bvr_trigger_haptic((int)VrHand.Right, 0.5f, 0.08f);
-            VrLog.Info("VR panel: both triggers held " + Format(HoldSeconds) + " s - toggled.");
+            VrLog.Info("VR panel: both sticks held in " + Format(HoldSeconds) + " s - toggled.");
         }
 
         /// <summary>The mouse wheel, handed to the panel. The engine's delta may

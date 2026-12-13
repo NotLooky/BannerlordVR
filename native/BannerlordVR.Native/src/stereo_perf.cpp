@@ -939,14 +939,84 @@ void describe_addr(uintptr_t a, char* out, size_t n)
 Hit g_hitRip[kHitSlots];
 Hit g_hitEngine[kHitSlots];
 Hit g_hitOurs[kHitSlots];
+Hit g_hitOursIncl[kHitSlots];   /* TEST 1273: every frame of ours on the unwound stack */
 
-void report_list(const char* title, const Hit* table, uint64_t samples, bool round)
+/* TEST 1273: a real unwind (RtlVirtualUnwind) instead of the stack scan, which
+   counted stale slots and pointers to our globals as callers. It runs AFTER the
+   thread is resumed, on the copy of its stack: c's Rsp is rebased into the copy,
+   and so is any non-volatile register that points into the copied range (a frame
+   register). Plain C so __try can guard it - a torn stack can make it read
+   garbage, which must cost one sample, never the game. Returns frames written,
+   frames[0] = the instruction pointer. */
+int unwind_copy(const CONTEXT& c, const uint8_t* copy, SIZE_T got, uintptr_t* frames, int max)
 {
-    Hit top[10];
-    hit_top(table, top, 10);
-    char line[1400] = {};
+    int n = 0;
+    frames[n++] = static_cast<uintptr_t>(c.Rip);
+    __try
+    {
+        const DWORD64 lo = c.Rsp, hi = c.Rsp + got;
+        const DWORD64 clo = reinterpret_cast<DWORD64>(copy), chi = clo + got;
+        const DWORD64 delta = clo - lo;
+        CONTEXT u = c;
+        DWORD64* regs[] = { &u.Rbx, &u.Rbp, &u.Rsi, &u.Rdi, &u.R12, &u.R13, &u.R14, &u.R15 };
+        u.Rsp += delta;
+        for (DWORD64* r : regs)
+            if (*r >= lo && *r < hi) *r += delta;
+        while (n < max)
+        {
+            DWORD64 imageBase = 0;
+            PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(u.Rip, &imageBase, nullptr);
+            if (f != nullptr)
+            {
+                PVOID handlerData = nullptr;
+                DWORD64 establisher = 0;
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, u.Rip, f, &u, &handlerData,
+                                 &establisher, nullptr);
+            }
+            else
+            {
+                if (u.Rsp < clo || u.Rsp + 8 > chi)
+                    break;
+                u.Rip = *reinterpret_cast<const DWORD64*>(u.Rsp);    /* leaf */
+                u.Rsp += 8;
+            }
+            if (u.Rip == 0 || u.Rsp < clo || u.Rsp >= chi)
+                break;
+            for (DWORD64* r : regs)
+                if (*r >= lo && *r < hi) *r += delta;
+            frames[n++] = static_cast<uintptr_t>(u.Rip);
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+    return n;
+}
+
+/* The thread's stack base from its TEB (NT_TIB.StackBase), so the copy covers
+   the whole live stack rather than a fixed 8 KB. */
+uintptr_t stack_base_of(HANDLE th)
+{
+    struct { LONG exitStatus; PVOID teb; void* cid[2]; ULONG_PTR affinity; LONG prio, basePrio; } tbi = {};
+    static const PFN_NtQueryInformationThread query =
+        reinterpret_cast<PFN_NtQueryInformationThread>(
+            GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread"));
+    if (query == nullptr || query(th, 0 /* ThreadBasicInformation */, &tbi, sizeof(tbi), nullptr) < 0 ||
+        tbi.teb == nullptr)
+        return 0;
+    return reinterpret_cast<const NT_TIB*>(tbi.teb)->StackBase != nullptr
+               ? reinterpret_cast<uintptr_t>(reinterpret_cast<const NT_TIB*>(tbi.teb)->StackBase)
+               : 0;
+}
+
+void report_list(const char* title, const Hit* table, uint64_t samples, bool round, int k = 10)
+{
+    Hit top[64];
+    if (k > 64) k = 64;
+    hit_top(table, top, k);
+    char line[6400] = {};
     size_t used = 0;
-    for (int i = 0; i < 10 && top[i].n > 0; ++i)
+    for (int i = 0; i < k && top[i].n > 0; ++i)
     {
         char a[96];
         describe_addr(top[i].key, a, sizeof(a));
@@ -997,7 +1067,10 @@ DWORD WINAPI profiler_main(LPVOID)
     uint64_t samples = 0, ours = 0, engineOnStack = 0;
     uint64_t byMod[kMods + 1] = {};
     int64_t lastReport = qpc();
-    std::vector<uint8_t> stack(8192);
+    std::vector<uint8_t> stack(64 * 1024);
+    uintptr_t stackBase = 0;
+    constexpr int kFrames = 48;
+    uintptr_t frames[kFrames];
 
     double duty = duty_now();
 
@@ -1018,10 +1091,11 @@ DWORD WINAPI profiler_main(LPVOID)
             tid = th ? want : 0;
             if (!th)
                 return false;
+            stackBase = stack_base_of(th);
         }
 
         CONTEXT c = {};
-        c.ContextFlags = CONTEXT_CONTROL;
+        c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
         SIZE_T got = 0;
         bool ok = false;
         if (SuspendThread(th) != static_cast<DWORD>(-1))
@@ -1029,8 +1103,11 @@ DWORD WINAPI profiler_main(LPVOID)
             if (GetThreadContext(th, &c))
             {
                 ok = true;
+                SIZE_T len = stack.size();
+                if (stackBase > c.Rsp && stackBase - c.Rsp < len)
+                    len = stackBase - c.Rsp;
                 ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(c.Rsp),
-                                  stack.data(), stack.size(), &got);
+                                  stack.data(), len, &got);
             }
             ResumeThread(th);
         }
@@ -1043,20 +1120,22 @@ DWORD WINAPI profiler_main(LPVOID)
         ++byMod[m < 0 ? kMods : m];
         hit_add(g_hitRip, rip & ~static_cast<uintptr_t>(0x3F));
 
-        bool sawOurs = (m == g_modOurs && m >= 0);
-        bool sawEngine = (m == g_modEngine && m >= 0);
-        uintptr_t firstEngine = sawEngine ? rip : 0;
-        uintptr_t firstOurs = sawOurs ? rip : 0;
-        const size_t words = got / sizeof(uintptr_t);
-        const uintptr_t* q = reinterpret_cast<const uintptr_t*>(stack.data());
-        for (size_t i = 0; i < words && (!firstEngine || !firstOurs); ++i)
+        /* TEST 1273: the unwound frames, not a scan of every stack word. */
+        const int nf = unwind_copy(c, stack.data(), got, frames, kFrames);
+        bool sawOurs = false, sawEngine = false;
+        uintptr_t firstEngine = 0, firstOurs = 0;
+        for (int i = 0; i < nf; ++i)
         {
-            const uintptr_t v = q[i];
-            if (g_modOurs >= 0 && !firstOurs && v >= g_mods[g_modOurs].base &&
-                v < g_mods[g_modOurs].end)
+            const uintptr_t v = frames[i];
+            if (g_modOurs >= 0 && v >= g_mods[g_modOurs].base && v < g_mods[g_modOurs].end)
             {
-                firstOurs = v;
+                if (!firstOurs) firstOurs = v;
                 sawOurs = true;
+                bool dup = false;              /* each call site once per sample */
+                for (int j = 0; j < i && !dup; ++j)
+                    dup = frames[j] == v;
+                if (!dup)
+                    hit_add(g_hitOursIncl, v);
             }
             if (g_modEngine >= 0 && !firstEngine && v >= g_mods[g_modEngine].base &&
                 v < g_mods[g_modEngine].end)
@@ -1104,6 +1183,7 @@ DWORD WINAPI profiler_main(LPVOID)
             memset(g_hitRip, 0, sizeof(g_hitRip));
             memset(g_hitEngine, 0, sizeof(g_hitEngine));
             memset(g_hitOurs, 0, sizeof(g_hitOurs));
+            memset(g_hitOursIncl, 0, sizeof(g_hitOursIncl));
             Sleep(200);
             lastReport = qpc();
             continue;
@@ -1144,18 +1224,51 @@ DWORD WINAPI profiler_main(LPVOID)
                  100.0 * engineOnStack / static_cast<double>(samples));
         report_list("hottest instruction pointers (64-byte buckets)", g_hitRip, samples, true);
         report_list("nearest TaleWorlds.Native caller", g_hitEngine, samples, false);
-        report_list("nearest BannerlordVR.Native caller", g_hitOurs, samples, false);
+        report_list("nearest BannerlordVR.Native caller", g_hitOurs, samples, false, 24);
+        report_list("BannerlordVR.Native call sites anywhere on the stack (TEST 1273)",
+                    g_hitOursIncl, samples, false, 64);
 
         samples = ours = engineOnStack = 0;
         memset(byMod, 0, sizeof(byMod));
         memset(g_hitRip, 0, sizeof(g_hitRip));
         memset(g_hitEngine, 0, sizeof(g_hitEngine));
         memset(g_hitOurs, 0, sizeof(g_hitOurs));
+        memset(g_hitOursIncl, 0, sizeof(g_hitOursIncl));
         refresh_modules();
     }
 }
 
 } // namespace
+
+/* TEST 1390: one suspend-and-unwind of another thread, for the stall watchdog -
+   the profiler's sample, once. Suspended only for GetThreadContext and the stack
+   copy (no heap, no locks); the unwind runs after it is resumed. */
+int stereo_perf_unwind_thread(DWORD tid, uintptr_t* frames, int max)
+{
+    static std::vector<uint8_t> stack(64 * 1024);   /* the watchdog thread only */
+    HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, tid);
+    if (th == nullptr)
+        return 0;
+    const uintptr_t base = stack_base_of(th);
+    CONTEXT c = {};
+    c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+    SIZE_T got = 0;
+    bool ok = false;
+    if (SuspendThread(th) != static_cast<DWORD>(-1))
+    {
+        if (GetThreadContext(th, &c))
+        {
+            ok = true;
+            SIZE_T len = stack.size();
+            if (base > c.Rsp && base - c.Rsp < len)
+                len = base - c.Rsp;
+            ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(c.Rsp), stack.data(), len, &got);
+        }
+        ResumeThread(th);
+    }
+    CloseHandle(th);
+    return ok ? unwind_copy(c, stack.data(), got, frames, max) : 0;
+}
 
 void stereo_perf_tick_begin(ID3D11DeviceContext* ctx)
 {
@@ -1414,6 +1527,7 @@ void stereo_perf_report(double decideMsPerFrame, double issueMsPerFrame, uint64_
              tick, present, g_maxPresent, decideMsPerFrame, issueMsPerFrame, mapMs, maps,
              gpuEngine, g_maxGpuEngine, gpuTick, static_cast<unsigned long long>(g_nGpu),
              usedGb, budgetGb, static_cast<unsigned long long>(twinBytes >> 20), threads);
+    stereo_view_probe_window();
 
     {
         const uint64_t cpuN = g_ngxCpuCount.exchange(0, std::memory_order_relaxed);
@@ -1441,6 +1555,51 @@ void stereo_perf_report(double decideMsPerFrame, double issueMsPerFrame, uint64_
                  "alone can halve the frame rate.", usedGb, budgetGb);
 
     reset_window();
+}
+
+/* TEST 1501: VRAM for the crash lines. Sampled on the render thread every 250 ms
+   (a DXGI query, microseconds); the crash paths only read these. Peak = highest
+   use seen this run, with the budget at that moment. */
+namespace {
+std::atomic<uint32_t> g_vramUsedMb{ 0 }, g_vramBudgetMb{ 0 }, g_vramPeakMb{ 0 }, g_vramPeakBudgetMb{ 0 };
+}
+
+void stereo_perf_vram_sample()
+{
+    static uint64_t next = 0;
+    const uint64_t now = GetTickCount64();
+    if (now < next)
+        return;
+    next = now + 250;
+    IDXGIAdapter3* a = adapter3();
+    DXGI_QUERY_VIDEO_MEMORY_INFO info = {};
+    if (a == nullptr || FAILED(a->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
+        return;
+    const uint32_t used = static_cast<uint32_t>(info.CurrentUsage >> 20);
+    const uint32_t budget = static_cast<uint32_t>(info.Budget >> 20);
+    g_vramUsedMb.store(used, std::memory_order_relaxed);
+    g_vramBudgetMb.store(budget, std::memory_order_relaxed);
+    if (used > g_vramPeakMb.load(std::memory_order_relaxed))
+    {
+        g_vramPeakMb.store(used, std::memory_order_relaxed);
+        g_vramPeakBudgetMb.store(budget, std::memory_order_relaxed);
+    }
+}
+
+void stereo_perf_vram_describe(char* out, size_t n)
+{
+    const uint32_t used = g_vramUsedMb.load(std::memory_order_relaxed);
+    const uint32_t budget = g_vramBudgetMb.load(std::memory_order_relaxed);
+    if (budget == 0)
+    {
+        _snprintf_s(out, n, _TRUNCATE, "VRAM: not sampled yet");
+        return;
+    }
+    const uint32_t peak = g_vramPeakMb.load(std::memory_order_relaxed);
+    const uint32_t peakBudget = g_vramPeakBudgetMb.load(std::memory_order_relaxed);
+    _snprintf_s(out, n, _TRUNCATE, "VRAM %u of %u MB budget in use%s (peak this run %u of %u MB%s)",
+                used, budget, used > budget ? " - OVER BUDGET, paging" : "",
+                peak, peakBudget, peak > peakBudget ? ", over" : "");
 }
 
 } // namespace bvr

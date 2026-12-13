@@ -30,6 +30,7 @@ module\                         SubModule.xml, deployed verbatim
 tests\BannerlordVR.MathTests\   console app, exit 0/1 - coordinate maths
 tools\deploy.ps1                stages artifacts, purges anything else from the module
 tools\package-release.ps1       builds the release zip
+config\BannerlordVR.cfg         the research journal; NOT what ships (see below)
 build\                          staging output (gitignored)
 ```
 
@@ -86,8 +87,8 @@ throwing once per frame.
 
 `BannerlordVR.Native.log` prints it on every launch:
 
-- `0.2.6-openxr` — the real build.
-- `0.2.6-stub` — OpenXR was compiled out. It loads fine and then reports
+- `0.2.7-openxr` — the real build.
+- `0.2.7-stub` — OpenXR was compiled out. It loads fine and then reports
   `bvr_init failed: NoRuntime`, which is indistinguishable from a missing
   headset or a broken runtime, so it will send you debugging the wrong machine.
   Cause is a configure without `BVR_ENABLE_OPENXR`. CMake defaults it from
@@ -164,8 +165,14 @@ what a bare fault offset can never tell you.
 
 ## Where the knowledge lives
 
-Not in `docs/`. The comments next to the code, and the built-in defaults in
-the source, which are the tested configuration.
+Not in `docs/`. The two places that are kept current are:
+
+- **`config/BannerlordVR.cfg`** — a research journal as much as a config file.
+  Every experiment is recorded next to the key it set, with its result. It is
+  *not* what ships to users, and nothing derived from it ships either - the
+  built-in defaults in the source are the tested configuration.
+- **The commit messages.** They are written to be read later and carry the
+  reasoning that never made it into a comment.
 
 ## Cutting a release
 

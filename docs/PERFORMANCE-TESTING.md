@@ -1,4 +1,241 @@
-# Performance candidate, 2026-10-14
+# Performance investigation, 2026-10-14 through 2026-10-18
+
+## October 18: GPU timeline capture prepared; elevation required
+
+Windows Performance Recorder is installed (10.0.26100). A bounded start attempt
+in this non-elevated session failed with `0xc5585011`, "Failed to enable the
+policy to profile system performance." No recording was left running. The
+installed NVIDIA FrameView PresentMon executable also exited with code 1 and
+no CSV or explanation; its live capture path has not been established.
+
+`tools/capture-gpu-timeline.ps1` now provides a 45-second positioning delay,
+followed by a 15-second WPR capture. Run `build/CAPTURE-GPU-TIMELINE.cmd` as
+administrator after loading the tavern at the existing settings. Hold the NPC
+view until the console says capture finished; leave the console open meanwhile.
+Results go into a new `build/gpu-timeline-<timestamp>` directory. No DLL, save,
+game setting, driver setting or service configuration is changed.
+
+The custom profile records GPU scheduling, D3D11/DXGI events and CPU scheduling,
+with 64 MiB of system buffers and 256 MiB of graphics buffers. This is a circular
+memory capture; trace overhead can exceed the buffer allocation, and a busy
+trace can overwrite early events. Check lost-event counts and usable time span
+before interpreting results. It is intended to reveal queue waits, GPU work
+and competition from other processes, not identify isolated shader costs by
+itself. Its format follows Microsoft's
+[WPR profile definitions](https://learn.microsoft.com/en-us/windows-hardware/test/wpt/authoring-recording-profiles).
+
+Each recording uses a unique WPR instance. Save and cancellation name only that
+instance; failed starts do not cancel another recording. A per-run
+`STOP-CAPTURE.cmd` provides administrator cleanup if the console is forcibly
+closed. WPR accepted the profile. `tools/test-gpu-timeline.ps1` passed simulated
+successful recording, failed start, failed save, missing output and existing
+output cases, including cleanup scope and result metadata. An actual elevated
+capture and offline trace analysis are still unverified. Installed DLL and
+personal config hashes remain unchanged from the normal October 18 baseline.
+
+## October 18: normal NPC baseline and batching follow-up
+
+The owner held an NPC-facing tavern view at 90 Hz. The normal rendering path
+was active: legacy/detailed diagnostics/automatic capture off, direct sharpening
+available on all three swapchain images per eye, and no TEST 720 skip probe.
+The installed DLLs still match the October 17 checkpoint. The owner changed
+render scale to 1.00 and the FOV-mask guard to 5 degrees in the VR menu before
+measurement; this investigation did not change either setting. Sharpening is
+0.30, VRS is off, true-vertical FOV and top/bottom masking are off.
+
+The scene is `empire_house_c_tavern_a`, with 26 agents, output 3540x3536 per eye
+and internal resolution 1770x1768 (DLSS Performance). Six complete five-second
+reporting windows fall inside the 00:30:26-00:30:57 measurement:
+
+| Measurement | Result |
+| --- | ---: |
+| FPS | 49.7-50.1 |
+| Frame period | 19.9-20.1 ms |
+| Engine GPU interval | 18.11-18.26 ms |
+| Present GPU work | 1.83-1.85 ms |
+| Stereo decision CPU time | 1.14-1.21 ms |
+| CPU time issuing eye 1 | 0.32-0.34 ms |
+| Blocking readback time | 0.00 ms |
+| GPU utilization, 31 one-second samples | 99% in every sample |
+
+This confirms GPU saturation in this view, not a measured optimization gain.
+Timing intervals can overlap and must not be added indiscriminately. Nearby
+pass buckets include approximately 6.6 ms after DLSS and 3.7 ms in the six-target
+geometry pass; neither is an isolated shader cost. Current settings, position
+and scene content differ from earlier runs, so this is not an A/B comparison.
+
+After that timing window, capture `20261018_003129` completed four frames with
+128 SRV slots, 289 resources, 318 views, and all 146 used shaders retaining
+bytecode. Each frame has 364 G-buffer draws. Between the first and last of those
+draws, the capture records 361 uploads to one 112-byte buffer at VS/PS slot 6:
+40,432 bytes total. Fifteen G-buffer draws enable blending and twelve disable
+depth writes, so the whole six-target pass must not be treated as opaque.
+Other bindings vary and the capture still omits some pipeline state and input
+contents; these numbers do not establish that reordering is safe.
+
+The owner then closed the game. The final hook self-test was 114 passed / 0
+broken, and OpenXR shut down cleanly after 34,493 frames. Logs, settings, GPU
+samples, capture, reports and summary JSON files are archived under:
+
+`build/perf-checkpoint-20261017-215806/headset-baseline-20261018-003026`
+
+### The original 4.43 ms synthetic result did not survive added requirements
+
+The standalone benchmark now models a fresh 112-byte parameter upload for each
+draw, at the current internal resolution and G-buffer draw count. It compares
+immediate duplication with three ways to preserve each draw's parameter version:
+
+| Synthetic variant | Median paired saving | Faster pairs / 12 |
+| --- | ---: | ---: |
+| Save each draw into a separate reusable GPU buffer; defer eye 1 | 0.054490 ms | 9 |
+| Pack saved parameters into one upload; defer eye 1 | 0.071104 ms | 8 |
+| Pack saved parameters into one upload; defer both eyes | 0.187824 ms | 11 |
+
+Each variant passed image comparisons on hardware and WARP across two parameter
+generations: all 12 color targets and both depth/stencil targets match the
+immediate path. A deliberately broken variant that keeps only the last parameter
+values produces a different image, proving the check detects that failure.
+The packed variants use 256-byte-aligned constant-buffer windows and check device
+support before running, following the
+[D3D11.1 binding requirements](https://learn.microsoft.com/en-us/windows/win32/api/d3d11_1/nf-d3d11_1-id3d11devicecontext1-vssetconstantbuffers1).
+
+These are synthetic shaders and geometry, not a replay of the game. The changed
+shader/data workload means the difference from the original experiment cannot
+be attributed solely to one API call. The small, variable savings do **not**
+support promising the original 4.43 ms gain in the headset. All three source
+versions and hardware/WARP outputs are archived alongside the baseline;
+`batching-followup-summary.json` records their hashes. The current test source
+contains the final both-eye variant. The October 17 original source is archived
+as `target-switch-bench-original.cpp` in the checkpoint root.
+
+**Decision:** no batching implementation or new DLL was installed. DLL hashes
+and personal config bytes were verified unchanged after testing. Full graphics
+state, mutable resource lifetimes, queries, blending, indirect draws and live VR
+acceptance remain unproven. A broad reordering patch is not justified by these
+results. Before reviving it, obtain a GPU timeline that distinguishes render-target
+transitions, constant-data handling and shader work, including the async work
+around DLSS. The coarse timing buckets and synthetic benchmark alone cannot make
+that decision. The prior integration checklist below remains a safety requirement,
+not a ready-to-deploy optimization plan.
+
+## Current checkpoint, October 17
+
+The checkout is now at `953431a` (v0.2.5 preparation), with newer camera, UI and
+weapon changes. Both installed DLLs match the current local build outputs.
+The October 14 candidates are historical: **do not reinstall them over this build**.
+The current recovery directory is `build/perf-checkpoint-20261017-215806`.
+It contains hash-verified installed DLLs, module defaults/metadata, personal
+settings, prior logs, the source HEAD archive and the working-tree diff/status.
+
+`build/ROLLBACK-PERFORMANCE.cmd` now restores the two DLLs from this October 17
+checkpoint. The old command is archived inside the checkpoint. Settings, saves
+and metadata are preserved by rollback. Install, reinstall, exact rollback and
+corrupt-candidate rejection passed against a **disposable module copy**, with
+the October 17 DLLs as the recovery target; the live installation was untouched.
+
+At the October 17 checkpoint the owner's personal settings were `render_scale=0.86`, `sharpen=0.30`,
+`vrs=0`, `stereo_mode=nativestereo`, `fov_true_vertical=0`. They have not been
+changed in this continuation. These differ from the October 14 baseline, so FPS
+from the two dates cannot establish an optimization gain.
+
+The saved October 17 headset log (21:38-21:40) came from a temporary TEST 720 G-buffer
+cost probe. It deliberately omitted second-eye work during parts of its cycle;
+the normal five-second timing rows mix phases and are unsuitable as a baseline.
+The probe is absent from current source and the installed native DLL, rebuilt at
+21:45. The fresh stationary NPC test of that build is recorded above.
+
+## Direct sharpening submission
+
+This optimization is already in current source and binaries. At runtime creation,
+the eye swapchains request optional UAV/mutable-format usage. Unsupported usage
+falls back to the original creation flags; an unavailable or incompatible UAV
+falls back to the intermediate texture and final copy. The swapchain's declared
+color format and CAS math are unchanged. `perf_direct_submit=0` disables the
+optional path after a restart; `perf_legacy=1` also disables it.
+
+The October 14 connected VDXR probe accepted the usage and views on all three
+images. The October 17 headset log confirms 3/3 images in each eye and
+`Destination: acquired eye image, no final copy`. It proves the path ran, not
+that it improved headset FPS or passed complete visual/combat acceptance.
+
+The actual implementation's October 14 benchmark measured a median paired saving
+of **0.187357 ms per stereo frame** at 3556x3372 on the RTX 4080 SUPER, over 12
+counterbalanced pairs. All output bytes matched. Hardware and WARP regression
+tests also covered incompatible destination fallback, disabled sharpening,
+source preservation and CS state restoration. Evidence is in the October 14
+checkpoint's `tavern-profiling/submit-integrated-benchmark.txt` and `build/perf-tests`.
+This is a small saving, not a demonstrated fix for the 50-70 FPS crowd problem.
+
+## October 17 hypothesis: repeated eye-target switches
+
+The October 14 full-slot NPC capture contains 372 six-target G-buffer draws in
+frame 0 (231 indexed and 141 indexed-instanced). Their recorded stages are VS/PS.
+`stereo_bind` switches all color/depth targets to eye 1 for each duplicated draw;
+`stereo_end` restores eye 0 immediately afterward. This alternation is a stronger
+lead than another reduction in pixel shading: the earlier VRS experiment did
+not materially fix the crowded G-buffer cost.
+
+The original `tests/perf_target_switch_bench.cpp` investigated this scheduling question without
+loading or modifying the game. It renders the same 372 synthetic meshes in the
+same per-eye order, either interleaved or grouped by eye, at 1522x1520. It uses
+the capture's six color formats and depth/stencil format, distinct eye cameras,
+overlapping geometry and reversed depth. All 12 color targets match byte for
+byte; both depth/stencil targets match, ignoring undefined padding. Empty-image
+and identical-eye checks prevent vacuous passes. Hardware and WARP checks pass.
+
+October 17 hardware run: 12 counterbalanced pairs after eight warmup batches, eight
+stereo frames per batch, valid D3D11 timestamp queries with bounded waits.
+Interleaved elapsed GPU time was 4.56-5.70 ms; grouped time was 0.50-0.61 ms;
+median paired saving **4.427648 ms**. CPU command issue time was 0.040-0.078 ms
+versus 0.003-0.008 ms per frame. Timing evidence is in the current checkpoint's
+`target-switch-hardware-final.txt`; image-only WARP results are alongside it.
+These timings include pipeline/driver effects and are **not a headset FPS
+prediction or a replay of Bannerlord geometry/material shaders**. Grouping
+reduces both render-target switches and eye-constant-buffer switches; this is
+not an isolated measurement of the OMSetRenderTargets call alone.
+
+The capture also rules out a trivial batching fix: splitting at each recorded
+non-draw leaves 369 groups for 372 G-buffer draws in frame 0 (366 singles and
+three pairs), all ending at constant-buffer uploads. Frames 1-3 behave similarly.
+Unknown state setters can split them further. Useful batching therefore needs
+to preserve per-draw versions of mutable inputs, not just wait for a convenient
+long run of unchanged resources. Counts are saved as `gbuffer-runs.json` in the
+current checkpoint. This limitation is why the synthetic result has not been
+turned directly into a production rendering change.
+
+The smallest safe next prototype is limited to an eligible opaque G-buffer
+segment. It must preserve every draw and its per-eye ordering, capture all state
+needed for the second eye, and flush before an unsupported operation or dependency.
+The present capture does not prove arbitrary batching safe: constant-buffer
+uploads occur between draws, other resources can change, and it does not record
+every state-setting call or resource's contents. Merely saving pointers or moving
+`stereo_bind` outside the loop would use later data and can corrupt rendering.
+
+Before enabling such a prototype in-game:
+
+- Record eligibility and required flushes without changing draw order; establish
+  that useful groups survive resource writes, copies, queries and state changes.
+- Preserve mutable inputs at their original draw versions, the full graphics
+  state, draw arguments and per-eye depth/history; refuse uncertain cases.
+- Compare both eyes' color, depth and motion-vector outputs against immediate
+  duplication, including animated characters, alpha-tested geometry, shadows,
+  indirect draws, scene changes and resource reuse.
+- Keep the original path as the fallback; stage and test recovery against the
+  current checkpoint before any DLL replacement, then perform fixed-view headset
+  A/B tests at identical settings. Remove the prototype if fidelity or performance
+  fails. No batching implementation is installed by this continuation.
+
+Build the standalone experiment from an x64 Visual Studio developer prompt:
+
+```bat
+cl /nologo /std:c++17 /EHsc /O2 /MD /W4 tests/perf_target_switch_bench.cpp /Fo:build/perf-tests/perf_target_switch_bench.obj /Fe:build/perf-tests/perf_target_switch_bench.exe d3d11.lib d3dcompiler.lib dxgi.lib
+build\perf-tests\perf_target_switch_bench.exe
+build\perf-tests\perf_target_switch_bench.exe --warp
+```
+
+Run it with the game closed so it does not compete with headset measurements.
+
+## Historical October 14 candidate
 
 This is a local test build, not a published release. The first stage removes
 avoidable CPU/diagnostic work and unused sharpening allocations. It does not
@@ -7,35 +244,30 @@ counts, combat rules or simulation frequency. Headset performance and visual
 acceptance are still required. Passing offline tests cannot guarantee that every
 game scene or runtime works.
 
-## Recovery
+## Recovery command
 
 Close Bannerlord and its launcher, then run:
 
 ```powershell
-build\ROLLBACK-PERFORMANCE.cmd
+E:\BL2VR\BannerlordVR\build\ROLLBACK-PERFORMANCE.cmd
 ```
 
-This restores the exact two DLLs installed before this work. It validates their
+This restores the exact two DLLs from the current October 17 checkpoint. It validates their
 SHA-256 hashes first and keeps a copy of the DLLs being replaced. It leaves
 settings, saves and module metadata alone. Do not delete the checkpoint:
 
-`build/perf-checkpoint-20261014-205231`
+`build/perf-checkpoint-20261017-215806`
 
-That directory also contains `source-before.zip`, the pre-existing dirty diff,
-original module metadata/defaults, personal config and logs. Source recovery is
-separate from binary recovery: extract selected files from the ZIP if needed;
+The historical `build/perf-checkpoint-20261014-205231` also contains
+`source-before.zip`, the then-dirty diff, original module metadata/defaults,
+personal config and logs. Source recovery is separate from binary recovery:
+extract selected files from the matching date's ZIP if needed;
 do not reset the whole checkout and lose the owner's prior edits.
 
 The reusable command is:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File tools/perf-build.ps1 -Action Rollback -Checkpoint build/perf-checkpoint-20261014-205231
-```
-
-To reinstall this candidate after rollback:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File tools/perf-build.ps1 -Action Install -Checkpoint build/perf-checkpoint-20261014-205231 -Candidate build/perf-candidate-20261014
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/perf-build.ps1 -Action Rollback -Checkpoint build/perf-checkpoint-20261017-215806
 ```
 
 The installer refuses a running game, a corrupted source DLL, or an unrelated
@@ -68,6 +300,7 @@ the owner's settings as part of installation.
 | `perf_legacy` | `0` | `1` restores the previous optimization paths and diagnostic/capture defaults for comparison. Full DLL rollback is the exact original implementation. |
 | `perf_shader_runs` | `1` | `0` recomputes texture fetch ranges per operation. |
 | `perf_lazy_sharpen` | `1` | `0` allocates the copy-input textures eagerly. |
+| `perf_direct_submit` | `1` | `0` uses intermediate sharpening output followed by the original final copy. |
 | `perf_direct_hand_swap` | `1` | `0` uses the original callback-based hand swap. |
 | `perf_diagnostics` | `0` | `1` enables the detailed stereo census and late-latch inspection; ray census also requires `vp_ray_census=1`. |
 | `frame_map_auto` | `0` | `1` enables the existing mission-delay capture, subject to `frame_map` and `frame_map_delay`. |

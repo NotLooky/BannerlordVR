@@ -29,6 +29,7 @@ bool ngx_hook_install();      /* idempotent; safe to call every frame */
 /* Cheeky Foveated DLSS was started this launch (bvr_api start_cheeky_host), so
    evaluations take the Cheeky path in ngx_hook.cpp. */
 void ngx_set_cheeky_running();
+bool ngx_cheeky_running();   /* TEST 1502: crash lines */
 
 /* TEST 797: the VR panel's dlss_preset (0 auto, 10-13 J-M, -1 DLSS's own), used
    from the next DLSS create on. */
@@ -65,3 +66,6 @@ const char* ngx_mode_name();
    False when no evaluation has been seen in the last second, which is also the
    answer when the upscaler is off. Any thread. */
 bool ngx_jitter(float* px, float* py);
+
+/* Map terrain re-seed after an eye size change (ngx_hook.cpp). Needs MinHook initialized. */
+void terrain_reset_install();

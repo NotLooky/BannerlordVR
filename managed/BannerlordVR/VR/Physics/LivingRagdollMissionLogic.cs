@@ -490,7 +490,7 @@ namespace BannerlordVR.VR.Physics
         // Human handle used by B&S for the part the hand closed on.
         private static GrabHandle Classify(EnemyBody body, BodyPoint point)
         {
-            string name = body.Skeleton.GetBoneName(point.Bone) ?? "";
+            string name = body.Skeleton.SafeGetBoneName(point.Bone) ?? "";
             switch (point.Part)
             {
                 case BoneBodyPartType.Head: return GrabHandle.Head;
@@ -529,12 +529,7 @@ namespace BannerlordVR.VR.Physics
             // blocked recoil plays from there. Switched at once, the recoil
             // blended over the rest of the swing: the blade seemed to finish
             // its blow through the player's.
-            if (!_parryStops.ContainsKey(agent))
-            {
-                agent.SetCurrentActionSpeed(1, 0);
-                _parryStops[agent] = new ParryStopState { Since = now, Until = now + ParryStop, Blocked = blocked, Attack = attack,
-                    Action = agent.GetCurrentAction(1).Index, Progress = agent.GetCurrentActionProgress(1) };
-            }
+            ParryRecoil.Start(agent, now);
             // The recoil push only once per parryRecoilCooldown.
             if (_lastParry.TryGetValue(agent, out float last) && now - last <= ParryRecoilCooldown)
             {
@@ -547,40 +542,7 @@ namespace BannerlordVR.VR.Physics
                 agent.Index, stage, weaponSpeed, now, attack, blocked.Index >= 0 ? blocked.GetName() : "act_none"));
             return true;
         }
-        // Held still ParryStop on the blade, the swing is then run backwards
-        // for RewindSeconds over up to RewindProgress of its animation: the
-        // blade leaves the way it came, away from the player's. The engine's
-        // blocked recoil starts from its own pose, further along the swing,
-        // and its blend carried the blade through the sword.
-        public const float ParryStop = .08f, RewindSeconds = .25f, RewindProgress = .35f;
-        private struct ParryStopState { public float Since, Until; public ActionIndexCache Blocked; public string Attack; public int Action; public float Progress; }
-        private readonly Dictionary<Agent, ParryStopState> _parryStops = new Dictionary<Agent, ParryStopState>();
-        private readonly List<Agent> _stopsDone = new List<Agent>();
-        private void ParryStops()
-        {
-            if (_parryStops.Count == 0) return;
-            float now = Mission.CurrentTime;
-            _stopsDone.Clear();
-            foreach (KeyValuePair<Agent, ParryStopState> pair in _parryStops)
-            {
-                Agent agent = pair.Key;
-                ParryStopState stop = pair.Value;
-                if (agent == null || !agent.IsActive()) { _stopsDone.Add(agent); continue; }
-                // Another action took over (hit, death, the engine's own block).
-                if (agent.GetCurrentAction(1).Index != stop.Action) { agent.SetCurrentActionSpeed(1, 1); _stopsDone.Add(agent); continue; }
-                if (now < stop.Until) continue;
-                float back = Math.Min(1, (now - stop.Until) / RewindSeconds);
-                agent.SetCurrentActionProgress(1, Math.Max(0, stop.Progress - back * RewindProgress));
-                if (back < 1 && stop.Progress - back * RewindProgress > 0) continue;
-                agent.SetCurrentActionSpeed(1, 1);
-                bool played = agent.SetActionChannel(1, ActionIndexCache.act_none, ignorePriority: true, blendInPeriod: .2f);
-                PhysicsLog.Info(string.Format(CultureInfo.InvariantCulture,
-                    "PARRY agent={0} held {1:F0} ms on the blade, swung back from {2:F2} to {3:F2} of {4}, then guard{5}",
-                    agent.Index, ParryStop * 1000, stop.Progress, Math.Max(0, stop.Progress - RewindProgress), stop.Attack, played ? "" : " (refused)"));
-                _stopsDone.Add(agent);
-            }
-            foreach (Agent agent in _stopsDone) _parryStops.Remove(agent);
-        }
+        // The held stop and rewind of a parried swing: ParryRecoil (shared with the physics off).
         private static ActionIndexCache BlockedAction(string attack)
         {
             if (string.IsNullOrEmpty(attack)) return ActionIndexCache.act_none;
@@ -676,7 +638,7 @@ namespace BannerlordVR.VR.Physics
             // The blow reaches the arm that blocked (the off hand).
             BodyPoint arm = default; bool found = false;
             for (int i = 0; i < body.Count; i++)
-                if ((body.Skeleton.GetBoneName(body.Points[i].Bone) ?? "") == "l_hand") { arm = body.ReadContact(body.Points[i].Bone); found = true; break; }
+                if ((body.Skeleton.SafeGetBoneName(body.Points[i].Bone) ?? "") == "l_hand") { arm = body.ReadContact(body.Points[i].Bone); found = true; break; }
             if (found && EnemyPhysicsSettings.ActiveRagdoll) ActiveImpact(body, arm, velocity, effect, hitMass, false);
             if (effect == PushEffect.Destabilize)
             {
@@ -706,7 +668,7 @@ namespace BannerlordVR.VR.Physics
             entry.Lease.KeepHeld(Mission.CurrentTime, .3f);
             sbyte hand = -1;
             for (int i = 0; i < body.Count; i++)
-                if ((body.Skeleton.GetBoneName(body.Points[i].Bone) ?? "") == "l_hand") { hand = body.Points[i].Bone; break; }
+                if ((body.Skeleton.SafeGetBoneName(body.Points[i].Bone) ?? "") == "l_hand") { hand = body.Points[i].Bone; break; }
             if (hand < 0) return;
             // The hand is a ~1 kg body: the grip's stiffness is held to the
             // drive's natural-frequency cap for its mass, or 2000 N threw it.
@@ -820,7 +782,7 @@ namespace BannerlordVR.VR.Physics
             long started = Stopwatch.GetTimestamp();
             try { Reanimate(); } catch (Exception ex) { _reanimate.Clear(); PhysicsLog.Error("Re-animating a released agent failed.", ex); }
             try { DropDue(); } catch (Exception ex) { _drops.Clear(); PhysicsLog.Error("A dying enemy could not drop its weapons.", ex); }
-            try { ParryStops(); } catch (Exception ex) { _parryStops.Clear(); PhysicsLog.Error("A parried swing could not recoil.", ex); }
+            try { ParryRecoil.Tick(); } catch (Exception ex) { ParryRecoil.Clear(); PhysicsLog.Error("A parried swing could not recoil.", ex); }
             try { AlignRises(); } catch (Exception ex) { _rises.Clear(); PhysicsLog.Error("Aligning an animated rise failed.", ex); }
             try { ApplyBlends(); } catch (Exception ex) { _blends.Clear(); PhysicsLog.Error("Blending a released pose failed.", ex); }
             try { ReleaseWatch.Tick(); } catch (Exception ex) { PhysicsLog.Error("Release watch failed.", ex); }
@@ -1026,8 +988,8 @@ namespace BannerlordVR.VR.Physics
                 rise.Step++;
                 if (rise.Step != 2 && rise.Step != 4) continue;
                 MatrixFrame frame = agent.AgentVisuals.GetGlobalFrame();
-                Vec3 pelvis = frame.TransformToParent(skeleton.GetBoneEntitialFrameWithIndex(0)).origin;
-                Vec3 head = frame.TransformToParent(skeleton.GetBoneEntitialFrameWithIndex(agent.Monster.HeadLookDirectionBoneIndex)).origin;
+                Vec3 pelvis = frame.TransformToParent(skeleton.SafeGetBoneEntitialFrameWithIndex(0)).origin;
+                Vec3 head = frame.TransformToParent(skeleton.SafeGetBoneEntitialFrameWithIndex(agent.Monster.HeadLookDirectionBoneIndex)).origin;
                 if (rise.Step == 2)
                 {
                     // Turn: the animated body axis onto the ragdoll's.
@@ -1225,10 +1187,10 @@ namespace BannerlordVR.VR.Physics
             float t = Mission.CurrentTime - _probeBegan;
             sbyte neck = -1;
             for (sbyte b = 0; b < entry.Skeleton.GetBoneCount() && neck < 0; b++)
-                if ((entry.Skeleton.GetBoneName(b) ?? "").Contains("neck")) neck = b;
+                if ((entry.Skeleton.SafeGetBoneName(b) ?? "").Contains("neck")) neck = b;
             if (neck < 0) return;
             MatrixFrame frame = entry.Agent.AgentVisuals.GetEntity().GetGlobalFrame();
-            MatrixFrame boneWorld = frame.TransformToParent(entry.Skeleton.GetBoneEntitialFrameWithIndex(neck));
+            MatrixFrame boneWorld = frame.TransformToParent(entry.Skeleton.SafeGetBoneEntitialFrameWithIndex(neck));
             if (!_probeGrabbing && !_probePushed && t > 1)
             {
                 _probeGrabbing = _probePushed = true;
@@ -1262,8 +1224,8 @@ namespace BannerlordVR.VR.Physics
             _nextChannelSample = Mission.CurrentTime + .25f;
             sbyte hand = entry.Agent.Monster.MainHandItemBoneIndex;
             if (hand < 0 || hand >= entry.Skeleton.GetBoneCount()) return;
-            Vec3 channel = entry.Skeleton.GetBoneEntitialFrameAtChannel(0, hand).origin;
-            Vec3 physical = entry.Skeleton.GetBoneEntitialFrameWithIndex(hand).origin;
+            Vec3 channel = entry.Skeleton.SafeGetBoneEntitialFrameAtChannel(0, hand).origin;
+            Vec3 physical = entry.Skeleton.SafeGetBoneEntitialFrameWithIndex(hand).origin;
             float step = _channelSamples > 0 ? (channel - _lastChannel).Length : 0;
             _channelMaxStep = Math.Max(_channelMaxStep, step);
             _channelMaxFromCapture = Math.Max(_channelMaxFromCapture, (channel - physical).Length);
@@ -1275,7 +1237,7 @@ namespace BannerlordVR.VR.Physics
         }
 
         private Vec3 ProbePelvis(Entry entry) => entry.Agent.AgentVisuals.GetEntity().GetGlobalFrame()
-            .TransformToParent(entry.Skeleton.GetBoneEntitialFrameWithIndex(entry.Agent.Monster.PelvisBoneIndex)).origin;
+            .TransformToParent(entry.Skeleton.SafeGetBoneEntitialFrameWithIndex(entry.Agent.Monster.PelvisBoneIndex)).origin;
         private void StartProbe()
         {
             if (_probeStarted || Mission.Mode != MissionMode.Battle || Mission.MainAgent == null) return;

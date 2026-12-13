@@ -73,18 +73,38 @@ namespace BannerlordVR.VR
         /// <summary>The arrow model thinned to a string: its ~9 mm shaft to ~3 mm.</summary>
         private const float CordThin = 0.3f;
 
+        /// <summary>TEST 978: how much of each end of a crossbow's string stays
+        /// on the prod while it is pulled.</summary>
+        private static readonly float XbowTieM = Math.Max(0f, VrConfig.Float("xbow_string_tie_m", 0.04f));
+
+        /// <summary>TEST 994: a piece of a crossbow joined to its string line is
+        /// string unless some of it lies farther than this (metres) off the line.</summary>
+        private static readonly float XbowStringOffM = VrConfig.Float("xbow_string_off_m", 0.05f);
+
+        /// <summary>TEST 995: a crossbow string thinner than this (median radius,
+        /// metres) is drawn this many times as thick.</summary>
+        private static readonly float XbowThinM = VrConfig.Float("xbow_string_thin_m", 0.0037f);
+        private static readonly float XbowThinScale = VrConfig.Float("xbow_string_thin_scale", 1.5f);
+
         private static string _cordMesh;
         private static MatrixFrame _arrowLocal = MatrixFrame.Identity;
         private static float _arrowLength = 1f;
-        private static MatrixFrame _cordLocal = MatrixFrame.Identity;
-        private static float _cordLength = 1f;
+        // Per cord: its mesh's line start in its own space, and that line's length.
+        private static readonly MatrixFrame[] _cordLocal = { MatrixFrame.Identity, MatrixFrame.Identity };
+        private static readonly float[] _cordLength = { 1f, 1f };
         private static float _cordThin = CordThin;
+        /// <summary>TEST 972: the crossbow's own string halves keep its roll -
+        /// the model's thin axis in the entity's space (zero: the world's up).</summary>
+        private static Vec3 _cordUp;
         private static bool _stringCord;    // the cords are the bow's own string, not the arrow
         private static TaleWorlds.MountAndBlade.Mission _cordBuilt;
         private static readonly MetaMesh[] _cordMeta = new MetaMesh[2];
 
         private static GameEntity _bow;
         private static readonly GameEntity[] _cord = new GameEntity[2];
+
+        /// <summary>The tutorial's glow: the string (either entry may be null).</summary>
+        internal static GameEntity[] Cords => _cord;
         /// <summary>TEST 308: the mission our entities were made in - not the
         /// scene pointer, which an arena reload can hand to a new scene.</summary>
         private static TaleWorlds.MountAndBlade.Mission _mission;
@@ -113,13 +133,20 @@ namespace BannerlordVR.VR
         /// space, for the crossbow's grippable stock (VrCrossbow).</summary>
         private static Vec3 _boxMin, _boxMax;
 
+        /// <summary>TEST 962: the stock's cross-section along its z, in StockBin
+        /// bins from the box's back - lo/hi in x and y (z unused). Null until a
+        /// crossbow is measured.</summary>
+        private static Vec3[] _stockLo, _stockHi;
+        private const float StockBin = 0.02f;
+        private static readonly float StockHalf = VrConfig.Float("xbow_stock_half_m", 0.06f);
+
         /// <summary>
         /// The bow for this tick. Nocked, it is turned about <paramref name="pivot"/>
         /// (the bow hand) so it points from <paramref name="nockAt"/> through
         /// <paramref name="rest"/>, and the string runs to the nock; otherwise it
         /// sits where VrSkinnedWeapon puts it and the string is straight.
         /// </summary>
-        internal static void Show(Scene scene, bool nocked, Vec3 pivot, Vec3 rest, Vec3 nockAt)
+        internal static void Show(Scene scene, bool nocked, Vec3 pivot, Vec3 rest, Vec3 nockAt, float blend = 1f)
         {
             if (!Begin(scene, false, out MatrixFrame b0))
                 return;
@@ -130,7 +157,17 @@ namespace BannerlordVR.VR
                 if (nocked && !Turn(b0, _fwd, _limbs, (rest - nockAt).NormalizedCopy(), pivot, out bow))
                     return;     // the arrow along the limbs has no bow plane; keep the last frame
 
-                Place(bow, nocked ? nockAt : (Vec3?)null);
+                Vec3? pull = nocked ? nockAt : (Vec3?)null;
+                if (nocked && blend < 1f)
+                {
+                    // TEST 1260: just nocked - the bow turns and the string comes to
+                    // the nock over VrBow's blend, not in one frame.
+                    bow = Physics.PoseMath.Blend(b0, bow, blend);
+                    Vec3 mid = bow.TransformToParent(_stringMid);
+                    pull = mid + (nockAt - mid) * blend;
+                }
+
+                Place(bow, pull);
             }
             catch (Exception ex)
             {
@@ -164,6 +201,191 @@ namespace BannerlordVR.VR
             tipB = _tipB;
             rest = _stringMid;
             return _crossbow && _measured && !_broken;
+        }
+
+        /// <summary>TEST 962: the stock's cross-section at item z (clamped to the
+        /// box) - lo/hi in x and y.</summary>
+        internal static bool TryStock(float z, out Vec3 lo, out Vec3 hi)
+        {
+            lo = hi = Vec3.Zero;
+            Vec3[] l = _stockLo, h = _stockHi;
+            if (!_crossbow || !_measured || _broken || l == null)
+                return false;
+
+            int b = Math.Max(0, Math.Min(l.Length - 1, (int)Math.Floor((z - _boxMin.z) / StockBin)));
+            lo = l[b];
+            hi = h[b];
+            return true;
+        }
+
+        /// <summary>TEST 962: a crossbow's stock as bins along z from
+        /// <paramref name="z0"/> to <paramref name="z1"/>: the x/y bounds of the
+        /// vertices within <paramref name="half"/> of <paramref name="mid"/>
+        /// across the prod (<paramref name="limbs"/>; its arms are not the stock).
+        /// A bin with none takes the line between its neighbours - a plain box of
+        /// a stock has vertices only at its ends. Null with no vertex at all.
+        /// Pure; the math tests call it.</summary>
+        internal static void StockProfile(Vec3[] pos, int limbs, float mid, float z0, float z1, float half, float bin,
+                                          out Vec3[] lo, out Vec3[] hi)
+        {
+            int n = Math.Max(1, (int)Math.Ceiling((z1 - z0) / bin));
+            lo = new Vec3[n];
+            hi = new Vec3[n];
+            var has = new bool[n];
+            foreach (Vec3 p in pos)
+            {
+                if (Math.Abs(VrBlade.Comp(p, limbs) - mid) > half)
+                    continue;
+
+                int b = Math.Max(0, Math.Min(n - 1, (int)Math.Floor((p.z - z0) / bin)));
+                lo[b] = has[b] ? new Vec3(Math.Min(lo[b].x, p.x), Math.Min(lo[b].y, p.y), 0f) : new Vec3(p.x, p.y, 0f);
+                hi[b] = has[b] ? new Vec3(Math.Max(hi[b].x, p.x), Math.Max(hi[b].y, p.y), 0f) : new Vec3(p.x, p.y, 0f);
+                has[b] = true;
+            }
+
+            int prev = -1;
+            for (int b = 0; b < n; b++)
+            {
+                if (!has[b])
+                    continue;
+                for (int e = prev + 1; e < b; e++)
+                {
+                    float t = prev < 0 ? 1f : (e - prev) / (float)(b - prev);
+                    int from = prev < 0 ? b : prev;
+                    lo[e] = lo[from] + (lo[b] - lo[from]) * t;
+                    hi[e] = hi[from] + (hi[b] - hi[from]) * t;
+                }
+                prev = b;
+            }
+
+            if (prev < 0)
+            {
+                lo = hi = null;
+                return;
+            }
+
+            for (int e = prev + 1; e < n; e++)
+            {
+                lo[e] = lo[prev];
+                hi[e] = hi[prev];
+            }
+        }
+
+        /// <summary>TEST 977: the middle of the stock's TOP across it (x) at item
+        /// z - where the bolt's groove is. The full cross-section's middle (TryStock)
+        /// is clipped to xbow_stock_half_m either side, so anything wide at that
+        /// depth (the prod's mount, a stirrup) pinned it to 0.</summary>
+        internal static bool TryStockTop(float z, out float x)
+        {
+            x = 0f;
+            float[] top = _stockTop;
+            if (!_crossbow || !_measured || _broken || top == null)
+                return false;
+            x = top[Math.Max(0, Math.Min(top.Length - 1, (int)Math.Floor((z - _boxMin.z) / StockBin)))];
+            return !float.IsNaN(x);
+        }
+
+        private static float[] _stockTop;
+
+        /// <summary>TEST 977: per stock bin, the middle across of the vertices
+        /// within 1 cm of that bin's highest one (its top face); NaN for a bin with
+        /// none. Pure.</summary>
+        internal static float[] StockTop(Vec3[] pos, int limbs, float mid, float z0, int n, float half, float bin)
+        {
+            var maxY = new float[n];
+            var lo = new float[n];
+            var hi = new float[n];
+            for (int b = 0; b < n; b++)
+            {
+                maxY[b] = float.MinValue;
+                lo[b] = float.MaxValue;
+                hi[b] = float.MinValue;
+            }
+
+            for (int pass = 0; pass < 2; pass++)
+                foreach (Vec3 p in pos)
+                {
+                    if (Math.Abs(VrBlade.Comp(p, limbs) - mid) > half)
+                        continue;
+                    int b = (int)Math.Floor((p.z - z0) / bin);
+                    if (b < 0 || b >= n)
+                        continue;
+                    if (pass == 0)
+                        maxY[b] = Math.Max(maxY[b], p.y);
+                    else if (p.y >= maxY[b] - 0.01f)
+                    {
+                        lo[b] = Math.Min(lo[b], VrBlade.Comp(p, limbs));
+                        hi[b] = Math.Max(hi[b], VrBlade.Comp(p, limbs));
+                    }
+                }
+
+            var x = new float[n];
+            for (int b = 0; b < n; b++)
+                x[b] = lo[b] <= hi[b] ? (lo[b] + hi[b]) * 0.5f : float.NaN;
+            return x;
+        }
+
+        private static MatrixFrame _placed;
+        private static bool _flying;   // TEST 1053: a flight draws it - only Land hides it
+
+        /// <summary>TEST 1045: a thrown crossbow drawn as ours in flight - its prod,
+        /// and its string cocked to `pull` (world; null at rest) - when ours is built
+        /// for that item. False: let the flight show its own copy.</summary>
+        internal static bool Fly(MatrixFrame entity, string itemId, Vec3? pull)
+        {
+            if (!Enabled || _broken || _bow == null || !_crossbow || !_measured || _copy == null || itemId != _builtItem
+                || _mission != TaleWorlds.MountAndBlade.Mission.Current || _cordMeta[0] == null || _cordMeta[1] == null)
+            {
+                _flying = false;
+                return false;
+            }
+
+            try
+            {
+                Place(entity, pull, true);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Fail(ex);
+                return false;
+            }
+        }
+
+        /// <summary>TEST 1045: a crossbow flight ended - ours comes down, unless the
+        /// crossbow (or a bow) is in the hands again and draws it.</summary>
+        internal static void Land(string itemId)
+        {
+            _flying = false;
+            if (_crossbow && itemId == _builtItem && !VrCrossbow.Active)
+                Hide();
+        }
+
+        /// <summary>TEST 1046: the crossbow as drawn this tick, world - its stock (a
+        /// line down the item's z through the box's middle, radius from its cross
+        /// section) and its prod (tip to tip).</summary>
+        internal static bool TryBodyWorld(out Vec3 stockA, out Vec3 stockB, out float stockR, out Vec3 prodA, out Vec3 prodB)
+        {
+            stockA = stockB = prodA = prodB = Vec3.Zero;
+            stockR = 0f;
+            if (!_shown || !_crossbow || !_measured || _broken || _bow == null)
+                return false;
+
+            Vec3 mid = (_boxMin + _boxMax) * 0.5f;
+            stockR = 0.02f;
+            if (TryStock(mid.z, out Vec3 lo, out Vec3 hi))
+            {
+                mid.x = 0.5f * (lo.x + hi.x);
+                mid.y = 0.5f * (lo.y + hi.y);
+                stockR = Math.Max(0.012f, Math.Min(0.04f, 0.5f * Math.Max(hi.x - lo.x, hi.y - lo.y)));
+            }
+
+            MatrixFrame item = _placed.TransformToParent(_builtFrame);
+            stockA = item.TransformToParent(new Vec3(mid.x, mid.y, _boxMin.z + stockR));
+            stockB = item.TransformToParent(new Vec3(mid.x, mid.y, _boxMax.z - stockR));
+            prodA = _placed.TransformToParent(_tipA);
+            prodB = _placed.TransformToParent(_tipB);
+            return true;
         }
 
         /// <summary>TEST 375: the crossbow's box in its own (the item's) space.</summary>
@@ -220,9 +442,11 @@ namespace BannerlordVR.VR
             }
         }
 
-        private static void Place(MatrixFrame bow, Vec3? pull)
+        private static void Place(MatrixFrame bow, Vec3? pull, bool flying = false)
         {
             _bow.SetGlobalFrame(in bow, true);
+            _placed = bow;
+            _flying = flying;
 
             Vec3 mid = bow.TransformToParent(_stringMid);
             Vec3 at = pull ?? mid;
@@ -230,8 +454,9 @@ namespace BannerlordVR.VR
 
             // TEST 565b: a recurve's string comes off its curled tips as it is drawn.
             float k = _haveNocks && !_crossbow ? Math.Min(1f, (at - mid).Length / RecurveFullM) : 0f;
-            Cord(0, bow.TransformToParent(_tipA + (_nockA - _tipA) * k), at);
-            Cord(1, bow.TransformToParent(_tipB + (_nockB - _tipB) * k), at);
+            Vec3 up = bow.rotation.TransformToParent(_cordUp);
+            Cord(0, bow.TransformToParent(_tipA + (_nockA - _tipA) * k), at, up);
+            Cord(1, bow.TransformToParent(_tipB + (_nockB - _tipB) * k), at, up);
 
             if (!_shown)
             {
@@ -239,7 +464,16 @@ namespace BannerlordVR.VR
                 _bow.SetVisibilityExcludeParents(true);
                 foreach (GameEntity cord in _cord)
                     cord?.SetVisibilityExcludeParents(true);
+            }
 
+            // TEST 990: "two strings, the vanilla one stuck in the middle" - a weapon
+            // switch while ours showed (Equip picker, holster swap) gives
+            // VrSkinnedWeapon a new, visible copy; hidden only on our first show,
+            // it stayed drawn under ours, its baked string with it.
+            // TEST 1045: a crossbow in flight is no longer in the hand - whatever the
+            // hand holds now stays shown.
+            if (!flying && VrSkinnedWeapon.IsShown(HandRole.Main))
+            {
                 VrSkinnedWeapon.SetShown(HandRole.Main, false);
                 _hidSkinned = true;
             }
@@ -282,7 +516,9 @@ namespace BannerlordVR.VR
         /// mission over.</summary>
         internal static void Hide()
         {
-            if (!_shown)
+            // TEST 1053: "a pulled crossbow disappears in the air" - VrThrow showed the
+            // flight, then VrBow's "no bow in hand" reset hid it, every tick.
+            if (!_shown || _flying)
                 return;
 
             _shown = false;
@@ -327,6 +563,7 @@ namespace BannerlordVR.VR
             _stamp = int.MinValue;
             _measured = false;
             _shown = false;
+            _flying = false;
             _hidSkinned = false;
         }
 
@@ -347,6 +584,7 @@ namespace BannerlordVR.VR
                 _mission = TaleWorlds.MountAndBlade.Mission.Current;
                 _cordBuilt = null;
                 _copy = null;
+                _other = null;
                 _stamp = int.MinValue;
             }
 
@@ -358,10 +596,6 @@ namespace BannerlordVR.VR
 
             _stamp = stamp;
 
-            if (_copy != null)
-                _bow.RemoveMultiMesh(_copy);
-            _copy = null;
-
             MetaMesh source = null;
             foreach (MetaMesh meta in meshes)
             {
@@ -372,7 +606,36 @@ namespace BannerlordVR.VR
                 }
             }
 
+            // TEST 974: "taking the crossbow from the holster hitches my game" - every
+            // draw bumps the stamp, and the measure and string cut ran again (~90 ms).
+            // The same item at the same frame is the same copy.
+            if (_copy != null && _measured && source != null && itemId == _builtItem && _crossbow == _builtCrossbow
+                && source.Frame.NearlyEquals(_builtFrame))
+                return;
+
+            // TEST 1045: "caught with the other hand it hitches" - that hand's pose is
+            // another frame, and the measure and cut ran again (~90 ms a catch). The
+            // last other build is kept and swapped back in.
+            Built kept = _copy != null && _measured && _stringCord ? Save() : null;
+            if (_other != null && source != null && itemId == _other.Item && _crossbow == _other.Crossbow
+                && source.Frame.NearlyEquals(_other.Frame))
+            {
+                Load(_other);
+                _other = kept;
+                VrLog.Info("TEST 1045 '" + itemId + "': its build for this hand's frame swapped back in (no measure, no cut).");
+                return;
+            }
+            _other = kept;
+
+            if (_copy != null)
+                _bow.RemoveMultiMesh(_copy);
+            _copy = null;
+            _builtItem = null;
+            long started = System.Diagnostics.Stopwatch.GetTimestamp();
+
             _measured = false;
+            _stockLo = _stockHi = null;
+            _stockTop = null;
             if (source == null)
                 return;
 
@@ -395,7 +658,97 @@ namespace BannerlordVR.VR
                 _copy.Frame = frame;
                 VrSkinnedWeapon.Opaque(_copy);
                 _bow.AddMultiMesh(_copy, true);
+                _builtItem = itemId;
+                _builtFrame = frame;
+                _builtCrossbow = _crossbow;
             }
+
+            VrLog.Info(string.Format(CultureInfo.InvariantCulture, "TEST 974 '{0}': measured and cut in {1:F1} ms - "
+                + "kept for its next draws while its frame holds.", itemId,
+                (System.Diagnostics.Stopwatch.GetTimestamp() - started) * 1000.0 / System.Diagnostics.Stopwatch.Frequency));
+        }
+
+        private static string _builtItem;
+        private static MatrixFrame _builtFrame;
+        private static bool _builtCrossbow;
+
+        /// <summary>TEST 1045: one whole build - our copy, its string halves and
+        /// everything measured - for swapping between the two hands' frames.</summary>
+        private sealed class Built
+        {
+            public MetaMesh Copy;
+            public string Item;
+            public MatrixFrame Frame;
+            public bool Crossbow, HaveNocks;
+            public Vec3 Fwd, Limbs, TipA, TipB, StringMid, BoxMin, BoxMax, NockLo, NockHi, NockA, NockB, CordUp;
+            public Vec3[] StockLo, StockHi;
+            public float[] StockTop;
+            public float CordThin;
+            public readonly MetaMesh[] CordMeta = new MetaMesh[2];
+            public readonly MatrixFrame[] CordLocal = new MatrixFrame[2];
+            public readonly float[] CordLength = new float[2];
+        }
+
+        private static Built _other;
+
+        private static Built Save()
+        {
+            var b = new Built
+            {
+                Copy = _copy, Item = _builtItem, Frame = _builtFrame, Crossbow = _builtCrossbow, HaveNocks = _haveNocks,
+                Fwd = _fwd, Limbs = _limbs, TipA = _tipA, TipB = _tipB, StringMid = _stringMid, BoxMin = _boxMin,
+                BoxMax = _boxMax, NockLo = _nockLo, NockHi = _nockHi, NockA = _nockA, NockB = _nockB, CordUp = _cordUp,
+                StockLo = _stockLo, StockHi = _stockHi, StockTop = _stockTop, CordThin = _cordThin,
+            };
+            for (int i = 0; i < 2; i++)
+            {
+                b.CordMeta[i] = _cordMeta[i];
+                b.CordLocal[i] = _cordLocal[i];
+                b.CordLength[i] = _cordLength[i];
+            }
+
+            return b;
+        }
+
+        private static void Load(Built b)
+        {
+            if (_copy != null)
+                _bow.RemoveMultiMesh(_copy);
+            _copy = b.Copy;
+            _bow.AddMultiMesh(_copy, true);
+            for (int i = 0; i < 2; i++)
+            {
+                if (_cordMeta[i] != null)
+                    _cord[i].RemoveMultiMesh(_cordMeta[i]);
+                _cordMeta[i] = b.CordMeta[i];
+                if (_cordMeta[i] != null)
+                    _cord[i].AddMultiMesh(_cordMeta[i], true);
+                _cordLocal[i] = b.CordLocal[i];
+                _cordLength[i] = b.CordLength[i];
+            }
+
+            _builtItem = b.Item;
+            _builtFrame = b.Frame;
+            _builtCrossbow = b.Crossbow;
+            _haveNocks = b.HaveNocks;
+            _fwd = b.Fwd;
+            _limbs = b.Limbs;
+            _tipA = b.TipA;
+            _tipB = b.TipB;
+            _stringMid = b.StringMid;
+            _boxMin = b.BoxMin;
+            _boxMax = b.BoxMax;
+            _nockLo = b.NockLo;
+            _nockHi = b.NockHi;
+            _nockA = b.NockA;
+            _nockB = b.NockB;
+            _cordUp = b.CordUp;
+            _stockLo = b.StockLo;
+            _stockHi = b.StockHi;
+            _stockTop = b.StockTop;
+            _cordThin = b.CordThin;
+            _measured = true;
+            _stringCord = true;
         }
 
         /// <summary>
@@ -480,7 +833,7 @@ namespace BannerlordVR.VR
         private static MetaMesh Stringless(MetaMesh source, string itemId, int depth, int limbs, int thin,
                                            float stringEdge, Vec3 centre, MatrixFrame frame)
         {
-            Mesh original = source.MeshCount > 0 ? source.GetMeshAtIndex(0) : null;
+            Mesh original = source.MeshCount > 0 ? source.SafeGetMeshAtIndex(0) : null;
             Material material = original?.GetMaterial();
             if (original == null || material == null)
                 return null;
@@ -516,6 +869,17 @@ namespace BannerlordVR.VR
             }
 
             float span = limbHi - limbLo;
+
+            if (_crossbow)
+            {
+                StockProfile(pos, limbs, (limbLo + limbHi) * 0.5f, _boxMin.z, _boxMax.z, StockHalf, StockBin,
+                             out _stockLo, out _stockHi);
+                _stockTop = _stockLo == null ? null : StockTop(pos, limbs, (limbLo + limbHi) * 0.5f, _boxMin.z,
+                                                               _stockLo.Length, StockHalf, StockBin);
+                VrLog.Info("TEST 962 crossbow '" + itemId + "': stock measured in " + (_stockLo?.Length ?? 0)
+                           + " bins of " + StockBin.ToString("F2", CultureInfo.InvariantCulture)
+                           + " m - a grip takes it only on its body (xbow_touch_m).");
+            }
 
             // TEST 373: a crossbow's string at rest runs between the prod tips,
             // which are the outermost vertices across it - the string sits at
@@ -660,6 +1024,239 @@ namespace BannerlordVR.VR
                                              Vec3.DotProduct(middle - lineAt, lineDir), OffLine(middle, lineAt, lineDir)));
             }
 
+            // TEST 978: the outer xbow_string_tie_m of each crossbow end stays baked.
+            float tie = _crossbow ? Math.Min(XbowTieM, 0.25f * (tHi - tLo)) : 0f;
+
+            // TEST 994: "still the same issue" - 993 grew the string by distance
+            // and still missed pieces of it (crossbow_e: 113 vertices of its middle
+            // serving, 2 taken); one missed vertex next to one sent to a tip is a
+            // sheet. The string is now its own triangles: every piece of the model
+            // joined by faces to the line found, unless that piece strays off the
+            // line like the prod does. Unreadable faces: everything onto the line
+            // where it is (no sheets, at worst the old slivers).
+            string pieces = null;
+            bool whole = false;
+            Vec3? restMid = null;
+            HashSet<int> tipPieces = null;
+            if (_crossbow)
+            {
+                int[] faces = FaceVertices(ops, count);
+                if (faces == null)
+                    pieces = "faces unreadable";
+                else
+                {
+                    var root = new int[count];
+                    for (int v = 0; v < count; v++)
+                        root[v] = v;
+                    for (int f = 0; f < faces.Length; f += 3)
+                    {
+                        int r0 = Root(root, faces[f]);
+                        root[Root(root, faces[f + 1])] = r0;
+                        root[Root(root, faces[f + 2])] = r0;
+                    }
+
+                    var maxOff = new Dictionary<int, float>();
+                    var size = new Dictionary<int, int>();
+                    for (int v = 0; v < count; v++)
+                    {
+                        int r = Root(root, v);
+                        maxOff[r] = Math.Max(maxOff.TryGetValue(r, out float m) ? m : 0f, OffLine(pos[v], lineAt, lineDir));
+                        size[r] = (size.TryGetValue(r, out int n) ? n : 0) + 1;
+                    }
+
+                    var keep = new HashSet<int>();
+                    var seen = new HashSet<int>();
+                    var log = new System.Text.StringBuilder();
+                    foreach (int v in picked)
+                    {
+                        int r = Root(root, v);
+                        if (!seen.Add(r))
+                            continue;
+                        bool ok = maxOff[r] <= XbowStringOffM;
+                        if (ok)
+                            keep.Add(r);
+                        log.Append(string.Format(CultureInfo.InvariantCulture, " r{0}:{1}v/{2:F3}m{3}", r, size[r],
+                                                 maxOff[r], ok ? "" : " (not string)"));
+                    }
+
+                    whole = keep.Count > 0;
+                    if (whole)
+                    {
+                        taken.Clear();
+                        for (int v = 0; v < count; v++)
+                            if (keep.Contains(Root(root, v)))
+                                taken.Add(v);
+
+                        // A 269k ring that is not string goes back where it was.
+                        foreach (List<int> ring in rings)
+                            foreach (int v in ring)
+                                if (!taken.Contains(v))
+                                    ops.SetPositionOfVertex(v, pos[v]);
+
+                        // TEST 996: "one of the strings jumps off the rail" - the
+                        // line was fitted through the prod (crossbow_b: 0.743 m, the
+                        // whole prod), so the halves lay on a tilted line. Once the
+                        // string is known, the line runs between its own two ends.
+                        float lo = float.MaxValue, hi = float.MinValue;
+                        foreach (int v in taken)
+                        {
+                            float t = Vec3.DotProduct(pos[v] - lineAt, lineDir);
+                            lo = Math.Min(lo, t);
+                            hi = Math.Max(hi, t);
+                        }
+                        Vec3 stringA = Vec3.Zero, stringB = Vec3.Zero;
+                        int na = 0, nb = 0;
+                        foreach (int v in taken)
+                        {
+                            float t = Vec3.DotProduct(pos[v] - lineAt, lineDir);
+                            if (t <= lo + 0.01f) { stringA += pos[v]; na++; }
+                            else if (t >= hi - 0.01f) { stringB += pos[v]; nb++; }
+                        }
+                        Vec3 along = nb > 0 && na > 0 ? stringB * (1f / nb) - stringA * (1f / na) : Vec3.Zero;
+                        float length = along.Normalize();
+                        if (length > 0.5f * span)
+                        {
+                            log.Append(string.Format(CultureInfo.InvariantCulture,
+                                "; TEST 996 line refit to the string's ends, {0:F3} m (was {1:F3}), turned {2:F1} deg",
+                                length, tHi - tLo, Math.Acos(Math.Min(1f, Math.Abs(Vec3.DotProduct(along, lineDir)))) * 57.29578f));
+                            lineAt = stringA * (1f / na);
+                            lineDir = along;
+                            tLo = 0f;
+                            tHi = length;
+                            tie = Math.Min(XbowTieM, 0.25f * length);
+
+                            // TEST 997: "pulled, the start of the string is tied to
+                            // nothing" - the ends' centres are the tip loops, inside
+                            // the prod, 1-2 cm off the straight string; the halves
+                            // turned there, beside where the baked stub ends. The line
+                            // runs through the straight string just inside each tie.
+                            Vec3 runA = Vec3.Zero, runB = Vec3.Zero;
+                            int ka = 0, kb = 0;
+                            foreach (int v in taken)
+                            {
+                                float t = Vec3.DotProduct(pos[v] - lineAt, lineDir);
+                                if (t >= tie && t <= tie + 0.04f) { runA += pos[v]; ka++; }
+                                else if (t <= tHi - tie && t >= tHi - tie - 0.04f) { runB += pos[v]; kb++; }
+                            }
+                            Vec3 run = ka >= 3 && kb >= 3 ? runB * (1f / kb) - runA * (1f / ka) : Vec3.Zero;
+                            if (run.Normalize() > 0.5f * length)
+                            {
+                                lineAt = runA * (1f / ka);
+                                lineDir = run;
+                                tLo = float.MaxValue;
+                                tHi = float.MinValue;
+                                foreach (int v in taken)
+                                {
+                                    float t = Vec3.DotProduct(pos[v] - lineAt, lineDir);
+                                    tLo = Math.Min(tLo, t);
+                                    tHi = Math.Max(tHi, t);
+                                }
+                                log.Append(string.Format(CultureInfo.InvariantCulture,
+                                    "; TEST 997 on the straight run ({0}+{1} vertices)", ka, kb));
+                            }
+
+                            // TEST 997: "at rest the string is inside the wood" - the
+                            // baked string bends ~2 cm over the stock; the halves met on
+                            // the straight line through it. At rest they meet where the
+                            // baked middle is.
+                            Vec3 middle = Vec3.Zero;
+                            int nm = 0;
+                            foreach (int v in taken)
+                            {
+                                if (Math.Abs(Vec3.DotProduct(pos[v] - lineAt, lineDir) - (tLo + tHi) * 0.5f) <= 0.03f)
+                                {
+                                    middle += pos[v];
+                                    nm++;
+                                }
+                            }
+                            if (nm >= 3)
+                            {
+                                restMid = middle * (1f / nm);
+                                log.Append(string.Format(CultureInfo.InvariantCulture, ", rest middle {0:F3} m off the line",
+                                                         OffLine(restMid.Value, lineAt, lineDir)));
+                            }
+
+                            // TEST 998: "the rope still doesn't attach at the sides" -
+                            // crossbow_b's tip loop is a piece of its own (16 vertices,
+                            // a short tail), the straight string another one starting
+                            // ~1.5 cm further in; the 4 cm tie kept the loop, flattened
+                            // the straight piece and turned the halves on the line, 2-3
+                            // cm from the tail's end. Where both ends have such a short
+                            // piece, it stays whole on the body, the rest of the string
+                            // goes to its two anchors, and the halves turn at the inner
+                            // end of each tip piece.
+                            var tips = new HashSet<int>[2];
+                            var anchor = new Vec3[2];
+                            for (int e = 0; e < 2; e++)
+                            {
+                                var small = new HashSet<int>();
+                                foreach (int v in taken)
+                                {
+                                    float t = Vec3.DotProduct(pos[v] - lineAt, lineDir);
+                                    if (e == 0 ? t <= tLo + 0.01f : t >= tHi - 0.01f)
+                                        small.Add(Root(root, v));
+                                }
+
+                                // How far in each reaches; a whole half is not a tip piece.
+                                var reach = new Dictionary<int, float>();
+                                foreach (int v in taken)
+                                {
+                                    int r = Root(root, v);
+                                    if (!small.Contains(r))
+                                        continue;
+                                    float t = Vec3.DotProduct(pos[v] - lineAt, lineDir);
+                                    reach[r] = Math.Max(reach.TryGetValue(r, out float d) ? d : 0f, e == 0 ? t - tLo : tHi - t);
+                                }
+                                float inner = 0f;
+                                foreach (KeyValuePair<int, float> r in reach)
+                                {
+                                    if (r.Value > 0.25f * (tHi - tLo))
+                                        small.Remove(r.Key);
+                                    else
+                                        inner = Math.Max(inner, r.Value);
+                                }
+
+                                tips[e] = new HashSet<int>();
+
+                                Vec3 sum = Vec3.Zero;
+                                int n = 0;
+                                foreach (int v in taken)
+                                {
+                                    if (!small.Contains(Root(root, v)))
+                                        continue;
+                                    tips[e].Add(v);
+                                    float t = Vec3.DotProduct(pos[v] - lineAt, lineDir);
+                                    if ((e == 0 ? t - tLo : tHi - t) >= inner - 0.01f)
+                                    {
+                                        sum += pos[v];
+                                        n++;
+                                    }
+                                }
+                                anchor[e] = n > 0 ? sum * (1f / n) : Vec3.Zero;
+                                if (n == 0)
+                                    tips[e] = null;
+                            }
+
+                            Vec3 span2 = anchor[1] - anchor[0];
+                            if (tips[0] != null && tips[1] != null && span2.Normalize() > 0.5f * (tHi - tLo))
+                            {
+                                tipPieces = new HashSet<int>(tips[0]);
+                                tipPieces.UnionWith(tips[1]);
+                                log.Append(string.Format(CultureInfo.InvariantCulture,
+                                    "; TEST 998 tip pieces kept ({0}+{1} vertices), the halves turn at their inner ends",
+                                    tips[0].Count, tips[1].Count));
+                                lineAt = anchor[0];
+                                lineDir = span2;
+                                tLo = 0f;
+                                tHi = (anchor[1] - anchor[0]).Length;
+                                tie = 0f;
+                            }
+                        }
+                    }
+                    pieces = faces.Length / 3 + " faces; pieces on the line (vertices/farthest off):" + log;
+                }
+            }
+
             // What is still close and was left, so the next test can see it.
             var left = new System.Text.StringBuilder();
             foreach (int c in near)
@@ -688,6 +1285,10 @@ namespace BannerlordVR.VR
                     DumpBow(itemId, pos, taken, lineAt, lineDir, depth, limbs);
             }
 
+            // TEST 993: each crossbow's vertices too, once, should a piece survive.
+            if (_crossbow && Probe565)
+                DumpBow(itemId, pos, taken, lineAt, lineDir, depth, limbs);
+
             // A recurve's string comes off its curled tips as it is drawn.
             _haveNocks = false;
             if (!_crossbow && span > 0f)
@@ -711,12 +1312,43 @@ namespace BannerlordVR.VR
                 }
             }
 
+            // TEST 978: "pulled, the string's edges are in mid air" - each half
+            // turned about the very end of the baked line, so the piece wrapping the
+            // prod tip swung off it. The outer xbow_string_tie_m of each end stays
+            // baked on the crossbow (tie, above); the halves turn just inside it.
+
             // Build independent string geometry with the bow's material.
-            BuildStringCord(material, pos, picked.GetRange(0, straight), itemId);
+            var cordString = new HashSet<int>(taken);
+            if (tipPieces != null)
+                cordString.ExceptWith(tipPieces);
+            if (_crossbow)
+                BuildVanillaCords(original, material, count, pos, cordString,
+                                  lineAt + lineDir * (tLo + tie),
+                                  lineAt + lineDir * (tHi - tie), frame.rotation.TransformToParent(VrBlade.Unit(thin)),
+                                  VrBlade.Unit(thin), itemId);
+            else
+                BuildStringCord(material, pos, picked.GetRange(0, straight), itemId);
 
             // Onto the line - a tube of zero width draws nothing.
-            foreach (int v in picked)
-                ops.SetPositionOfVertex(v, lineAt + lineDir * Vec3.DotProduct(pos[v] - lineAt, lineDir));
+            // TEST 992: "the old string is still stuck there, thick at the tips,
+            // pointed to the middle". A crossbow's string has few rings; the face
+            // from a 978 tie ring (kept round) to the next ring in (on the line, up
+            // to ~30 cm away) drew a cone. Inside the ties its string (rings too)
+            // goes to the nearer tie point instead: that face ends there, under
+            // the half that starts at the same point - only once the whole string
+            // is known (TEST 994): a string vertex left off the line beside one
+            // sent to a tip stretches a sheet between them.
+            foreach (int v in _crossbow ? (IEnumerable<int>)taken : picked)
+            {
+                // TEST 998: a tip piece stays whole; everything else of the string,
+                // wherever it lies, goes to an anchor.
+                if (tipPieces != null && tipPieces.Contains(v))
+                    continue;
+                float t = Vec3.DotProduct(pos[v] - lineAt, lineDir);
+                if (tipPieces != null || t >= tLo + tie && t <= tHi - tie)
+                    ops.SetPositionOfVertex(v, lineAt + lineDir * (!_crossbow || !whole ? t
+                        : t - tLo < tHi - t ? tLo + tie : tHi - tie));
+            }
 
             ops.FinalizeEditing();
             mesh.RecomputeBoundingBox();
@@ -727,11 +1359,13 @@ namespace BannerlordVR.VR
                        + (_stringCord ? "our string is a measured tube with the bow's material."
                                        : "our string stays the arrow model.")
                        + " TEST 269k rings collapsed (count@along/off):" + (ringLog.Length > 0 ? ringLog.ToString() : " none")
+                       + (_crossbow ? ". TEST 994 " + pieces : "")
                        + ". Left near the line (along/off, m):" + (left.Length > 0 ? left.ToString() : " none"));
 
-            // The cords start where the baked string really ended.
-            _tipA = frame.TransformToParent(lineAt + lineDir * tLo);
-            _tipB = frame.TransformToParent(lineAt + lineDir * tHi);
+            // The cords start where the baked string really ended (TEST 978: a
+            // crossbow's, where its baked tie pieces end).
+            _tipA = frame.TransformToParent(lineAt + lineDir * (tLo + tie));
+            _tipB = frame.TransformToParent(lineAt + lineDir * (tHi - tie));
 
             // TEST 565b: only a recurve's line stops short of its tips.
             _haveNocks &= tHi - tLo < 0.9f * span;
@@ -747,7 +1381,7 @@ namespace BannerlordVR.VR
                     + "drawn, the string's ends slide out to them (full at bow_recurve_full_m {3:F2} of pull).",
                     itemId, (_nockA - _tipA).Length, (_nockB - _tipB).Length, RecurveFullM));
             }
-            _stringMid = frame.TransformToParent(lineAt + lineDir * ((tLo + tHi) * 0.5f));
+            _stringMid = frame.TransformToParent(restMid ?? lineAt + lineDir * ((tLo + tHi) * 0.5f));
 
             VrLog.Info(string.Format(CultureInfo.InvariantCulture,
                 "TEST 269i bow '{0}': the baked string is out - {1} of {2} vertices ({3} on the string side) "
@@ -794,7 +1428,7 @@ namespace BannerlordVR.VR
                 }
 
                 System.IO.File.WriteAllText(file, text.ToString());
-                VrLog.Info("TEST 565 bow '" + itemId + "': its string line is short of the limbs (a recurve) - wrote "
+                VrLog.Info("TEST 565/993 bow '" + itemId + "': wrote "
                            + file + " for the offline fit.");
             }
             catch (Exception ex)
@@ -987,12 +1621,130 @@ namespace BannerlordVR.VR
                 VrSkinnedWeapon.Opaque(_cordMeta[i]);
                 _cord[i].AddMultiMesh(_cordMeta[i], true);
             }
-            _cordLocal = MatrixFrame.Identity;
-            _cordLength = 1f;
+            _cordLocal[0] = _cordLocal[1] = MatrixFrame.Identity;
+            _cordLength[0] = _cordLength[1] = 1f;
             _cordThin = 1f;
+            _cordUp = Vec3.Zero;
             VrLog.Info("Bow '" + itemId + "': clean string tubes, radius "
                        + radius.ToString("F4", CultureInfo.InvariantCulture) + " m.");
             _stringCord = true;
+        }
+
+        /// <summary>
+        /// TEST 972: a crossbow's string is its OWN baked string - vanilla's look,
+        /// UVs and thickness, not a tube of ours (967's sampled the whole texture
+        /// and was tied to the prod's vertex clusters, off the real string). Two
+        /// halves, each the model with every other vertex slid onto the string's
+        /// line <paramref name="a"/>-<paramref name="b"/> (mesh space): the string
+        /// of its half keeps its round (centred on the line, TEST 979), the rest
+        /// has no area; <paramref name="a"/>/<paramref name="b"/> are the tie
+        /// points (TEST 978), what lies past them stays baked. Cord lays each from
+        /// its tip to the pull point, so the halves meet at the hand - one string
+        /// that bends there - and at rest they are exactly vanilla's.
+        /// </summary>
+        private static void BuildVanillaCords(Mesh original, Material material, int count, Vec3[] pos,
+                                              HashSet<int> stringVertices, Vec3 a, Vec3 b, Vec3 upEntity,
+                                              Vec3 upMesh, string itemId)
+        {
+            Vec3 dir = b - a;
+            float length = dir.Normalize();
+            if (length < 0.1f)
+                return;
+
+            // TEST 975/979: the baked string has pieces ~2 cm off its line in the
+            // middle (where it bends over the stock); pulled, they rode a half to
+            // the pull point and stood off it. 975 clamped each vertex's distance,
+            // which squeezed a whole raised ring to a point ("too thin in the
+            // middle"). Each piece is moved instead: its centre (the string
+            // vertices within 1 cm along) onto the line, its round kept.
+            var centre = new Dictionary<int, Vec3>();
+            foreach (int v in stringVertices)
+            {
+                float t = Vec3.DotProduct(pos[v] - a, dir);
+                Vec3 sum = Vec3.Zero;
+                int n = 0;
+                foreach (int w in stringVertices)
+                {
+                    float tw = Vec3.DotProduct(pos[w] - a, dir);
+                    if (Math.Abs(tw - t) > 0.01f)
+                        continue;
+                    sum += pos[w] - a - dir * tw;
+                    n++;
+                }
+                centre[v] = sum * (1f / n);
+            }
+
+            // TEST 995: "these need thicker strings" - crossbow_a/a_blunt/h and
+            // b/i bake a ~3.3 mm string, every other one 4.1-6 mm. A string
+            // thinner than xbow_string_thin_m (median radius about its centres)
+            // has its round scaled by xbow_string_thin_scale; the rest are as baked.
+            var radii = new List<float>();
+            foreach (KeyValuePair<int, Vec3> p in centre)
+            {
+                float t = Vec3.DotProduct(pos[p.Key] - a, dir);
+                if (t >= 0f && t <= length)
+                    radii.Add((pos[p.Key] - a - dir * t - p.Value).Length);
+            }
+            radii.Sort();
+            float radius = radii.Count > 0 ? radii[radii.Count / 2] : 0f;
+            float grow = radius > 0f && radius < XbowThinM ? XbowThinScale : 1f;
+
+            float half = length * 0.5f;
+            var meshes = new Mesh[2];
+            for (int i = 0; i < 2; i++)
+            {
+                Mesh mesh = Mesh.CreateMeshWithMaterial(material);
+                ManagedMeshEditOperations ops = ManagedMeshEditOperations.Create(mesh);
+                ops.AddMesh(original, MatrixFrame.Identity);
+                if (VertexCount(ops) != count)
+                    return;     // not the vertices measured: the old cords stay
+
+                // TEST 978: only from the tie points in - the ends stay on the bow.
+                float lo = i == 0 ? 0f : half, hi = i == 0 ? half : length;
+                for (int v = 0; v < count; v++)
+                {
+                    float t = Vec3.DotProduct(pos[v] - a, dir);
+                    float c = Math.Max(lo, Math.Min(hi, t));
+                    // TEST 996: past a tie point (the part that stays baked on the
+                    // body) the round is kept no wider than the string's own -
+                    // 994 took it all, and each half thinned to a point at its tip;
+                    // the cap keeps a tip wrap from riding the half as a blob.
+                    Vec3 round = centre.TryGetValue(v, out Vec3 mid) ? pos[v] - a - dir * t - mid : Vec3.Zero;
+                    if ((t < 0f || t > length) && round.Length > radius)
+                        round *= radius / round.Length;
+                    ops.SetPositionOfVertex(v, a + dir * c + round * grow);
+                }
+
+                ops.FinalizeEditing();
+                mesh.RecomputeBoundingBox();
+                meshes[i] = mesh;
+            }
+
+            for (int i = 0; i < 2; i++)
+            {
+                if (_cordMeta[i] != null)
+                    _cord[i].RemoveMultiMesh(_cordMeta[i]);
+                _cordMeta[i] = MetaMesh.CreateMetaMesh(null);
+                _cordMeta[i].AddMesh(meshes[i]);
+                VrSkinnedWeapon.Opaque(_cordMeta[i]);
+                _cord[i].AddMultiMesh(_cordMeta[i], true);
+
+                MatrixFrame local = MatrixFrame.Identity;
+                local.origin = i == 0 ? a : b;
+                local.rotation.f = i == 0 ? dir : -dir;
+                local.rotation.u = upMesh;
+                local.rotation.Orthonormalize();
+                _cordLocal[i] = local;
+                _cordLength[i] = half;
+            }
+
+            _cordThin = 1f;
+            _cordUp = upEntity;
+            _stringCord = true;
+            VrLog.Info("TEST 972 crossbow '" + itemId + "': its own string (" + stringVertices.Count + " vertices, "
+                       + length.ToString("F3", CultureInfo.InvariantCulture) + " m) in two halves that meet at the pull point; TEST 995 radius "
+                       + (radius * 1000f).ToString("F2", CultureInfo.InvariantCulture) + " mm, x"
+                       + grow.ToString("F2", CultureInfo.InvariantCulture) + ".");
         }
 
         /// <summary>
@@ -1014,6 +1766,50 @@ namespace BannerlordVR.VR
             int count = Marshal.ReadInt32(edit, 0x10);
             int capacity = Marshal.ReadInt32(edit, 0x14);
             return count > 0 && count <= capacity && capacity < 4000000 ? count : -1;
+        }
+
+        /// <summary>
+        /// TEST 994: an edit's triangles as vertex index triples, where the engine
+        /// keeps them: faces at [edit+0x88] (count, capacity, array at +0x90; three
+        /// corner indices each, sub_180274250), corners at [edit+0x60] (array at
+        /// +0x68, 0x5C bytes each, the vertex index first, sub_180273F20). Null
+        /// when any count or index does not fit, so nothing is read past an end.
+        /// </summary>
+        internal static int[] FaceVertices(ManagedMeshEditOperations ops, int vertexCount)
+        {
+            IntPtr pointer = new IntPtr((long)ops.Pointer.ToUInt64());
+            IntPtr edit = pointer == IntPtr.Zero ? IntPtr.Zero : Marshal.ReadIntPtr(pointer, 0x18);
+            if (edit == IntPtr.Zero)
+                return null;
+
+            int corners = Marshal.ReadInt32(edit, 0x60), cornerCap = Marshal.ReadInt32(edit, 0x64);
+            int faces = Marshal.ReadInt32(edit, 0x88), faceCap = Marshal.ReadInt32(edit, 0x8C);
+            IntPtr cornerAt = Marshal.ReadIntPtr(edit, 0x68), faceAt = Marshal.ReadIntPtr(edit, 0x90);
+            if (corners <= 0 || corners > cornerCap || cornerCap >= 4000000 || cornerAt == IntPtr.Zero
+                || faces <= 0 || faces > faceCap || faceCap >= 4000000 || faceAt == IntPtr.Zero)
+                return null;
+
+            const int CornerInts = 0x5C / 4;
+            var corner = new int[corners * CornerInts];
+            Marshal.Copy(cornerAt, corner, 0, corner.Length);
+            var face = new int[faces * 3];
+            Marshal.Copy(faceAt, face, 0, face.Length);
+            for (int i = 0; i < face.Length; i++)
+            {
+                if ((uint)face[i] >= (uint)corners)
+                    return null;
+                face[i] = corner[face[i] * CornerInts];
+                if ((uint)face[i] >= (uint)vertexCount)
+                    return null;
+            }
+            return face;
+        }
+
+        internal static int Root(int[] root, int v)
+        {
+            while (root[v] != v)
+                v = root[v] = root[root[v]];
+            return v;
         }
 
         /// <summary>TEST 373 probe, once per crossbow: does its model carry a
@@ -1050,7 +1846,7 @@ namespace BannerlordVR.VR
             int parts = meta.MeshCount;
             for (int p = 0; p < parts; p++)
             {
-                Mesh mesh = meta.GetMeshAtIndex(p);
+                Mesh mesh = meta.SafeGetMeshAtIndex(p);
                 if (mesh == null)
                     continue;
 
@@ -1103,9 +1899,10 @@ namespace BannerlordVR.VR
                 return;
 
             _cordBuilt = TaleWorlds.MountAndBlade.Mission.Current;
-            _cordLocal = _arrowLocal;
-            _cordLength = _arrowLength;
+            _cordLocal[0] = _cordLocal[1] = _arrowLocal;
+            _cordLength[0] = _cordLength[1] = _arrowLength;
             _cordThin = CordThin;
+            _cordUp = Vec3.Zero;
             for (int i = 0; i < _cord.Length; i++)
             {
                 if (_cordMeta[i] != null)
@@ -1120,25 +1917,33 @@ namespace BannerlordVR.VR
         /// <summary>One cord from the limb tip <paramref name="a"/> to the pull
         /// point <paramref name="b"/>: the arrow model laid along it, scaled to
         /// its length and thinned to a string.</summary>
-        private static void Cord(int i, Vec3 a, Vec3 b)
+        private static void Cord(int i, Vec3 a, Vec3 b, Vec3 up)
         {
             if (_cord[i] == null || _cordMeta[i] == null)
                 return;
 
             if ((b - a).Length < 1e-3f)
                 return;
-            MatrixFrame frame = CordFrame(a, b, _cordLocal, _cordLength, _cordThin);
+            MatrixFrame frame = CordFrameRolled(a, b, up, _cordLocal[i], _cordLength[i], _cordThin);
             _cord[i].SetGlobalFrame(in frame, true);
         }
 
         internal static MatrixFrame CordFrame(Vec3 a, Vec3 b, MatrixFrame local, float sourceLength, float thickness)
+            => CordFrameRolled(a, b, Vec3.Zero, local, sourceLength, thickness);
+
+        /// <summary>CordFrame turned about the cord so its up is
+        /// <paramref name="up"/> (zero, or along the cord: the world's).</summary>
+        private static MatrixFrame CordFrameRolled(Vec3 a, Vec3 b, Vec3 up, MatrixFrame local, float sourceLength,
+                                                   float thickness)
         {
             Vec3 dir = b - a;
             float length = dir.Normalize();
             MatrixFrame nock = MatrixFrame.Identity;
             nock.origin = a;
             nock.rotation.f = dir;
-            if (Math.Abs(dir.z) > 0.95f)
+            if (up.LengthSquared > 1e-6f && Math.Abs(Vec3.DotProduct(up.NormalizedCopy(), dir)) < 0.95f)
+                nock.rotation.u = up;
+            else if (Math.Abs(dir.z) > 0.95f)
                 nock.rotation.u = new Vec3(1f, 0f, 0f);
             nock.rotation.Orthonormalize();
             nock.rotation.s *= thickness;
@@ -1202,6 +2007,7 @@ namespace BannerlordVR.VR
                         + "unaffected.", ex);
 
             // Hide's own catch lands back here and returns: _broken is set.
+            _flying = false;
             Hide();
         }
     }

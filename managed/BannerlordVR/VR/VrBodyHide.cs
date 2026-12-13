@@ -149,6 +149,52 @@ namespace BannerlordVR.VR
         private static readonly string[] HeadNames = Names(VrConfig.String(
             "hide_head_meshes", "head,hair,beard,moustache,brow,teeth,tongue,helmet,hood,hat"));
 
+        /// <summary>TEST 1004: "custom helmets clip into my camera". A modded
+        /// helmet's meshes are named whatever its author chose, so the name list
+        /// missed them. Whatever sits in the Head slot is hidden by its own
+        /// metamesh's mesh names (and its _female variant), refreshed per pass.</summary>
+        private static string[] _headItemMeshes = new string[0];
+
+        /// <summary>TEST 1090: "the gold shoulder armour, or scarves, get in my face".
+        /// Whatever sits in the Cape slot (shoulder pads, capes, scarves) is drawn
+        /// shadow-only - the engine's own first-person hide (TEST 826: its camera
+        /// toggle set empire_plate_armor_shoulder 33 -> 32). Matched by the item's
+        /// own mesh names, like TEST 1004's helmets.</summary>
+        public static bool HideShoulders { get; private set; } = VrConfig.Bool("hide_shoulders", false);
+
+        public static void SetHideShoulders(bool hide)
+        {
+            if (HideShoulders == hide)
+                return;
+            HideShoulders = hide;
+            Reset();
+        }
+
+        private static string[] _capeItemMeshes = new string[0];
+
+        private static string[] HeadItemMeshes(Agent agent) => ItemMeshes(agent, EquipmentIndex.Head);
+
+        /// <summary>A slot's item's mesh names (and its _female variant's), lower case.</summary>
+        private static string[] ItemMeshes(Agent agent, EquipmentIndex slot)
+        {
+            ItemObject item = agent.SpawnEquipment == null ? null : agent.SpawnEquipment[slot].Item;
+            if (item == null || string.IsNullOrEmpty(item.MultiMeshName))
+                return new string[0];
+
+            var names = new System.Collections.Generic.List<string>();
+            foreach (string meta in new[] { item.MultiMeshName, item.MultiMeshName + "_female" })
+            {
+                MetaMesh mm = MetaMesh.GetCopy(meta, false, true);
+                for (int i = 0; mm != null && i < mm.MeshCount; i++)
+                {
+                    string name = mm.SafeGetMeshAtIndex(i)?.Name;
+                    if (!string.IsNullOrEmpty(name))
+                        names.Add(name.ToLowerInvariant());
+                }
+            }
+            return names.ToArray();
+        }
+
         private static string[] Names(string list)
         {
             if (string.IsNullOrEmpty(list))
@@ -203,7 +249,7 @@ namespace BannerlordVR.VR
         public static void Tick(Agent agent, MBAgentVisuals visuals, GameEntity entity,
                                 Skeleton skeleton)
         {
-            if ((!Hiding && !HideHead) || _broken || agent == null || entity == null)
+            if ((!Hiding && !HideHead && !HideShoulders) || _broken || agent == null || entity == null)
                 return;
 
             try
@@ -226,6 +272,8 @@ namespace BannerlordVR.VR
                 if (Hiding && !WeaponsAreSeparate(agent, entity))
                     return;
 
+                _headItemMeshes = HideHead ? HeadItemMeshes(agent) : new string[0];
+                _capeItemMeshes = HideShoulders ? ItemMeshes(agent, EquipmentIndex.Cape) : new string[0];
                 Hide(entity, skeleton, count);
             }
             catch (Exception ex)
@@ -256,7 +304,7 @@ namespace BannerlordVR.VR
                 if (weapon.IsEmpty)
                     continue;
 
-                WeakGameEntity we = agent.GetWeaponEntityFromEquipmentSlot((EquipmentIndex)slot);
+                WeakGameEntity we = agent.SafeGetWeaponEntityFromEquipmentSlot((EquipmentIndex)slot);
                 if (!we.IsValid)
                     continue;
 
@@ -325,6 +373,11 @@ namespace BannerlordVR.VR
                     mesh.SetVisibilityMask(0);
                     hidden++;
                 }
+                else if (Shoulder(mesh.GetName()))
+                {
+                    mesh.SetVisibilityMask(VisibilityMaskFlags.ShadowDynamic);
+                    hidden++;
+                }
                 else
                 {
                     // Restored rather than left alone: hands_only and hide_head
@@ -351,6 +404,11 @@ namespace BannerlordVR.VR
                     if (Hides(mesh.Name))
                     {
                         mesh.SetVisibilityMask(0);
+                        hidden++;
+                    }
+                    else if (Shoulder(mesh.Name))
+                    {
+                        mesh.SetVisibilityMask(VisibilityMaskFlags.ShadowDynamic);
                         hidden++;
                     }
                     else
@@ -415,7 +473,22 @@ namespace BannerlordVR.VR
                     return true;
             }
 
-            return false;
+            return Array.IndexOf(_headItemMeshes, lower) >= 0;
+        }
+
+        /// <summary>TEST 1090: a mesh of the Cape slot's item, any LOD - drawn shadow-only.</summary>
+        private static bool Shoulder(string name)
+        {
+            if (Hiding || _capeItemMeshes.Length == 0 || string.IsNullOrEmpty(name))
+                return false;
+            string lower = WithoutLod(name.ToLowerInvariant());
+            return Array.Exists(_capeItemMeshes, n => WithoutLod(n) == lower);
+        }
+
+        private static string WithoutLod(string name)
+        {
+            int lod = name.IndexOf(".lod", StringComparison.Ordinal);
+            return lod > 0 ? name.Substring(0, lod) : name;
         }
 
         private static bool Skip(string name)
@@ -500,7 +573,7 @@ namespace BannerlordVR.VR
                 if (weapon.IsEmpty)
                     continue;
 
-                WeakGameEntity we = agent.GetWeaponEntityFromEquipmentSlot((EquipmentIndex)slot);
+                WeakGameEntity we = agent.SafeGetWeaponEntityFromEquipmentSlot((EquipmentIndex)slot);
 
                 VrLog.Info("  slot " + (EquipmentIndex)slot + ": '"
                            + (we.IsValid ? (we.Name ?? "?") : "no entity") + "', "
@@ -513,10 +586,91 @@ namespace BannerlordVR.VR
         /// <summary>Per-mission. The masks are not restored - see the class note -
         /// so this only forgets which entity was done, and the next mission's
         /// agent gets hidden on its own first frame.</summary>
+        // ---- TEST 825: "the shoulder armour disappears only after I recentre" ----
+        // Nothing here hides by position, so the probe says which it is: the mesh
+        // masked (a hide), or the eye inside/behind the pauldrons (the near plane).
+        private static long _probeDense, _probeNext;
+
+        /// <summary>TEST 825: sample densely for 4 s - called on a recentre.</summary>
+        internal static void ArmShoulderProbe()
+        {
+            _probeDense = System.Diagnostics.Stopwatch.GetTimestamp() + 4L * System.Diagnostics.Stopwatch.Frequency;
+            _probeNext = 0L;
+        }
+
+        internal static void ProbeShoulders(Agent agent, MBAgentVisuals visuals, Skeleton skeleton)
+        {
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (now < _probeNext || agent == null || visuals == null || skeleton == null || !VrCameraDriver.HasPose)
+                return;
+            bool dense = now < _probeDense;
+            if (!dense && !agent.HasMount)
+                return;
+            _probeNext = now + (long)((dense ? 0.75 : 5.0) * System.Diagnostics.Stopwatch.Frequency);
+
+            try
+            {
+                TaleWorlds.Library.MatrixFrame frame = visuals.GetFrame();
+                TaleWorlds.Library.Vec3 eye = VrCameraDriver.HeadFrame.origin;
+                var sb = new StringBuilder("TEST 825 shoulder probe" + (dense ? " (after recentre)" : "") + ": eye to");
+                int bones = skeleton.GetBoneCount();
+                for (sbyte b = 0; b < bones; b++)
+                {
+                    string name = skeleton.SafeGetBoneName(b);
+                    if (name != "neck" && name != "spine2" && name != "l_clavicle" && name != "r_clavicle")
+                        continue;
+                    TaleWorlds.Library.Vec3 at = frame.TransformToParent(skeleton.SafeGetBoneEntitialFrameWithIndex(b).origin);
+                    TaleWorlds.Library.Vec3 rel = VrCameraDriver.RoomRotation.TransformToLocal(eye - at);
+                    sb.Append(string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                        " {0} {1:F2} m (side {2:F2} fwd {3:F2} up {4:F2});", name, rel.Length, rel.x, rel.y, rel.z));
+                }
+                sb.Append(" shoulder meshes:");
+                foreach (Mesh mesh in skeleton.GetAllMeshes())
+                {
+                    if (mesh != null && (mesh.Name ?? "").IndexOf("shoulder", StringComparison.OrdinalIgnoreCase) >= 0)
+                        sb.Append(" " + mesh.Name + "=" + (int)mesh.VisibilityMask);
+                }
+                VrLog.Info(sb.ToString());
+            }
+            catch (Exception)
+            {
+                _probeNext = long.MaxValue;     // a probe never costs the mission
+            }
+        }
+
         public static void Reset()
         {
             _hiddenFor = UIntPtr.Zero;
             _hiddenCount = -1;
+        }
+
+        /// <summary>VR off (VrFlatMode): the whole body back in the render, as the
+        /// "kept" branch of Hide does for one mesh. The next VR tick hides again.</summary>
+        internal static void ShowAll(Agent agent)
+        {
+            Reset();
+            try
+            {
+                if (agent == null || !agent.IsActive() || agent.AgentVisuals == null)
+                    return;
+                GameEntity entity = agent.AgentVisuals.GetEntity();
+                Skeleton skeleton = agent.AgentVisuals.GetSkeleton();
+                int count = entity?.MultiMeshComponentCount ?? 0;
+                for (int i = 0; i < count; i++)
+                {
+                    MetaMesh mesh = entity.GetMetaMesh(i);
+                    if (mesh != null && !VrHandMesh.Owns(mesh.GetName()))
+                        mesh.SetVisibilityMask(VisibilityMaskFlags.DefaultDynamic);
+                }
+                if (skeleton != null)
+                    foreach (Mesh mesh in skeleton.GetAllMeshes())
+                        if (mesh != null && !VrHandMesh.Owns(mesh.Name))
+                            mesh.SetVisibilityMask(VisibilityMaskFlags.DefaultDynamic);
+            }
+            catch (Exception ex)
+            {
+                VrLog.Error("VR off: could not show the body again; it stays hidden until VR is back.", ex);
+            }
         }
     }
 }

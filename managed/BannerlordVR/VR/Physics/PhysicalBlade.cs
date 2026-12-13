@@ -348,7 +348,7 @@ namespace BannerlordVR.VR.Physics
                         ShieldBlock.Apply(role, ref world, s.Shown, s.BladeGrip, s.BladeTip))
                         __result = held = true;
                     // So does an enemy's blade (B&S weapons are rigidbodies).
-                    if (EnemyPhysicsSettings.Enabled && !s.Pierced && !biting && s.BladeAt != 0 && now - s.BladeAt <= Fresh &&
+                    if (EnemyPhysicsSettings.Clash && !s.Pierced && !biting && s.BladeAt != 0 && now - s.BladeAt <= Fresh &&
                         BladeClash.Apply(role, ref world, s.Shown, s.BladeGrip, s.BladeTip))
                         __result = held = true;
                     // Let go by the shield or the blade, the hand glides back to

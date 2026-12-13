@@ -50,7 +50,14 @@ namespace BannerlordVR.VR
     {
         internal static readonly bool Enabled = VrConfig.Bool("xbow_manual", true);
 
-        private static readonly float SpanS = Math.Max(0.1f, VrConfig.Float("xbow_span_s", 2.0f));
+        /// <summary>TEST 970: the full draw at vanilla's skill-0 reload speed
+        /// (VanillaBaseReload); a better crossbowman draws faster, as vanilla
+        /// reloads faster. 1.43 = the old 2 s, 40% faster; TEST 981: 10% slower
+        /// again, 1.59.</summary>
+        private static readonly float SpanS = Math.Max(0.1f, VrConfig.Float("xbow_span_s", 1.59f));
+        private const float VanillaBaseReload = 0.93f;     // AgentStatCalculateModel's ReloadSpeed before skill
+        private const float VanillaSkillPerPoint = 0.0007f; // DefaultSkillEffects.CrossbowReloadSpeed
+        private static readonly float SkillPerPoint = VrConfig.Float("xbow_skill_per_point", 0.32f / 300f);
         private static readonly float SeatM = VrConfig.Float("xbow_seat_m", 0.08f);
         private static readonly float StringGrabM = VrConfig.Float("xbow_string_grab_m", 0.08f);
         /// <summary>TEST 375: how far off the stock's body a grip still takes it
@@ -78,10 +85,22 @@ namespace BannerlordVR.VR
         private static readonly float PalmRollDeg = VrConfig.Float("xbow_palm_roll_deg", 0f);
         private static readonly float PalmBackM = VrConfig.Float("xbow_palm_back_m", 0.10f);
 
-        /// <summary>TEST 564: with both hands on, the right aims the stock; the
-        /// left hand turns with it by up to this (0 = never, the stock turns in a
-        /// still hand and slides out of its fingers).</summary>
-        private static readonly float PalmFollowRad = VrConfig.Float("xbow_palm_follow_max_deg", 90f) * DegToRad;
+        /// <summary>TEST 962: a grip takes the crossbow only this close to its
+        /// measured stock (VrDrawnBow.TryStock) - not out of the air.</summary>
+        private static readonly float TouchM = VrConfig.Float("xbow_touch_m", 0.04f);
+
+        /// <summary>TEST 962: the main hand on the stock is held as the left is
+        /// (TEST 560's palm), fixed in the crossbow's frame: the stock from the
+        /// heel toward the thumb, turned xbow_grip_diag_deg toward the fingers,
+        /// rolled xbow_grip_roll_deg about the stock. The controller's turn never
+        /// reaches it; the tool's held-hand pose (TEST 960) fine-tunes it. TEST
+        /// 963: the left hand's numbers unless set, so both hands hold alike.</summary>
+        private static readonly float GripDiagDeg = VrConfig.Float("xbow_grip_diag_deg", PalmDiagDeg);
+        private static readonly float GripRollDeg = VrConfig.Float("xbow_grip_roll_deg", PalmRollDeg);
+
+        /// <summary>TEST 962: a hand's grab and release - onto the stock and back
+        /// to its controller - eased over this, not snapped.</summary>
+        private static readonly float GripEaseS = VrConfig.Float("xbow_grip_ease_s", 0.2f);
 
         private const float Down = 0.7f;
         private const float Up = 0.4f;
@@ -106,69 +125,170 @@ namespace BannerlordVR.VR
         /// carrying hand bone's frame (what the fingers close on), and where along
         /// the stock (item z) the hand is.</summary>
         private static MatrixFrame _palmLocal;
-        private static bool _havePalm;
         private static float _palmZ;
-        private static bool _palmOn;
         private static bool _palmEver;
         private static bool _loggedPalm;
 
-        /// <summary>TEST 564: last tick's turn of the stock off the palm hold,
-        /// put on the left hand's target (AdjustHand) and taken back off the drawn
-        /// hand before the hold is built again (Palm) - never fed back.</summary>
-        private static Vec3 _turnAxis;
-        private static float _turnAngle;
         private static Mission _stateMission;
         private static EquipmentIndex _stateSlot = EquipmentIndex.None;
         private static string _stateItem;
 
         private static bool _owned;
-        private static MatrixFrame _mainLocal;
-        private static bool _haveMainLocal;
 
-        /// <summary>TEST 373d: where the main hand took the stock, in the item's
-        /// own space - grabbed at the trigger, held at the trigger.</summary>
-        private static Vec3 _mainInItem;
-        private static bool _haveMainInItem;
+        // TEST 963: ONE crossbow, carried by whichever hand holds it - per hand
+        // (HandRole): its target as VrWeaponHands drives it this tick (_ctrl, set
+        // in AdjustHand before anything moves it), the crossbow's entity in that
+        // frame from the moment it took hold (_inCtrl - re-taken at every grab and
+        // release, so a hand-off never moves the crossbow), the hand drawn on the
+        // stock in the item's space (_targetInItem), and how far it is there
+        // (_blend, eased). With both on, the off hand carries it and it turns about
+        // that hand so _aimLocal (item space) stays on the main hand's target.
+        // TEST 966: kept in VrCameraDriver.Anchor's frame and read back through the
+        // anchor of the moment - a hand read a tick old (the main hand is driven
+        // before the off hand) on a galloping horse was a whole tick of the
+        // horse's move off: the right hand shook on the stock and on the string.
+        private static readonly MatrixFrame[] _ctrlLocal = new MatrixFrame[2];
 
-        /// <summary>TEST 375: the main hand's target moved onto that spot.</summary>
-        private static Vec3 _handShift;
-        private static bool _haveShift;
-        private const float MaxShiftM = 0.30f;
-        private static MatrixFrame _mainHandWorld;
+        private static MatrixFrame Ctrl(int r) => VrCameraDriver.Anchor.TransformToParent(_ctrlLocal[r]);
+
+        private static void SetCtrl(int r, MatrixFrame world)
+        {
+            _ctrlLocal[r] = VrCameraDriver.Anchor.TransformToLocalNonOrthogonal(world);
+        }
+        private static readonly bool[] _ctrlSeen = new bool[2];
+        private static readonly bool[] _haveCtrl = new bool[2];
+        private static readonly MatrixFrame[] _inCtrl = new MatrixFrame[2];
+        private static readonly MatrixFrame[] _targetInItem = new MatrixFrame[2];
+        private static readonly bool[] _haveTarget = new bool[2];
+        private static readonly float[] _blend = new float[2];
+        private static MatrixFrame _meshLocal = MatrixFrame.Identity;
+        private static Vec3 _aimLocal;
+        private static bool _anchored;
+        private static int _anchorStamp;
+
+        // TEST 965: the off hand's own carry and hold as anchored - its pose - and
+        // the glide back to them when the main hand lets go, as a weapon held in
+        // two hands goes back to its pose in one (xbow_return_s).
+        private static readonly float ReturnS = VrConfig.Float("xbow_return_s", 0.35f);
+        private static MatrixFrame _offNaturalIn, _offNaturalTarget, _returnFrom, _returnTargetFrom;
+        private static float _returnT = 1f;
+
+        private static MatrixFrame OffCarry() =>
+            _returnT < 1f ? VrSkinnedWeapon.GlideAt(_returnFrom, _inCtrl[1], _returnT) : _inCtrl[1];
+
+        private static MatrixFrame OffTarget() =>
+            _returnT < 1f ? VrSkinnedWeapon.GlideAt(_returnTargetFrom, _targetInItem[1], _returnT) : _targetInItem[1];
         private static Vec3 _mainGripPoint;
         private static Vec3 _mainGripAxis;
         private static bool _haveMainGrip;
 
         /// <summary>TEST 375: from VrWeaponHands, on each hand's target before the
-        /// arm solve - the main hand is drawn on the stock where it took it, not
-        /// where the controller slid to.</summary>
+        /// arm solve. TEST 963: a hand holding the crossbow is drawn on its stock
+        /// where it took it, the crossbow where its controllers carry it now.</summary>
         internal static void AdjustHand(HandRole role, ref MatrixFrame world)
         {
-            if (role == HandRole.Main)
-                _mainHandWorld = world;
+            int r = (int)role;
+            SetCtrl(r, world);
+            _ctrlSeen[r] = true;
+            _haveCtrl[r] = true;
             if (!_owned)
                 return;
 
-            // TEST 564: the left hand turns with the stock the right hand aims.
-            if (role == HandRole.Off)
+            // TEST 463: the hand pulling the string is drawn ON it - the string is
+            // slower than the hand (xbow_span_s), and the hand ran past it. TEST
+            // 966: kept in the crossbow's frame, where this tick carries it - in
+            // the world it was a tick of a gallop behind.
+            if (role == HandRole.Main && _stringHeld)
             {
-                if (_turnAngle > 0f)
-                    world.rotation = TurnMat(world.rotation, _turnAxis, _turnAngle);
+                if (_anchored)
+                    world.origin = Carried().TransformToParent(_stringInEntity);
                 return;
             }
 
-            // TEST 463: the hand pulling the string is drawn ON it - the string is
-            // slower than the hand (xbow_span_s), and the hand ran past it.
-            // ponytail: last tick's string, so the holding hand's move shows a tick
-            // late; keep it in the crossbow's frame if that is ever seen.
-            if (_stringHeld)
-                world.origin = _stringAt;
-            else if (_haveShift)
-                world.origin += _handShift;
+            // ponytail: the main hand is driven first, so it sees the off hand's
+            // target a tick old - only the turn about the off hand, never the grip.
+            if (_anchored && _haveTarget[r] && _blend[r] > 0f)
+                world = VrSkinnedWeapon.GlideAt(world,
+                    Carried().TransformToParent(_meshLocal).TransformToParent(r == 1 ? OffTarget() : _targetInItem[r]),
+                    _blend[r]);
+        }
+
+        private static bool Holding(HandRole role) =>
+            _hold[(int)(role == HandRole.Main ? VrHandSlots.MainController : VrHandSlots.OffController)];
+
+        /// <summary>TEST 963: the crossbow's entity from the hands holding it - the
+        /// off hand's carry, turned about that hand so the main hand's spot stays
+        /// on its target; either hand alone carries it as it took it.</summary>
+        private static MatrixFrame Carried()
+        {
+            if (!Holding(HandRole.Off))
+                return Ctrl(0).TransformToParent(_inCtrl[0]);
+
+            MatrixFrame e = Ctrl(1).TransformToParent(OffCarry());
+            if (!Holding(HandRole.Main))
+                return e;
+
+            MatrixFrame item = e.TransformToParent(_meshLocal);
+            Vec3 pivot = _haveTarget[1] ? item.TransformToParent(OffTarget().origin) : e.origin;
+            return AlignTurn(pivot, item.TransformToParent(_aimLocal), Ctrl(0).origin, out Vec3 axis, out float angle)
+                ? TurnAbout(e, pivot, axis, angle)
+                : e;
+        }
+
+        /// <summary>TEST 963: this hand carries the crossbow as it is now - a
+        /// grab, or the other hand letting go - so nothing moves.</summary>
+        private static void TakeCarry(HandRole role, MatrixFrame entity)
+        {
+            _inCtrl[(int)role] = Ctrl((int)role).TransformToLocalNonOrthogonal(entity);
+        }
+
+        /// <summary>TEST 963: the off hand's first hold (the crossbow drawn, or
+        /// its pose edited in the tool): the palm hold built on the hand where its
+        /// controller is (TEST 560), or the pose the game drew; the hand stays put.</summary>
+        private static void Anchor(VrHand off, MatrixFrame skinned, MatrixFrame meshLocal, Vec3 seatLocal, int stamp)
+        {
+            MatrixFrame start = skinned;
+            if (VrWeaponHands.TryBoneInTarget(HandRole.Off, out MatrixFrame boneInTarget)
+                && PalmEntity(off, Ctrl(1).TransformToParent(boneInTarget), meshLocal, seatLocal, out MatrixFrame palm))
+                start = palm;
+
+            TakeCarry(HandRole.Off, start);
+            _targetInItem[1] = start.TransformToParent(meshLocal).TransformToLocalNonOrthogonal(Ctrl(1));
+            _haveTarget[1] = true;
+            _blend[1] = 1f;
+            FingerHold(HandRole.Off, Vec3.Zero);
+            _anchored = true;
+            _anchorStamp = stamp;
+            _offNaturalIn = _inCtrl[1];
+            _offNaturalTarget = _targetInItem[1];
+            _returnT = 1f;
+        }
+
+        /// <summary>TEST 965: the main hand let go - the off hand takes it back
+        /// to its own pose from where it was aimed, smoothly.</summary>
+        private static void ReturnToPose(MatrixFrame entity)
+        {
+            _returnFrom = Ctrl(1).TransformToLocalNonOrthogonal(entity);
+            _returnTargetFrom = OffTarget();
+            _inCtrl[1] = _offNaturalIn;
+            _targetInItem[1] = _offNaturalTarget;
+            _returnT = 0f;
+            FingerHold(HandRole.Off, Vec3.Zero);
+        }
+
+        /// <summary>TEST 965: a return cut short (a hand took hold) stays where it
+        /// had got to.</summary>
+        private static void EndReturn()
+        {
+            if (_returnT >= 1f)
+                return;
+            _inCtrl[1] = OffCarry();
+            _targetInItem[1] = OffTarget();
+            _returnT = 1f;
         }
 
         /// <summary>TEST 463: where the string is while the main hand pulls it.</summary>
-        private static Vec3 _stringAt;
+        private static Vec3 _stringInEntity;
         private static float _lastTime;
         private static float _pulseAt;
         private static long _logAt;
@@ -177,9 +297,23 @@ namespace BannerlordVR.VR
         private static bool _dumpedFirstShot;
         private static string _warnedSeat;
 
+        /// <summary>TEST 1045: where the string was last pulled to (entity space) - a
+        /// thrown crossbow flies with it, still cocked; null at rest.</summary>
+        internal static Vec3? PullInEntity(string itemId) =>
+            _span > 0f && itemId == _stateItem ? _pullInEntity : (Vec3?)null;
+
+        private static Vec3 _pullInEntity;
+
         /// <summary>A crossbow is ours this tick (as of the last one). VrBow
         /// leaves the arrow model and the drawn bow to it.</summary>
         internal static bool Active => _owned;
+
+        /// <summary>The tutorial's steps: a bolt in the seat, the string at the nut.</summary>
+        internal static bool Seated => _owned && _bolt == Bolt.Seated;
+        internal static bool Cocked => _owned && _span >= 1f;
+
+        /// <summary>TEST 1240: the main hand while it holds a bolt not yet seated.</summary>
+        internal static VrHand? HeldBoltBy => _owned && _bolt == Bolt.Held ? VrHandSlots.MainController : (VrHand?)null;
 
         /// <summary>The main controller while it is not on the stock: the hand
         /// that loads. VrHolster leaves the back to it.</summary>
@@ -214,7 +348,12 @@ namespace BannerlordVR.VR
         /// the engine's shot bound - VrBow's gates.</summary>
         internal static bool Owns(Agent agent)
         {
-            if (!Enabled || _broken || !VrHolster.Ready(agent))
+            return Enabled && !_broken && VrHolster.Ready(agent) && Wields(agent);
+        }
+
+        private static bool Wields(Agent agent)
+        {
+            if (agent == null || !agent.IsActive())
                 return false;
 
             MissionWeapon wielded = agent.WieldedWeapon;
@@ -231,7 +370,13 @@ namespace BannerlordVR.VR
             {
                 Mission mission = Mission.Current;
                 Agent agent = mission?.MainAgent;
-                if (!Owns(agent) || !VrCameraDriver.HasPose
+
+                // TEST 964: the VR panel open freezes the crossbow in the hands
+                // holding it. Ready() stands everything down for the panel, and the
+                // crossbow went back to the game's right hand - its hand poses could
+                // not be tuned with it held. Nothing is grabbed, let go or shot.
+                bool panel = _owned && VrMenu.Open;
+                if (!(panel ? Enabled && !_broken && Wields(agent) : Owns(agent)) || !VrCameraDriver.HasPose
                     || NativeMethods.bvr_get_input_state(out BvrInputState input, battleGrip: true) != (int)BvrStatus.Ok)
                 {
                     StandDown();
@@ -242,7 +387,7 @@ namespace BannerlordVR.VR
                 Skeleton skeleton = visuals?.GetSkeleton();
                 if (skeleton == null
                     || !VrSkinnedWeapon.TryGetVisual(HandRole.Main, out MatrixFrame skinned, out List<MetaMesh> meshes,
-                                                     out _, out _)
+                                                     out int stamp, out _)
                     || meshes == null || meshes.Count == 0)
                 {
                     StandDown();
@@ -271,64 +416,50 @@ namespace BannerlordVR.VR
                 VrBow.HideLoadedArrow(agent, visuals, skeleton, slot, quiver);
                 VrBow.LoadArrow(mission, agent, quiver);
 
-                // Where the crossbow is: in the left hand on its tuned pose (the
-                // entity's origin IS the left hand's hold); with the right on the
-                // stock too, turned about the left so the stock's start meets the
-                // right; carried by the right alone as it was when the left let go.
-                // TEST 562: the right hand on the stock carries the crossbow's weight
-                // with the left (VrWeight) - the stock aims at its trailing target.
-                Vec3 mainPoint = _hold[(int)main] && VrWeight.TryOut(HandRole.Main, out Vec3 weighted)
-                    ? weighted
-                    : VrWeaponHands.HandPoint(main, ms);
+                // TEST 963: where the crossbow is - carried by the hands holding it
+                // (Carried), from their targets this tick. A hand VrWeaponHands did
+                // not drive (asleep, sampling) keeps the frame from its controller.
+                // TEST 562: VrWeight's lag is in those targets already.
+                Refresh(HandRole.Main, ms);
+                Refresh(HandRole.Off, os);
+                Vec3 mainPoint = Ctrl(0).origin;
                 Vec3 offPoint = VrWeaponHands.HandPoint(off, os);
-                MatrixFrame mainCtl = VrCameraDriver.StageToHand(ms.GripOrientation, ms.GripPosition);
                 MatrixFrame meshLocal = meshes[0].Frame;
+                _meshLocal = meshLocal;
                 Vec3 seatLocal = SeatLocal(xbow.Item);
 
-                MatrixFrame entity = skinned;
-                Vec3 pivot = skinned.origin;
-                _havePalm = _hold[(int)off] && Palm(off, meshLocal, seatLocal, ref entity, ref pivot);
-                bool turned = false;
-                if (_hold[(int)off])
-                {
-                    // TEST 373d: the point the right hand took, not the item origin
-                    // (the vanilla finger attach, which put the hand on top).
-                    Vec3 gripLocal = _haveMainInItem ? _mainInItem : Vec3.Zero;
-                    if (_hold[(int)main] && ms.IsActive != 0
-                        && AlignTurn(pivot, entity.TransformToParent(meshLocal).TransformToParent(gripLocal), mainPoint,
-                                     out Vec3 axis, out float angle))
-                    {
-                        entity = TurnAbout(entity, pivot, axis, angle);
+                // A pose edited in the tool while the off hand holds it alone moves
+                // the crossbow there, as it always has (TEST 569).
+                // Not while the right hand has it too: a release then must not jump.
+                // TEST 965: and the off hand alone follows the game's placement while
+                // the grip settles (TEST 272). TEST 966: a draw from the holster flies
+                // into the hand (TEST 331b) - shown as the game places it and anchored
+                // only once it has landed, from the frame a wheel draw gets: a glide
+                // frame (unscaled, mid-turn) anchored for good drew it misshapen.
+                bool offAlone = !_hold[(int)main] && _hold[(int)off];
+                bool settling = !VrSkinnedWeapon.TryGripLocal(HandRole.Main, out _);
+                if (offAlone && _returnT >= 1f && VrSkinnedWeapon.Gliding(HandRole.Main))
+                    _anchored = false;
+                else if (_haveCtrl[1] && (!_anchored
+                                          || (offAlone && _returnT >= 1f && (settling || stamp != _anchorStamp))))
+                    Anchor(off, skinned, meshLocal, seatLocal, stamp);
+                else if (!offAlone)
+                    _anchorStamp = stamp;
+                _returnT = Math.Min(1f, _returnT + (ReturnS > 0f ? dt / ReturnS : 1f));
 
-                        // TEST 564: the left hand turns with it (AdjustHand, next
-                        // tick), so the stock stays in the wrap the fingers closed on.
-                        if (_havePalm && PalmFollowRad > 0f)
-                        {
-                            _turnAxis = axis;
-                            _turnAngle = Math.Min(angle, PalmFollowRad);
-                            turned = true;
-                        }
-                    }
-                }
+                float ease = GripEaseS > 0f ? dt / GripEaseS : 1f;
+                for (int r = 0; r < 2; r++)
+                    _blend[r] = Holding((HandRole)r) ? Math.Min(1f, _blend[r] + ease) : Math.Max(0f, _blend[r] - ease);
 
-                if (!turned)
-                    _turnAngle = 0f;
-                else if (_hold[(int)main] && _haveMainLocal)
-                {
-                    entity = mainCtl.TransformToParent(_mainLocal);
-                }
-
+                MatrixFrame entity = _anchored ? Carried() : skinned;
                 MatrixFrame item = entity.TransformToParent(meshLocal);
-                Vec3 seat = item.TransformToParent(seatLocal);
-                // The left hand's hold: the palm's spot on the stock (TEST 560), or
-                // the old pose's entity origin.
-                _palmOn |= _havePalm;
-                Vec3 fore = _palmOn ? item.TransformToParent(new Vec3(0f, 0f, _palmZ)) : entity.origin;
-                Vec3 fwd = item.rotation.u.NormalizedCopy();
+                Vec3 seat = item.TransformToParent(CentredSeat(seatLocal, xbow.Item?.StringId, out Vec3 along));
+                Vec3 fwd = item.rotation.TransformToParent(along).NormalizedCopy();
                 Vec3 rest = VrDrawnBow.TryString(out _, out _, out Vec3 restLocal)
                     ? entity.TransformToParent(restLocal)
                     : seat + fwd * 0.25f;
                 Vec3 stringNow = rest + (seat - rest) * _span;
+                _pullInEntity = entity.TransformToLocalNonOrthogonal(stringNow);   // TEST 1045
 
                 if (!_loggedOn)
                 {
@@ -340,9 +471,10 @@ namespace BannerlordVR.VR
                 }
 
                 // --- the main hand: stock, bolt, string ----------------------
-                if (ms.IsActive == 0)
+                if (ms.IsActive == 0 || panel)
                 {
                     Follow(main, ms);
+                    _triggerDown = ms.Grip >= (_triggerDown ? Up : Down);
                 }
                 else
                 {
@@ -352,7 +484,7 @@ namespace BannerlordVR.VR
                     _gripDown[(int)main] = pressed;
 
                     if (edge && !_hold[(int)main])
-                        Press(agent, xbow, ammo, quiver, main, mainPoint, item, stringNow, seatLocal);
+                        Press(agent, xbow, ammo, quiver, main, mainPoint, entity, item, stringNow, seatLocal);
                     else if (released)
                         ReleaseMain(agent, main, off, mainPoint, slot, entity);
 
@@ -372,7 +504,8 @@ namespace BannerlordVR.VR
                     if (_stringHeld)
                         Pull(mission, agent, xbow, main, off, mainPoint, rest, seat, dt, now);
                     if (_stringHeld)
-                        _stringAt = rest + (seat - rest) * _span;
+                        _stringInEntity = entity.TransformToLocalNonOrthogonal(
+                            new MatrixFrame(Mat3.Identity, rest + (seat - rest) * _span)).origin;
 
                     // The physical trigger (logical Grip under the swap): the shot.
                     bool trig = ms.Grip >= (_triggerDown ? Up : Down);
@@ -383,7 +516,7 @@ namespace BannerlordVR.VR
                 }
 
                 // --- the off hand: the fore-stock ----------------------------
-                if (os.IsActive == 0)
+                if (os.IsActive == 0 || panel)
                 {
                     Follow(off, os);
                 }
@@ -396,22 +529,24 @@ namespace BannerlordVR.VR
 
                     if (edge && !_hold[(int)off] && _owned)
                     {
-                        // TEST 375: anywhere on the stock's body, or at its own hold.
-                        float d = Math.Min((offPoint - fore).Length,
-                                           OnStock(item.rotation.TransformToLocal(offPoint - item.origin), seatLocal, out _));
-                        if (d <= BodyM)
+                        // TEST 962: on the stock's own body, never out of the air.
+                        // TEST 963: the crossbow stays where it is; the hand goes onto it.
+                        if (Touches(item.rotation.TransformToLocal(offPoint - item.origin), seatLocal, out float d,
+                                    out Vec3 middle))
                         {
-                            // Back onto its own pose, gliding from where it is seen.
                             _hold[(int)off] = true;
-                            _haveMainLocal = false;
-                            VrSkinnedWeapon.Glide(HandRole.Main, item);
+                            _returnT = 1f;
+                            TakeCarry(HandRole.Off, entity);
+                            _aimLocal = item.TransformToLocal(Ctrl(0).origin);
+                            bool palm = GripOnStock(HandRole.Off, off, item, middle);
                             Pulse(off, 0.4f, 0.03f);
-                            Log("TEST 373c hold: the off hand took the front back (" + F(d) + " m).");
+                            Log("TEST 963 hold: the off hand took it back " + F(d) + " m off its body at " + V(middle)
+                                + (palm ? ", palm up under it" : ", as it took hold") + " - the crossbow stays put.");
                         }
                         else
                         {
-                            Miss("the off hand is " + F(d) + " m off the crossbow's body (xbow_body_m "
-                                 + F(BodyM) + ")");
+                            Miss("the off hand is " + F(d) + " m off the crossbow's body (xbow_touch_m "
+                                 + F(TouchM) + ")");
                         }
                     }
                     else if (released && _hold[(int)off])
@@ -424,8 +559,7 @@ namespace BannerlordVR.VR
                         }
 
                         // The right hand carries it as it is now, until the left comes back.
-                        _mainLocal = mainCtl.TransformToLocal(entity);
-                        _haveMainLocal = true;
+                        TakeCarry(HandRole.Main, entity);
                         Log("TEST 373c hold: the off hand let go; the main hand holds it alone (its trigger still shoots).");
                     }
                 }
@@ -433,31 +567,25 @@ namespace BannerlordVR.VR
                 if (!_owned)
                     return;     // dropped by the main hand above
 
-                // TEST 375: the right hand stays on the spot it took. Two hands only
-                // fix the stock's direction, so the controller slid along it as the
-                // hands moved apart; the arm is drawn to the spot instead (applied
-                // to next tick's hand target in VrWeaponHands - the spot moves only
-                // as the hands' spacing does, so a tick's age does not show).
-                _haveShift = false;
-                if (_hold[(int)main] && _hold[(int)off] && _haveMainInItem && ms.IsActive != 0)
-                {
-                    Vec3 shift = item.TransformToParent(_mainInItem) - mainPoint;
-                    if (shift.Length <= MaxShiftM)
-                    {
-                        _handShift = shift;
-                        _haveShift = true;
-                    }
-                }
-
                 // --- what is seen ---------------------------------------------
                 VrDrawnBow.ShowAt(mission.Scene, entity, _span > 0f ? rest + (seat - rest) * _span : (Vec3?)null);
 
                 if (_bolt == Bolt.Seated)
-                    VrBow.PlaceAt(seat, fwd);
+                    VrBow.PlaceAt(seat, fwd, item.rotation.s);
                 else if (_bolt == Bolt.Held)
-                    VrBow.PlaceAt(NockAt(ms), VrCameraDriver.StageToHand(ms.AimOrientation, ms.AimPosition).rotation.f);
+                {
+                    // TEST 1240: the hand pass puts it on the drawn hand; this only without posed hands.
+                    if (!VrAmmoPose.PlacedRecently)
+                        VrBow.PlaceAt(NockAt(ms), VrCameraDriver.StageToHand(ms.AimOrientation, ms.AimPosition).rotation.f);
+                }
                 else
                     VrBow.HideArrow();
+
+                // The tutorial's "put it here": a glowing bolt in the seat until one is in.
+                if (_bolt != Bolt.Seated && VrTutorial.Guiding(VrTutorial.Step.Loaded))
+                    VrBow.PlaceGhost(seat, fwd, item.rotation.s);
+                else
+                    VrBow.HideGhost();
             }
             catch (Exception ex)
             {
@@ -490,12 +618,13 @@ namespace BannerlordVR.VR
             if (_bolt == Bolt.Held)
                 _bolt = Bolt.None;
             _stringHeld = false;
-            _palmOn = false;
-            _turnAngle = 0f;
+            _anchored = false;
+            _palmEver = false;
+            _returnT = 1f;
+            _blend[0] = _blend[1] = 0f;
+            _haveTarget[0] = _haveTarget[1] = false;
             _hold[(int)off] = true;
             _hold[(int)main] = false;
-            _haveMainLocal = false;
-            _haveMainInItem = false;
             _haveMainGrip = false;
             _gripDown[(int)main] = ms.Trigger >= Down;
             _gripDown[(int)off] = os.Trigger >= Down;
@@ -510,7 +639,7 @@ namespace BannerlordVR.VR
         /// <summary>A main-hand grip press while it is not on the stock: a bolt
         /// from behind the head, the string, or the stock - in that order.</summary>
         private static void Press(Agent agent, MissionWeapon xbow, int ammo, EquipmentIndex quiver, VrHand main,
-                                  Vec3 hand, MatrixFrame item, Vec3 stringNow, Vec3 seatLocal)
+                                  Vec3 hand, MatrixFrame entity, MatrixFrame item, Vec3 stringNow, Vec3 seatLocal)
         {
             Vec3 local = VrBow.BodyLocal(hand);
             bool cocked = _span >= 1f;
@@ -545,39 +674,159 @@ namespace BannerlordVR.VR
                     return;
                 }
 
-                _spanS = saddle ? SpanS * MountedSpanMult : SpanS;
+                // TEST 970: as fast as vanilla reloads it - the agent's ReloadSpeed
+                // (crossbow skill, perks, the riding penalty) against its skill-0
+                // base; xbow_span_s is the full draw at that base.
+                float reload = agent.AgentDrivenProperties.ReloadSpeed;
+                // TEST 981: the skill counts xbow_skill_per_point (+32% at 300), not
+                // vanilla's 0.07%/point (+21%) - vanilla's skill factor swapped out.
+                int skill = MissionGameModels.Current?.AgentStatCalculateModel?.GetEffectiveSkill(agent,
+                                DefaultSkills.Crossbow) ?? 0;
+                reload *= (1f + SkillPerPoint * skill) / (1f + VanillaSkillPerPoint * skill);
+                _spanS = SpanS * VanillaBaseReload / Math.Max(0.1f, reload) * (saddle ? MountedSpanMult : 1f);
                 _stringHeld = true;
                 Pulse(main, 0.3f, 0.02f);
-                Log("TEST 373 string: taken " + F(toString) + " m from it" + (saddle
-                    ? "; TEST 561: a heavy crossbow in the saddle, full in " + F(_spanS) + " s." : "."));
+                Log("TEST 373 string: taken " + F(toString) + " m from it; TEST 970: reload speed " + F(reload)
+                    + " (crossbow skill " + skill + ", base " + F(VanillaBaseReload) + "), full in " + F(_spanS) + " s"
+                    + (saddle ? " (TEST 561: a heavy crossbow in the saddle)." : "."));
                 return;
             }
 
-            // TEST 375: the stock is taken where the hand is ON it - anywhere
-            // along its body, within xbow_body_m - and held exactly there.
+            // TEST 962: the stock is taken only where the hand is ON its body
+            // (xbow_touch_m), and held on its middle there, fixed in its frame.
             Vec3 inItem = item.rotation.TransformToLocal(hand - item.origin);
-            float toStock = OnStock(inItem, seatLocal, out float along);
-            if (toStock <= BodyM)
+            if (Touches(inItem, seatLocal, out float toStock, out Vec3 middle))
             {
                 // The left keeps it; the stock turns to keep the spot this hand
-                // took (TEST 373d) on the line to it.
+                // took (TEST 373d) on the line to it - from here, so nothing moves.
                 _hold[(int)main] = true;
-                _mainInItem = inItem;
-                _haveMainInItem = true;
-                _mainGripPoint = _mainHandWorld.TransformToLocalNonOrthogonal(
-                    item.TransformToParent(new Vec3(0f, seatLocal.y - 0.02f, inItem.z)));
-                _mainGripAxis = _mainHandWorld.rotation.TransformToLocal(item.rotation.u).NormalizedCopy();
-                _haveMainGrip = _mainGripAxis.LengthSquared > 0.9f;
+                EndReturn();
+                TakeCarry(HandRole.Main, entity);
+                _aimLocal = item.TransformToLocal(Ctrl(0).origin);
+                bool palm = GripOnStock(HandRole.Main, main, item, middle);
                 Pulse(main, 0.4f, 0.03f);
-                Log("TEST 375 hold: the main hand took the stock " + F(along) + " m along it, " + F(toStock)
-                    + " m off its line, at " + V(_mainInItem) + " in the item's space (x side, y up, z along) - "
-                    + "held there; its trigger shoots.");
+                Log("TEST 962 hold: the main hand took the stock " + F(toStock) + " m off its body, held on its middle "
+                    + V(middle) + " in the item's space (x side, y up, z along), "
+                    + (palm ? "palm up under it, fixed in the crossbow's frame" : "as it took hold (no fitted palm)")
+                    + "; its trigger shoots.");
                 return;
             }
 
             Miss("main hand at (" + F(local.x) + ", " + F(local.y) + ", " + F(local.z) + ") body-local from the ears; string "
                  + F(toString) + " m (xbow_string_grab_m " + F(StringGrabM) + (cocked ? ", cocked" : "") + "), stock "
-                 + F(toStock) + " m off its body (xbow_body_m " + F(BodyM) + "); bolts: " + VrHolster.BackZoneText);
+                 + F(toStock) + " m off its body (xbow_touch_m " + F(TouchM) + "); bolts: " + VrHolster.BackZoneText);
+        }
+
+        /// <summary>
+        /// TEST 962: whether an item-space point is on the crossbow - within
+        /// xbow_touch_m of its stock as measured (VrDrawnBow.TryStock: its own
+        /// cross-section where the point is along it, the box's ends) - how far
+        /// off it is, and the stock's middle there. Until the crossbow is
+        /// measured, the old line (OnStock, xbow_body_m).
+        /// </summary>
+        private static bool Touches(Vec3 p, Vec3 seatLocal, out float d, out Vec3 middle)
+        {
+            if (!VrDrawnBow.TryBox(out Vec3 min, out Vec3 max) || !VrDrawnBow.TryStock(p.z, out Vec3 lo, out Vec3 hi))
+            {
+                d = OnStock(p, seatLocal, out float along);
+                float back = VrDrawnBow.TryBox(out Vec3 boxMin, out _) ? boxMin.z : -0.30f;
+                middle = new Vec3(0f, seatLocal.y - 0.02f, back + along);
+                return d <= BodyM;
+            }
+
+            float z = Math.Max(min.z, Math.Min(max.z, p.z));
+            middle = new Vec3((lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, z);
+            float dx = Math.Max(0f, Math.Max(lo.x - p.x, p.x - hi.x));
+            float dy = Math.Max(0f, Math.Max(lo.y - p.y, p.y - hi.y));
+            float dz = p.z - z;
+            d = (float)Math.Sqrt(dx * dx + dy * dy + dz * dz);
+            return d <= TouchM;
+        }
+
+        /// <summary>
+        /// TEST 962/963: a hand's hold on the stock at <paramref name="middle"/>,
+        /// fixed in the item's frame. With a fitted palm (five-finger hands) and
+        /// the hand bone measured against its target: the palm-up hold (PalmItem -
+        /// xbow_palm_* for the off hand, with the tool's weapon pose as TEST 569
+        /// has it; xbow_grip_* for the main) - the hand bone placed so the stock
+        /// runs through its palm channel, then the target that puts the bone
+        /// there. Otherwise the hand as it took hold (the main hand moved onto the
+        /// middle). True for the palm hold.
+        /// </summary>
+        private static bool GripOnStock(HandRole role, VrHand hand, MatrixFrame item, Vec3 middle)
+        {
+            int r = (int)role;
+            bool main = role == HandRole.Main;
+            bool palm = false;
+            if (VrWeaponHands.TryBoneInTarget(role, out MatrixFrame boneInTarget) && (main || UsePalmPose)
+                && VrHandMesh.TryPalm((int)hand, out Vec3 channel, out Vec3 normal, out Vec3 fingers, out Vec3 thumb))
+            {
+                _targetInItem[r] = PalmTarget(channel, normal, fingers, thumb, middle,
+                                              (main ? GripDiagDeg : PalmDiagDeg) * DegToRad,
+                                              (main ? GripRollDeg : PalmRollDeg) * DegToRad,
+                                              main ? MatrixFrame.Identity : VrSkinnedWeapon.PoseShift(HandRole.Main),
+                                              boneInTarget);
+                palm = true;
+            }
+            else
+            {
+                _targetInItem[r] = item.TransformToLocalNonOrthogonal(Ctrl(r));
+                if (main)
+                    _targetInItem[r].origin = middle;
+            }
+
+            _haveTarget[r] = true;
+            FingerHold(role, middle);
+            return palm;
+        }
+
+        /// <summary>TEST 963: what the fingers close on - the main hand: the
+        /// stock's line in its hand bone's frame (TryMainGrip); the off hand: the
+        /// crossbow in its hand bone's frame (TryPalmLocal).</summary>
+        private static void FingerHold(HandRole role, Vec3 middle)
+        {
+            bool known = VrWeaponHands.TryBoneInTarget(role, out MatrixFrame boneInTarget);
+            MatrixFrame target = _targetInItem[(int)role];
+            if (role == HandRole.Off)
+            {
+                if (!known)
+                    return;
+                _palmLocal = target.TransformToParent(boneInTarget).TransformToLocalNonOrthogonal(MatrixFrame.Identity);
+                _palmEver = true;
+                return;
+            }
+
+            Vec3 point = target.TransformToLocal(middle);
+            Vec3 axis = target.rotation.TransformToLocal(new Vec3(0f, 0f, 1f));
+            if (known)
+            {
+                point = boneInTarget.TransformToLocalNonOrthogonal(point);
+                axis = boneInTarget.rotation.TransformToLocal(axis);
+            }
+            _mainGripPoint = point;
+            _mainGripAxis = axis.NormalizedCopy();
+            _haveMainGrip = _mainGripAxis.LengthSquared > 0.9f;
+        }
+
+        /// <summary>TEST 962: the hand's target in the item's space for the palm
+        /// hold at <paramref name="middle"/> - the item placed on the palm
+        /// (PalmItem; TEST 963: on a hand bone of the measured scale) with
+        /// <paramref name="middle"/> on the channel, moved by
+        /// <paramref name="shift"/> in the bone's frame, turned round into the bone
+        /// in the item's frame, then the bone's target. Pure; the math tests call
+        /// it.</summary>
+        internal static MatrixFrame PalmTarget(Vec3 channel, Vec3 normal, Vec3 fingers, Vec3 thumb, Vec3 middle,
+                                               float diag, float roll, MatrixFrame shift, MatrixFrame boneInTarget)
+        {
+            MatrixFrame bone = MatrixFrame.Identity;
+            bone.rotation.ApplyScaleLocal(boneInTarget.rotation.s.Length);
+            MatrixFrame item = PalmItem(bone, channel, normal, fingers, thumb, 0f, diag, roll);
+            item.origin = bone.TransformToParent(channel) - item.rotation.TransformToParent(middle);
+            MatrixFrame itemInBone = shift.TransformToParent(bone.TransformToLocalNonOrthogonal(item));
+            MatrixFrame boneInItem = itemInBone.TransformToLocalNonOrthogonal(MatrixFrame.Identity);
+            MatrixFrame target = boneInItem.TransformToParent(boneInTarget.TransformToLocalNonOrthogonal(MatrixFrame.Identity));
+            target.rotation.Orthonormalize();
+            return target;
         }
 
         /// <summary>
@@ -611,24 +860,16 @@ namespace BannerlordVR.VR
         }
 
         /// <summary>TEST 560: the crossbow on the left PALM, not on the tuned pose -
-        /// <paramref name="entity"/> becomes the entity frame that puts the item
-        /// there, <paramref name="pivot"/> the palm channel (Align turns about it).
-        /// False without a fitted hand (five-finger hands off): the pose stays.</summary>
-        private static bool Palm(VrHand off, MatrixFrame meshLocal, Vec3 seatLocal, ref MatrixFrame entity, ref Vec3 pivot)
+        /// <paramref name="entity"/> is the entity frame that puts the item there
+        /// on the hand bone <paramref name="hand"/> (TEST 963: where its controller
+        /// is). False without a fitted hand (five-finger hands off): the pose stays.</summary>
+        private static bool PalmEntity(VrHand off, MatrixFrame hand, MatrixFrame meshLocal, Vec3 seatLocal,
+                                       out MatrixFrame entity)
         {
-            if (!UsePalmPose || !VrSkinnedWeapon.TryHandWorld(HandRole.Main, out MatrixFrame hand)
-                || !VrHandMesh.TryPalm(off == VrHand.Left ? 0 : 1, out Vec3 channel, out Vec3 normal,
-                                       out Vec3 fingers, out Vec3 thumb))
+            entity = MatrixFrame.Identity;
+            if (!UsePalmPose || !VrHandMesh.TryPalm(off == VrHand.Left ? 0 : 1, out Vec3 channel, out Vec3 normal,
+                                                    out Vec3 fingers, out Vec3 thumb))
                 return false;
-
-            // TEST 564: the drawn hand carries last tick's turn (AdjustHand); the
-            // hold is built from the hand without it, about the palm channel.
-            Vec3 palmAt = hand.TransformToParent(channel);
-            if (_turnAngle > 0f)
-            {
-                hand.rotation = TurnMat(hand.rotation, _turnAxis, -_turnAngle);
-                hand.origin = palmAt - hand.rotation.TransformToParent(channel);
-            }
 
             // Along the stock: xbow_palm_back_m behind the prod (the string at
             // rest), in front of the bolt's seat, on the stock's box.
@@ -647,7 +888,6 @@ namespace BannerlordVR.VR
                 .TransformToParent(hand.TransformToLocalNonOrthogonal(itemWorld));
             itemWorld = hand.TransformToParent(_palmLocal);
             _palmEver = true;
-            pivot = palmAt;
             entity = itemWorld.TransformToParent(meshLocal.TransformToLocal(MatrixFrame.Identity));
 
             if (!_loggedPalm)
@@ -699,7 +939,7 @@ namespace BannerlordVR.VR
         internal static bool TryPalmLocal(HandRole role, string weaponClass, out MatrixFrame itemInHand)
         {
             itemInHand = _palmLocal;
-            return UsePalmPose && _palmEver && role == HandRole.Main && weaponClass == "Crossbow";
+            return _owned && _palmEver && role == HandRole.Main && weaponClass == "Crossbow";
         }
 
         private static void ReleaseMain(Agent agent, VrHand main, VrHand off, Vec3 hand, EquipmentIndex slot,
@@ -736,7 +976,9 @@ namespace BannerlordVR.VR
                 return;
             }
 
-            Log("TEST 373c hold: the main hand let go; the off hand holds it - load it now.");
+            ReturnToPose(entity);
+            Log("TEST 373c hold: the main hand let go; the off hand holds it - load it now. TEST 965: back to its "
+                + "pose in that hand over " + F(ReturnS) + " s.");
         }
 
         /// <summary>The string follows the hand back along the stock, never
@@ -897,6 +1139,46 @@ namespace BannerlordVR.VR
             VrGrab.Let(agent, hand, at, slot, entity);
         }
 
+        /// <summary>TEST 967: the bolt's seat on the stock's measured middle across
+        /// it, and the line it lies along (item space) - the stock's middle from
+        /// the seat on. The AmmoOffset puts it at x = 0, wherever the model's
+        /// stock is; the item's z is not always the stock's line either.</summary>
+        private static Vec3 CentredSeat(Vec3 seatLocal, string itemId, out Vec3 along)
+        {
+            along = new Vec3(0f, 0f, 1f);
+            if (!VrDrawnBow.TryStock(seatLocal.z, out Vec3 lo, out Vec3 hi)
+                || !VrDrawnBow.TryStock(seatLocal.z + BoltLineM, out Vec3 lo2, out Vec3 hi2))
+                return seatLocal;
+
+            float x = (lo.x + hi.x) * 0.5f, x2 = (lo2.x + hi2.x) * 0.5f;
+            // TEST 977: the groove is the middle of the stock's top face.
+            float t2 = 0f;
+            bool top = VrDrawnBow.TryStockTop(seatLocal.z, out float t1)
+                       && VrDrawnBow.TryStockTop(seatLocal.z + BoltLineM, out t2);
+            if (top)
+            {
+                x = t1;
+                x2 = t2;
+            }
+            // TEST 980: the user's eye - the bolt's tip xbow_bolt_tip_x_m to the
+            // left (+x: right = forward x up = -x), turned about the nock.
+            float boltLen = Math.Max(0.2f, VrBow.ArrowLength);
+            along = new Vec3((x2 - x) / BoltLineM + BoltTipX / boltLen, 0f, 1f).NormalizedCopy();
+            if (_loggedBolt != itemId)
+            {
+                _loggedBolt = itemId;
+                Log("TEST 967 bolt: '" + itemId + "' seats on the stock's middle, x " + F(seatLocal.x) + " -> "
+                    + x.ToString("F4", CultureInfo.InvariantCulture) + " m, " + BoltLineM + " m ahead "
+                    + x2.ToString("F4", CultureInfo.InvariantCulture) + " m (TEST 977: "
+                    + (top ? "the top face's middle" : "no top face measured") + "), along it " + V(along) + ".");
+            }
+            return new Vec3(x, seatLocal.y, seatLocal.z);
+        }
+
+        private const float BoltLineM = 0.15f;
+        private static readonly float BoltTipX = VrConfig.Float("xbow_bolt_tip_x_m", 0.0035f);
+        private static string _loggedBolt;
+
         /// <summary>The item-space seat: the AmmoOffset the engine draws a loaded
         /// bolt at; a crossbow without one (a mod item) gets the stock line.</summary>
         private static Vec3 SeatLocal(ItemObject item)
@@ -930,6 +1212,26 @@ namespace BannerlordVR.VR
             _gripDown[(int)hand] = state.Trigger >= (_gripDown[(int)hand] ? Up : Down);
         }
 
+        /// <summary>TEST 963: a hand's target this tick - VrWeaponHands' (AdjustHand),
+        /// or for a hand it did not drive, the calibrated controller.</summary>
+        private static void Refresh(HandRole role, BvrHandState state)
+        {
+            int r = (int)role;
+            if (!_ctrlSeen[r] && state.IsActive != 0)
+            {
+                MatrixFrame hand = VrCameraDriver.StageToHand(state.GripOrientation, state.GripPosition);
+                if (VrHandCalibration.TryGrip(VrHandSlots.Side(role), out MatrixFrame grip))
+                {
+                    hand = hand.TransformToParent(grip);
+                    hand.origin += VrCameraDriver.Anchor.rotation.TransformToParent(
+                        VrHandCalibration.BodyOffset(VrHandSlots.Side(role)));
+                }
+                SetCtrl(r, hand);
+                _haveCtrl[r] = true;
+            }
+            _ctrlSeen[r] = false;
+        }
+
         /// <summary>The crossbow's foley: light crossbows have their own.</summary>
         private static void Play(Mission mission, Agent agent, MissionWeapon xbow, string what, Vec3 at)
         {
@@ -942,15 +1244,15 @@ namespace BannerlordVR.VR
         /// The bolt and the string stay as they were for the next draw.</summary>
         private static void StandDown()
         {
+            VrBow.HideGhost();
             if (!_owned)
                 return;
 
             _owned = false;
             _hold[0] = _hold[1] = false;
             _stringHeld = false;
-            _haveShift = false;
-            _havePalm = false;
-            _turnAngle = 0f;
+            _anchored = false;
+            _blend[0] = _blend[1] = 0f;
             if (_bolt == Bolt.Held)
                 _bolt = Bolt.None;
 
@@ -982,9 +1284,8 @@ namespace BannerlordVR.VR
             _owned = false;
             _hold[0] = _hold[1] = false;
             _stringHeld = false;
-            _haveShift = false;
-            _havePalm = false;
-            _turnAngle = 0f;
+            _anchored = false;
+            _blend[0] = _blend[1] = 0f;
             _bolt = Bolt.None;
             _span = 0f;
             _stateMission = null;

@@ -49,6 +49,7 @@ $moduleBin = Join-Path $moduleDir 'bin\Win64_Shipping_Client'
 $required = @(
     'BannerlordVR.dll',
     'BannerlordVR.Native.dll',
+    'BannerlordVR.Physics.Native.dll',
     'nvngx_dlss.dll'
 )
 
@@ -67,6 +68,14 @@ if ((Get-FileHash -LiteralPath $dlss -Algorithm SHA256).Hash -ne '3975567B8943C5
     throw 'DLSS runtime does not match the NVIDIA-signed 310.9.1.0 release binary.'
 }
 if ((Get-AuthenticodeSignature -LiteralPath $dlss).Status -ne 'Valid') { throw 'DLSS signature is invalid.' }
+
+# The "Any item" picker (VR panel > Calibration tool) is DEV BUILD ONLY - a cheat
+# in normal play. Remove it from VrMenu.cs / NativeBridge.cs (marked DEV BUILD
+# ONLY) and rebuild before packaging.
+$managedText = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Join-Path $moduleBin 'BannerlordVR.dll')))
+if ($managedText.Contains('bvr_overlay_set_items')) {
+    throw 'BannerlordVR.dll still contains the dev-only "Any item" picker. Remove the DEV BUILD ONLY blocks in VrMenu.cs and NativeBridge.cs, rebuild, then package.'
+}
 
 # A stale native DLL beside a fresh managed one is a real failure mode, and it
 # surfaces as behaviour from two different builds at once. Just say the dates.
@@ -111,6 +120,12 @@ if ($PSCmdlet.ShouldProcess($stage, 'stage release')) {
     New-Item -ItemType Directory -Force -Path $stageBin | Out-Null
     Copy-Item -LiteralPath $manifest -Destination $stageModule
     Copy-Item -LiteralPath (Join-Path $moduleDir 'NVIDIA-DLSS-LICENSE.txt') -Destination $stageModule
+    # SubModule.xml's XmlNode loads ModuleData\bvr_items.xml (the severed-head item).
+    Copy-Item -LiteralPath (Join-Path $moduleDir 'ModuleData') -Destination $stageModule -Recurse
+    # GUI\Prefabs\Bvr*.xml: the VR Settings window (VrOptionsScreen).
+    Copy-Item -LiteralPath (Join-Path $moduleDir 'GUI') -Destination $stageModule -Recurse
+    # Controllers\<name>.cfg: a controller's own grip and weapon alignment (TEST 1420).
+    Copy-Item -LiteralPath (Join-Path $moduleDir 'Controllers') -Destination $stageModule -Recurse
     foreach ($name in $required) {
         Copy-Item -LiteralPath (Join-Path $moduleBin $name) -Destination $stageBin
     }
@@ -125,6 +140,7 @@ if ($PSCmdlet.ShouldProcess($stage, 'stage release')) {
     New-Item -ItemType Directory -Path $stageDocs | Out-Null
     Copy-Item -LiteralPath (Join-Path $repoRoot 'docs\BUILDING.md') -Destination $stageDocs
     Copy-Item -LiteralPath (Join-Path $repoRoot 'docs\RELEASING.md') -Destination $stageDocs
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'docs\enemy-physics.md') -Destination $stageDocs
     $notes = Join-Path $OutDir "RELEASE-NOTES-v$Version.md"
     if (Test-Path -LiteralPath $notes) { Copy-Item -LiteralPath $notes -Destination $stage }
 

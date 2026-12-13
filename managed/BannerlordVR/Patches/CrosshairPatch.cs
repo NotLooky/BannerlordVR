@@ -55,6 +55,13 @@ namespace BannerlordVR.Patches
             if (layer?.UIContext == null)
                 return;
 
+            // VR off: the game's crosshair (it sets the VM's visibility itself).
+            if (VrFlatMode.On)
+            {
+                layer.UIContext.ContextAlpha = 1f;
+                return;
+            }
+
             CrosshairVM vm = HitMarker ? Data(__instance) : null;
             if (vm == null)
             {

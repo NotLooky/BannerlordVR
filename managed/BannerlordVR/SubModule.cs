@@ -84,6 +84,10 @@ namespace BannerlordVR
                 {
                     if (type.GetCustomAttributes(typeof(HarmonyPatch), true).Length == 0)
                         continue;
+                    // The enemy physics patches are its own: applied while the VR
+                    // panel's Enemy physics box is ticked, removed when it is not.
+                    if (type.Namespace == typeof(VR.Physics.VrEnemyPhysics).Namespace)
+                        continue;
 
                     try
                     {
@@ -108,6 +112,12 @@ namespace BannerlordVR
             VrHandCalibration.Load();
             VrSystem.Initialize();
             VR.Physics.VrEnemyPhysics.Load();
+
+            // "VR Settings" right under the main menu's Options (9998): same index,
+            // added after the game's, and the menu's sort keeps that order.
+            TaleWorlds.MountAndBlade.Module.CurrentModule.AddInitialStateOption(new InitialStateOption(
+                "BannerlordVRSettings", new TaleWorlds.Localization.TextObject("{=bvr_vr_settings}VR Settings"), 9998,
+                VrOptionsScreen.Open, () => (false, null)));
         }
 
         protected override void AfterAsyncTickTick(float dt)
@@ -131,11 +141,14 @@ namespace BannerlordVR
             RepairStaleActionCodes();
             RepairStaleVoiceCodes();
             DisableFlatPostFx();
-            DisableChatBox();
+            RestoreCampaignChat();
+            VR.VrGlyphs.Install();   // Quest button icons before any key widget exists
 
             // TEST 473: here, not with the others - War Sails is not a dependency,
             // so its assemblies are only promised to be loaded by now.
             Patches.HelmPatch.Install(_harmony);
+            VR.VrShipRope.Install(_harmony);
+            VR.VrNet.Install(_harmony);
 
             // TEST 512: likewise, so War Sails' ship ballista and mangonel are seen.
             Patches.SiegeAimPatch.Install(_harmony);
@@ -184,33 +197,27 @@ namespace BannerlordVR
         }
 
         /// <summary>
-        /// TEST 783: the singleplayer chat box off by default - in battle it sits on
-        /// the head HUD, and on the right wrist it would shrink the army bar and kill
-        /// feeds (one scale per panel). Once per install, like DisableFlatPostFx:
-        /// Options > Gameplay "Enable singleplayer chat box" turns it back on.
-        /// chat_off_done = 0 in the cfg runs it again.
+        /// Undo TEST 783's global disable; battle chat now has its own VR setting.
         /// </summary>
-        private static void DisableChatBox()
+        private static void RestoreCampaignChat()
         {
-            if (VrConfig.Bool("chat_off_done", false))
+            if (!VrConfig.Bool("chat_off_done", false))
                 return;
 
             try
             {
-                bool wasOn = ManagedOptions.GetConfig(ManagedOptions.ManagedOptionsType.EnableSingleplayerChatBox) != 0f;
-                if (wasOn)
+                if (ManagedOptions.GetConfig(ManagedOptions.ManagedOptionsType.EnableSingleplayerChatBox) == 0f)
                 {
-                    ManagedOptions.SetConfig(ManagedOptions.ManagedOptionsType.EnableSingleplayerChatBox, 0f);
+                    ManagedOptions.SetConfig(ManagedOptions.ManagedOptionsType.EnableSingleplayerChatBox, 1f);
                     ManagedOptions.SaveConfig();
                 }
 
-                VrConfig.Save("chat_off_done", "1");
-                VrLog.Info("TEST 783: singleplayer chat box " + (wasOn ? "turned off" : "already off")
-                           + " for VR. Options > Gameplay turns it back on.");
+                VrConfig.Save("chat_off_done", "0");
+                VrLog.Info("Campaign chat restored; Display > Chat in battles now controls battle chat separately.");
             }
             catch (Exception ex)
             {
-                VrLog.Error("TEST 783: could not turn off the singleplayer chat box.", ex);
+                VrLog.Error("Could not restore campaign chat after the old global chat disable.", ex);
             }
         }
 
@@ -264,6 +271,15 @@ namespace BannerlordVR
             }
         }
 
+        private static bool TextBoxFocused()
+        {
+            foreach (TaleWorlds.ScreenSystem.ScreenLayer l in TaleWorlds.ScreenSystem.ScreenManager.SortedLayers)
+                if (l is TaleWorlds.Engine.GauntletUI.GauntletLayer g && !g.IsFinalized
+                    && g.UIContext?.EventManager?.FocusedWidget is TaleWorlds.GauntletUI.BaseTypes.EditableTextWidget)
+                    return true;
+            return false;
+        }
+
         private static void RepairStaleVoiceCodes()
         {
             try
@@ -299,6 +315,8 @@ namespace BannerlordVR
 
             VrSystem.Tick();
             VR.Physics.VrEnemyPhysics.ApplicationTick();
+            Patches.VrEscapeMenuFit.Tick();   // TEST 1562: pause-menu buttons fit the panel
+            VR.VrGlyphs.Tick();               // Quest icons only while the VR controllers drive the game
 
             // BEFORE the IsActive gate below, and that is the point: this is what
             // puts the main menu and the campaign map in the headset, and neither
@@ -340,6 +358,9 @@ namespace BannerlordVR
                 // What stays in front of the face in a battle (TEST 377g).
                 VrHeadHud.Tick();
 
+                // First-run VR tutorials: the welcome, then each mode's pages once.
+                VrTutorial.Tick(dt);
+
                 // The laser first: while it is on the interface it owns the
                 // cursor, and the stick pointer stands down (TEST 378).
                 VrLaser.Tick();
@@ -370,12 +391,22 @@ namespace BannerlordVR
             if (VrSystem.IsActive && Input.IsKeyPressed(RecentreKey))
                 VrCameraDriver.RequestRecentre(measureHeight: true);
 
+            // Ctrl+V: VR on/off, the VR Settings "VR mode" row. Not while a text
+            // box has the keyboard - there it is paste.
+            if (VrSystem.IsActive && Input.IsKeyPressed(InputKey.V)
+                && (Input.IsKeyDown(InputKey.LeftControl) || Input.IsKeyDown(InputKey.RightControl))
+                && !TextBoxFocused())
+                VrFlatMode.Set(!VrFlatMode.On);
+
             // Settings. Same keyboard caveat as above, and the same reason it is
             // survivable: world scale is judged by looking at the world, not by
             // reading a number, so the keys are all a player in a headset needs to
             // find by feel.
             if (VrSystem.IsActive)
                 VrMenu.Tick();
+
+            // The VR Settings window (main menu / pause menus) - with or without a headset.
+            VrOptionsScreen.Tick(dt);
 
             if (!VrSystem.IsActive)
                 return;
@@ -420,6 +451,7 @@ namespace BannerlordVR
             // Before anything else: the game keeps running long enough to read
             // input after this, and it must read the real thing.
             VrInputManager.Restore();
+            Patches.BattleChatPatch.Restore();
 
             VrSystem.Shutdown();
 

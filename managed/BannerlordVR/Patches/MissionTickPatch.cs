@@ -55,7 +55,8 @@ namespace BannerlordVR.Patches
         {
             try
             {
-                if (!VrSystem.IsActive)
+                // VR off (VrFlatMode): nothing posed, nothing of ours in the fight.
+                if (!VrSystem.IsActive || VrFlatMode.On)
                     return;
 
                 // TEST 342: A MISSION BEING TORN DOWN IS NOT ONE TO ASK QUESTIONS OF.
@@ -75,6 +76,9 @@ namespace BannerlordVR.Patches
                 // TEST 452: the controllers located on THIS thread for this frame,
                 // before anything poses a hand - see VrWeaponHands.LatchInput.
                 VrWeaponHands.LatchInput();
+
+                // TEST 1460: the deck's move this frame, before anything poses the body.
+                VrPlatform.Update(mission.MainAgent);
 
                 // TEST 420: names the scene beside the native 5 s perf lines, so a
                 // tavern, a street and a battle can be told apart by timestamp.
@@ -148,6 +152,16 @@ namespace BannerlordVR.Patches
                     VrThrow.Tick();
                 }
 
+                // TEST 1543: arrows stuck in you ride the body shown (physics box off).
+                // TEST 1611: every tick, posed or not - skipped, the copies froze where
+                // they were while the engine showed its own again: two arrows.
+                if (VR.Physics.EnemyPhysicsSettings.OwnArrows)
+                    VR.Physics.StuckMissiles.DrawOnPlayer(Mission.Current?.MainAgent);
+
+                // TEST 1470: Co-op only. Sends the pose just drawn and writes the
+                // other VR players' poses over their agents.
+                VrCoopPose.Tick(mission);
+
                 // AFTER the weapon drives, which is the whole point of the
                 // seam: a later phase reads the blade from the entity frame
                 // this tick just wrote. Phase 0 only listens for its test key -
@@ -159,24 +173,40 @@ namespace BannerlordVR.Patches
                 // reason: the controllers are the input whatever the posing is
                 // doing. It writes nothing here - the bits go in from the game's
                 // own control tick, through CombatControlPatch.
+                // Paused (photo mode ticks at dt 0): the arms move now, but nothing
+                // they do may land on a frozen battle.
+                bool fights = !VrWeaponHands.Paused();
+
                 VrBreadcrumb.Set(VrBreadcrumb.Melee);
-                VrMelee.Tick();
+                if (fights)
+                    VrMelee.Tick();
 
                 VrBreadcrumb.Set(VrBreadcrumb.PhysCombat);
-                VrPhysicalCombat.Tick();
+                if (fights)
+                    VrPhysicalCombat.Tick();
 
                 // TEST 269: manual archery. VrMelee stands down for bows, this
                 // picks them up; its attack mask goes in through CombatControlPatch.
                 VrBreadcrumb.Set(VrBreadcrumb.Bow);
-                VrBow.Tick();
+                if (fights)
+                    VrBow.Tick();
+
+                // TEST 1126: the manual sling; its attack mask goes in through CombatControlPatch.
+                if (fights)
+                    VrSling.Tick();
 
                 // TEST 373: the manual crossbow, after VrBow (which leaves the
                 // arrow model and the drawn bow to it while a crossbow is out).
-                VrCrossbow.Tick();
+                if (fights)
+                    VrCrossbow.Tick();
 
                 // TEST 473: the tiller by hand - outside VrGrab, which stands
                 // down while a machine is used.
                 VrHelm.Tick();
+
+                // TEST 1582-1584: boarding hooks thrown and ropes cut by hand; rope ladders climbed by hand.
+                VrShipRope.Tick();
+                VrNet.Tick();
 
                 // TEST 512: siege machines by hand, after VrWeaponHands learnt the handles.
                 VrSiege.Tick();
@@ -185,6 +215,7 @@ namespace BannerlordVR.Patches
                 VrBreadcrumb.Set(VrBreadcrumb.Holster);
                 VrHolster.Tick();
                 DropPatch.Track();
+                VrLodProbe.Tick();
 
                 // TEST 254: room scale, AFTER the mission tick, which is where the
                 // avatar's own travel for this frame already exists - the offset is

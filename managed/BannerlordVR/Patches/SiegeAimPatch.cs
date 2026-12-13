@@ -137,7 +137,8 @@ namespace BannerlordVR.Patches
             }
         }
 
-        private static bool AimingPrefix() => !VrSiege.Aiming;
+        // TEST 1009: nor while the head aims the helm's ship ballista (VrHelm).
+        private static bool AimingPrefix() => !VrSiege.Aiming && VrHelm.HeadAimed == null;
 
         private static void TurnPostfix(object __instance) => VrSiege.HoldPilot(__instance);
 

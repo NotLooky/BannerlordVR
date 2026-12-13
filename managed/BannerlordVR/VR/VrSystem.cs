@@ -137,6 +137,7 @@ namespace BannerlordVR.VR
                     return;
 
                 var state = (XrSessionState)raw;
+                VrCameraDriver.PollRuntimeRecentre();
 
                 // The session is created on the render thread from inside the
                 // Present hook. If the state never leaves Unknown, that hook is

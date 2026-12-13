@@ -167,17 +167,30 @@ namespace BannerlordVR.Patches
 
         private static void Postfix(object[] __args)
         {
-            Dictionary<Widget, Vector2> places = VrUiSplit.Shifts;
-            if (places.Count == 0 || !(__args[0] is Widget parent))
+            Dictionary<Widget, Vector2> places = VrUiSplit.Shifts, slides = VrUiSplit.Slides;
+            if ((places.Count == 0 && slides.Count == 0) || !(__args[0] is Widget parent))
                 return;
             Vector2 origin = parent.GlobalPosition;
             for (int i = 0; i < parent.ChildCount; i++)
             {
                 Widget child = parent.GetChild(i);
-                if (child == null || !places.TryGetValue(child, out Vector2 at))
+                if (child == null)
                     continue;
-                SetLeft(child, at.X - origin.X);
-                SetTop(child, at.Y - origin.Y);
+                if (places.TryGetValue(child, out Vector2 at))
+                {
+                    SetLeft(child, at.X - origin.X);
+                    SetTop(child, at.Y - origin.Y);
+                }
+                else if (child.IsVisible && slides.TryGetValue(child, out Vector2 d))
+                {
+                    // TEST 1563: from where its own layout just put it (a hidden
+                    // child is not laid out, so it would slide twice).
+                    VrUiSplit.LaidOut[child] = new Vector2(origin.X + child.Left, origin.Y + child.Top);
+                    SetLeft(child, child.Left + d.X);
+                    SetTop(child, child.Top + d.Y);
+                }
+                else
+                    continue;
                 VrUiSplit.NoteMoved();
             }
         }

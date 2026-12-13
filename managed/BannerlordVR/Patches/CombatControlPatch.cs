@@ -57,8 +57,26 @@ namespace BannerlordVR.Patches
         }
 
         [HarmonyPostfix]
-        private static void Postfix()
+        private static void Postfix(MissionMainAgentController __instance)
         {
+            // VR off: the game's own attacks, from the mouse or the pad.
+            if (VrFlatMode.On)
+                return;
+
+            // TEST 1522: the game's own Kick key (X / E), read where and how the
+            // game reads it - not in the order menu or a radial menu.
+            try
+            {
+                if (__instance.MissionScreen != null && !__instance.MissionScreen.IsRadialMenuActive
+                    && !__instance.Mission.IsOrderMenuOpen
+                    && __instance.Input.IsGameKeyPressed(CombatHotKeyCategory.Kick))
+                    VrPhysicalCombat.KickPressed(Mission.Current?.MainAgent);
+            }
+            catch (Exception ex)
+            {
+                VrMelee.ReportFailure(ex);
+            }
+
             // VrMelee catches its own failures and reports them once; this is
             // the belt to that pair of braces, because a throw here would land
             // inside the game's own input tick.
@@ -72,6 +90,9 @@ namespace BannerlordVR.Patches
 
                 // TEST 373: likewise a crossbow - no vanilla shot, no reload.
                 VrCrossbow.Apply(Mission.Current?.MainAgent);
+
+                // TEST 1126: and a sling - no vanilla throw from a gesture.
+                VrSling.Apply(Mission.Current?.MainAgent);
 
                 // TEST 470/472: the rope's gear and steer, and a saddle grip's mount.
                 VrRein.Apply(Mission.Current?.MainAgent);

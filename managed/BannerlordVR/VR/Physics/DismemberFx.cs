@@ -43,7 +43,7 @@ namespace BannerlordVR.VR.Physics
             int count = skeleton.GetBoneCount();
             for (sbyte b = 0; b < count; b++)
             {
-                string name = (skeleton.GetBoneName(b) ?? "").ToLowerInvariant();
+                string name = (skeleton.SafeGetBoneName(b) ?? "").ToLowerInvariant();
                 SliceJoint kind;
                 if (name == "head") kind = SliceJoint.Neck;
                 else if (name.EndsWith("forearm")) kind = SliceJoint.Elbow;
@@ -52,7 +52,7 @@ namespace BannerlordVR.VR.Physics
                 else if (name == "l_foot" || name == "r_foot") kind = SliceJoint.Ankle;
                 else continue;
                 sbyte parent = skeleton.GetParentBoneIndex(b);
-                sbyte child = skeleton.GetBoneChildCount(b) > 0 ? skeleton.GetBoneChildAtIndex(b, 0) : (sbyte)-1;
+                sbyte child = skeleton.SafeGetBoneChildCount(b) > 0 ? skeleton.SafeGetBoneChildAtIndex(b, 0) : (sbyte)-1;
                 if (parent < 0) continue;
                 found.Add(new Joint { Kind = kind, Bone = b, Parent = parent, Child = child });
             }
@@ -80,9 +80,9 @@ namespace BannerlordVR.VR.Physics
             Vec3 bladeUp = bladeTip - bladeBase;
             foreach (Joint joint in JointsOf(victim, skeleton))
             {
-                Vec3 at = frame.TransformToParent(skeleton.GetBoneEntitialFrameWithIndex(joint.Bone)).origin;
-                Vec3 from = frame.TransformToParent(skeleton.GetBoneEntitialFrameWithIndex(joint.Parent)).origin;
-                Vec3 to = joint.Child >= 0 ? frame.TransformToParent(skeleton.GetBoneEntitialFrameWithIndex(joint.Child)).origin : at + (at - from);
+                Vec3 at = frame.TransformToParent(skeleton.SafeGetBoneEntitialFrameWithIndex(joint.Bone)).origin;
+                Vec3 from = frame.TransformToParent(skeleton.SafeGetBoneEntitialFrameWithIndex(joint.Parent)).origin;
+                Vec3 to = joint.Child >= 0 ? frame.TransformToParent(skeleton.SafeGetBoneEntitialFrameWithIndex(joint.Child)).origin : at + (at - from);
                 Vec3 axis = to - from;
                 if (axis.LengthSquared < 1e-6f) continue;
                 Vec3 offset = contact - at;
@@ -117,6 +117,10 @@ namespace BannerlordVR.VR.Physics
 
         public static void Slice(Agent player, Agent victim, sbyte bone, sbyte parent, Vec3 at, SliceJoint kind, float speed)
         {
+            // The cut's own blow is quiet (ApplyPenetration: NoSound) and the
+            // swing ends here, so nothing else plays it: the engine's heavy cut.
+            try { Mission.Current?.MakeSound(CombatSoundContainer.SoundCodeMissionCombatCutHigh, at, false, true, player?.Index ?? -1, victim.Index); }
+            catch (Exception) { }
             if (!MayDie(player, victim))
             {
                 PhysicsLog.Info("DISMEMBER spared hero agent=" + victim.Index + " joint=" + kind + ": a heavy wound, as the campaign decides");
@@ -210,7 +214,7 @@ namespace BannerlordVR.VR.Physics
 
         // Scale read back from the skinned skeleton, for the in-game probe.
         public static float BoneScale(Skeleton skeleton, sbyte bone) =>
-            skeleton.GetBoneEntitialFrameWithIndex(bone).rotation.s.Length;
+            skeleton.SafeGetBoneEntitialFrameWithIndex(bone).rotation.s.Length;
 
         public static bool FindHead(Agent agent, Skeleton skeleton, out sbyte bone, out sbyte parent)
         {

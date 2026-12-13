@@ -1,6 +1,7 @@
 using System;
 using TaleWorlds.Core;
 using TaleWorlds.Engine;
+using TaleWorlds.Library;
 using TaleWorlds.MountAndBlade;
 
 namespace BannerlordVR.VR
@@ -140,6 +141,133 @@ namespace BannerlordVR.VR
 
         public static VrHand OffController { get; private set; } = VrHand.Left;
 
+        // --- LEFT-HANDED -----------------------------------------------------------
+        //
+        // The character's two hand bones trade roles: "Main" becomes l_hand and the
+        // left controller, "Off" r_hand and the right. Everything that asks a slot
+        // which hand holds the weapon - the drawing, the grab, the holsters, both-
+        // hands, the bow and the crossbow, the swing - follows from that one swap.
+        // The ENGINE is not told: it still animates a right-handed character, so a
+        // mirrored hand places its item from the OTHER hand's bones (TryMirror,
+        // VrWeaponHands.DriveOneWeapon). Calibrations belong to the physical hand
+        // (Side), whatever role it plays.
+
+        /// <summary>The VR panel's "Main hand": the side a mission starts on (spawning,
+        /// a key, the wheel). After that the last hand to take a weapon decides, and
+        /// the side stays - TEST 1013: swapping back whenever the hands were empty
+        /// cost a swap per draw and per drop (an elbow snap and a glide each).
+        /// Saved as left_handed.</summary>
+        internal static bool PreferLeft { get; private set; } = VrConfig.Bool("left_handed", false);
+
+        /// <summary>The two hand bones are swapped from the monster definition now.</summary>
+        internal static bool Swapped { get; private set; } = PreferLeft;
+
+        internal static HandRole Other(HandRole role) => role == HandRole.Main ? HandRole.Off : HandRole.Main;
+
+        /// <summary>The calibration (grip, adjust, sampling) a hand role is posed
+        /// with - saved under the role that hand has right-handed.</summary>
+        internal static HandRole Side(HandRole role) => Swapped ? Other(role) : role;
+
+        internal static void SetPreferLeft(bool left)
+        {
+            PreferLeft = left;
+            VrConfig.Save("left_handed", left ? "1" : "0");
+            VrLog.Info("Hands: the " + (left ? "LEFT" : "right") + " hand is the main hand when no hand chose, saved. "
+                       + "A hand taking a weapon still makes it the weapon hand.");
+
+            Agent agent = Mission.Current?.MainAgent;
+            if (Swapped != left && agent != null && agent.IsActive() && Free(agent))
+                Swap("the VR panel's main hand");
+        }
+
+        /// <summary>
+        /// The controller that takes an item of <paramref name="role"/>: the one the
+        /// hand mapping names, or <paramref name="hand"/> itself when neither hand
+        /// holds anything - then the hands trade sides, so the hand that takes the
+        /// first weapon is the weapon hand (a bow or a crossbow: the bow hand).
+        /// </summary>
+        internal static VrHand Take(Agent agent, HandRole role, VrHand hand)
+        {
+            VrHand wanted = role == HandRole.Main ? MainController : OffController;
+            if (wanted != hand && Free(agent))
+                Swap("the " + hand + " hand took a " + (role == HandRole.Main ? "main" : "off") + "-hand item");
+
+            return role == HandRole.Main ? MainController : OffController;
+        }
+
+        /// <summary>The main hand let go of a weapon the off hand still holds by its
+        /// shaft: that hand holds it on as the main hand.</summary>
+        internal static void HandOff()
+        {
+            Swap("the main hand let go while the " + OffController + " hand held the shaft - it holds on alone", true);
+        }
+
+        /// <summary>Neither hand holds anything: they may trade sides.</summary>
+        internal static bool Free(Agent agent)
+        {
+            return VrGrab.Carried(agent, VrHand.Left) == EquipmentIndex.None
+                   && VrGrab.Carried(agent, VrHand.Right) == EquipmentIndex.None
+                   && VrTwoHand.Gripping == null && VrBow.StringController == null && !VrCrossbow.Active;
+        }
+
+        private static void Swap(string why, bool handOff = false)
+        {
+            // What is held glides from where it is seen into its new hand - and a
+            // glide is not a swing (nothing cuts or collides with it meanwhile).
+            // TEST 1040: handed off from a two-hand grip, the weapon stays where the
+            // remaining hand holds it - no glide back to its own grip pose.
+            // TEST 1043: and it still glides there, from the two-hand pose (it snapped).
+            for (int r = 0; r < 2; r++)
+            {
+                if (handOff && r == (int)HandRole.Main)
+                    VrSkinnedWeapon.KeepWhereSeen(HandRole.Main);
+                if (VrSkinnedWeapon.TryMeshWorld((HandRole)r, out MatrixFrame seen, out _))
+                    VrSkinnedWeapon.Glide((HandRole)r, seen);
+            }
+
+            Swapped = !Swapped;
+            VrHand main = MainController;
+            MainController = OffController;
+            OffController = main;
+            VrWeaponHands.HandsSwapped();
+            VrLog.Info("Hands: the " + MainController + " hand is the main hand now - " + why + ".");
+        }
+
+        /// <summary>The flip of a controller's side axis. Both grip poses share one
+        /// convention (side, forward, up), so it is what mirrors a hold across the
+        /// body.</summary>
+        private static readonly MatrixFrame Flip =
+            new MatrixFrame(new Mat3(new Vec3(-1f, 0f, 0f), new Vec3(0f, 1f, 0f), new Vec3(0f, 0f, 1f)), Vec3.Zero);
+
+        /// <summary>
+        /// Swapped: the frame that carries a hold from the OTHER hand bone's frame
+        /// into this one's, mirrored across the controllers -
+        /// grip(this)^-1 x flip x grip(other). Through each hand's own calibration,
+        /// so a weapon sits against the left controller exactly as it does against
+        /// the right. A reflection: the caller reflects the item back across its own
+        /// plane of symmetry. <paramref name="normal"/> is the mirror's normal in the
+        /// other hand bone's frame. False when right-handed or a hand is uncalibrated.
+        /// </summary>
+        internal static bool TryMirror(HandRole role, out MatrixFrame q, out Vec3 normal)
+        {
+            q = MatrixFrame.Identity;
+            normal = Vec3.Zero;
+            if (!Swapped || !VrHandCalibration.TryGrip(Side(role), out MatrixFrame own)
+                || !VrHandCalibration.TryGrip(Side(Other(role)), out MatrixFrame other))
+                return false;
+
+            q = own.TransformToLocalNonOrthogonal(Flip.TransformToParent(other));
+            normal = other.rotation.TransformToLocal(new Vec3(1f, 0f, 0f)).NormalizedCopy();
+            return true;
+        }
+
+        /// <summary>The skeleton's own mirror between r_hand and l_hand: their u axis.
+        /// ponytail: measured once, from the owner's two calibrations (the controller
+        /// flip takes one onto the other with u negated, ~30 deg of wrist roll apart
+        /// - the sword and shield animations); a bone-to-bone mirror for finger0 only.</summary>
+        internal static readonly MatrixFrame BoneFlip =
+            new MatrixFrame(new Mat3(new Vec3(1f, 0f, 0f), new Vec3(0f, 1f, 0f), new Vec3(0f, 0f, -1f)), Vec3.Zero);
+
         /// <summary>
         /// Fills in the two slots for this frame. Returns false if neither hand
         /// could be resolved, in which case both slots are left invalid.
@@ -165,7 +293,7 @@ namespace BannerlordVR.VR
             // NAME rather than assumed, because the swap below is expressed in the
             // player's terms ("the bow goes in my left hand") and translating that
             // into a bone needs to know which way round the character is.
-            bool mainIsRight = SideOf(skeleton, mainBone, expectRight: true);
+            bool mainIsRight = SideOf(skeleton, mainBone, expectRight: !Swapped);
 
             VrHand mainSide = mainIsRight ? VrHand.Right : VrHand.Left;
             VrHand offSide = mainIsRight ? VrHand.Left : VrHand.Right;
@@ -226,6 +354,12 @@ namespace BannerlordVR.VR
             {
                 main = Valid(monster.MainHandBoneIndex, count) ? monster.MainHandBoneIndex : (sbyte)(-1);
                 off = Valid(monster.OffHandBoneIndex, count) ? monster.OffHandBoneIndex : (sbyte)(-1);
+                if (Swapped)
+                {
+                    sbyte t = main;
+                    main = off;
+                    off = t;
+                }
             }
 
             if (main >= 0 || off >= 0)
@@ -246,8 +380,8 @@ namespace BannerlordVR.VR
             // started - see VrBoneNames for why the side test is not a substring.
             // Bannerlord's own convention is main-hand-is-right, so that is which
             // way round the two names are read.
-            main = FindByName(skeleton, count, "r");
-            off = FindByName(skeleton, count, "l");
+            main = FindByName(skeleton, count, Swapped ? "l" : "r");
+            off = FindByName(skeleton, count, Swapped ? "r" : "l");
 
             if (!_loggedBones)
             {
@@ -284,7 +418,7 @@ namespace BannerlordVR.VR
         {
             for (sbyte i = 0; i < count && i >= 0; i++)
             {
-                string name = (skeleton.GetBoneName(i) ?? string.Empty).ToLowerInvariant();
+                string name = (skeleton.SafeGetBoneName(i) ?? string.Empty).ToLowerInvariant();
 
                 if (name.Length != 0 && name.Contains(BoneName) && VrBoneNames.MatchesSide(name, side))
                     return i;
@@ -340,7 +474,7 @@ namespace BannerlordVR.VR
             if (bone < 0)
                 return expectRight;
 
-            string name = (skeleton.GetBoneName(bone) ?? string.Empty).ToLowerInvariant();
+            string name = (skeleton.SafeGetBoneName(bone) ?? string.Empty).ToLowerInvariant();
             if (name.Length == 0)
                 return expectRight;
 
@@ -422,13 +556,16 @@ namespace BannerlordVR.VR
             if (bone < 0)
                 return "(none)";
 
-            return (skeleton.GetBoneName(bone) ?? "?") + " [" + bone + "]";
+            return (skeleton.SafeGetBoneName(bone) ?? "?") + " [" + bone + "]";
         }
 
         public static void Reset()
         {
             _loggedBones = false;
             _loggedHeld = null;
+            Swapped = PreferLeft;
+            MainController = Swapped ? VrHand.Left : VrHand.Right;
+            OffController = Swapped ? VrHand.Right : VrHand.Left;
         }
     }
 }

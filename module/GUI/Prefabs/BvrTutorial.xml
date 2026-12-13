@@ -1,0 +1,53 @@
+<Prefab>
+  <!-- BannerlordVR: one VR tutorial page (VrTutorialVM). Display only - no input, no
+       focus; A / B are read by VrTutorial. Low on the page (Lift from the bottom) so
+       the middle of the view stays clear. Laid out within 1300 x 720; VrTutorial
+       scales the layer so that fits the HUD page. The holster page puts the holster
+       map (BvrHolsterMap.xml, the pause menu's) beside the text.
+       Every page wears the game's popup (SingleQueryPopup.xml: canvas, gradient, divider,
+       frame_9), the canvas at 0.9 alpha. The background
+       copies the text's height (DimensionSyncWidget, as the popup does). Body text is
+       Bvr.Tutorial.Text, whose "Bold" style marks the words to look at. -->
+  <Window>
+    <ListPanel WidthSizePolicy="CoverChildren" HeightSizePolicy="CoverChildren" HorizontalAlignment="Center" VerticalAlignment="Bottom" MarginBottom="@Lift" StackLayout.LayoutMethod="HorizontalLeftToRight" DoNotAcceptEvents="true">
+      <Children>
+
+        <DimensionSyncWidget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="@PanelWidth" VerticalAlignment="Bottom" DimensionToSync="Vertical" WidgetToCopyHeightFrom="Content" DoNotAcceptEvents="true">
+          <Children>
+            <!-- The game's popup (SingleQueryPopup.xml) for every page, a touch see-through. -->
+            <Widget WidthSizePolicy="StretchToParent" HeightSizePolicy="StretchToParent" Sprite="StdAssets\Popup\canvas" AlphaFactor="0.9" DoNotAcceptEvents="true" />
+            <Widget WidthSizePolicy="StretchToParent" HeightSizePolicy="StretchToParent" Sprite="StdAssets\Popup\canvas_gradient" AlphaFactor="0.9" DoNotAcceptEvents="true" />
+
+            <ListPanel Id="Content" WidthSizePolicy="StretchToParent" HeightSizePolicy="CoverChildren" StackLayout.LayoutMethod="VerticalTopToBottom" DoNotAcceptEvents="true">
+              <Children>
+                <ListPanel WidthSizePolicy="StretchToParent" HeightSizePolicy="CoverChildren" MarginLeft="40" MarginRight="40" MarginTop="30" MarginBottom="30" StackLayout.LayoutMethod="VerticalTopToBottom" DoNotAcceptEvents="true">
+                  <Children>
+                    <Widget WidthSizePolicy="StretchToParent" HeightSizePolicy="CoverChildren" DoNotAcceptEvents="true">
+                      <Children>
+                        <TextWidget WidthSizePolicy="CoverChildren" HeightSizePolicy="CoverChildren" HorizontalAlignment="Left" Brush="GameTip.Title.Text" Text="@Header" DoNotAcceptEvents="true" />
+                        <TextWidget WidthSizePolicy="CoverChildren" HeightSizePolicy="CoverChildren" HorizontalAlignment="Right" VerticalAlignment="Center" Brush="GameTip.Text" Brush.FontSize="20" Brush.FontColor="#9A9A9AFF" Text="@PageText" DoNotAcceptEvents="true" />
+                      </Children>
+                    </Widget>
+                    <Widget WidthSizePolicy="StretchToParent" HeightSizePolicy="Fixed" SuggestedHeight="23" MarginTop="10" Sprite="StdAssets\Popup\divider" DoNotAcceptEvents="true" />
+                    <RichTextWidget WidthSizePolicy="StretchToParent" HeightSizePolicy="CoverChildren" MarginTop="20" Brush="Bvr.Tutorial.Text" Text="@Body" DoNotAcceptEvents="true" />
+                    <RichTextWidget WidthSizePolicy="CoverChildren" HeightSizePolicy="CoverChildren" HorizontalAlignment="Right" MarginTop="20" Brush="Bvr.Tutorial.Footer" Text="@Footer" DoNotAcceptEvents="true" />
+                    <TextWidget WidthSizePolicy="StretchToParent" HeightSizePolicy="CoverChildren" MarginTop="15" Brush="GameTip.Text" Brush.FontSize="18" Brush.FontColor="#9A9A9AFF" Brush.TextHorizontalAlignment="Left" Text="@OptOutText" DoNotAcceptEvents="true" />
+                  </Children>
+                </ListPanel>
+              </Children>
+            </ListPanel>
+
+            <Widget WidthSizePolicy="StretchToParent" HeightSizePolicy="StretchToParent" Sprite="frame_9" ExtendLeft="18" ExtendTop="18" ExtendRight="18" ExtendBottom="18" DoNotAcceptEvents="true" />
+          </Children>
+        </DimensionSyncWidget>
+
+        <Widget WidthSizePolicy="CoverChildren" HeightSizePolicy="CoverChildren" VerticalAlignment="Bottom" MarginLeft="20" IsVisible="@ShowHolsterMap" DoNotAcceptEvents="true">
+          <Children>
+            <BvrHolsterMap DataSource="{HolsterMap}" HorizontalAlignment="Left" VerticalAlignment="Bottom" MarginRight="0" MarginBottom="0" />
+          </Children>
+        </Widget>
+
+      </Children>
+    </ListPanel>
+  </Window>
+</Prefab>

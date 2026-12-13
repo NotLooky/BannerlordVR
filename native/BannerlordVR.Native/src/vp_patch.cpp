@@ -3,11 +3,14 @@
 #include "bvr_config.h"
 #include "perf_options.h"
 #include "bvr_log.h"
+#include "cascade_cache.h"
 #include "d3d_hooks.h"
+#include "finger_skin.h"
 #include "frame_map.h"
 #include "late_latch.h"
 #include "stereo_dup.h"
 #include "stereo_perf.h"
+#include "stereo_shadow.h"
 #include "xr_context.h"
 #include "ngx_hook.h"
 #include "ui_supersample.h"
@@ -15,6 +18,7 @@
 #include <d3d11_1.h>
 
 #include <MinHook.h>
+#include <intrin.h>
 
 #include <atomic>
 #include <math.h>
@@ -191,7 +195,7 @@ bool mat_inverse(Mat4& out, const Mat4& a)
              + m[4]*m[2]*m[9] + m[8]*m[1]*m[6] - m[8]*m[2]*m[5];
 
     float det = m[0]*inv[0] + m[1]*inv[4] + m[2]*inv[8] + m[3]*inv[12];
-    if (!isfinite(det) || !(fabsf(det) > 1e-20f))
+    if (!finite_fast(det) || !(fabsf(det) > 1e-20f))
         return false;
 
     det = 1.0f / det;
@@ -210,14 +214,14 @@ bool intersect3(const float p0[4], const float p1[4], const float p2[4], Vec3& o
     const float a3=p2[0], b3=p2[1], c3=p2[2], r3=-p2[3];
 
     const float det = a1*(b2*c3 - b3*c2) - b1*(a2*c3 - a3*c2) + c1*(a2*b3 - a3*b2);
-    if (!isfinite(det) || !(fabsf(det) > 1e-12f))
+    if (!finite_fast(det) || !(fabsf(det) > 1e-12f))
         return false;
 
     const float inv = 1.0f / det;
     out.x = (r1*(b2*c3 - b3*c2) - b1*(r2*c3 - r3*c2) + c1*(r2*b3 - r3*b2)) * inv;
     out.y = (a1*(r2*c3 - r3*c2) - r1*(a2*c3 - a3*c2) + c1*(a2*r3 - a3*r2)) * inv;
     out.z = (a1*(b2*r3 - b3*r2) - b1*(a2*r3 - a3*r2) + r1*(a2*b3 - a3*b2)) * inv;
-    return isfinite(out.x) && isfinite(out.y) && isfinite(out.z);
+    return finite_fast(out.x) && finite_fast(out.y) && finite_fast(out.z);
 }
 
 // ---------------------------------------------------------------------------
@@ -583,7 +587,7 @@ bool recover(const Mat4& vp, Frustum& f)
     /* An orthographic projection - every shadow cascade - has a zero w column,
        and a matrix that is not world->clip at all has an arbitrary one.
        Requiring unit length is what keeps shadow, UI and post passes out. */
-    if (!isfinite(wLen) || fabsf(wLen - 1.0f) > 0.02f)
+    if (!finite_fast(wLen) || fabsf(wLen - 1.0f) > 0.02f)
         return false;
 
     f.forward = mul3(c3xyz, 1.0f / wLen);
@@ -643,7 +647,7 @@ bool recover(const Mat4& vp, Frustum& f)
        positive dressed up as a camera. */
     const float t[4] = { -f.tanLeft, f.tanRight, f.tanUp, -f.tanDown };
     for (int i = 0; i < 4; ++i)
-        if (!isfinite(t[i]) || t[i] < 0.05f || t[i] > 20.0f)
+        if (!finite_fast(t[i]) || t[i] < 0.05f || t[i] > 20.0f)
             return false;
 
     return true;
@@ -1183,7 +1187,7 @@ bool build_replacement(const Mat4& vp, const Frustum& f, const VpFrame& pub, Mat
      * work already here. The MINIMUM matters as much as the mean - it says how
      * close D ever gets to zero, which is what a deadzone needs to know and
      * what no previous instrument reported. */
-    if (isfinite(tr) && isfinite(degs))
+    if (finite_fast(tr) && finite_fast(degs))
     {
         const uint32_t curT = static_cast<uint32_t>(tr * 1000.0f);
 
@@ -1261,7 +1265,7 @@ bool build_replacement(const Mat4& vp, const Frustum& f, const VpFrame& pub, Mat
     }
 
     {
-        if (isfinite(tr) && isfinite(degs))
+        if (finite_fast(tr) && finite_fast(degs))
         {
             g_dTransSum.fetch_add(static_cast<uint64_t>(tr * 1000.0f),
                                   std::memory_order_relaxed);
@@ -1399,7 +1403,7 @@ bool build_replacement(const Mat4& vp, const Frustum& f, const VpFrame& pub, Mat
             mat_mul(m, t1, vp);
             bool okM = true;
             for (int i = 0; i < 16; ++i)
-                if (!isfinite(m.m[i])) { okM = false; break; }
+                if (!finite_fast(m.m[i])) { okM = false; break; }
             if (okM)
             {
                 memcpy(g_latchHomoCur, m.m, sizeof(m.m));
@@ -1457,7 +1461,7 @@ bool build_replacement(const Mat4& vp, const Frustum& f, const VpFrame& pub, Mat
 bool finite16(const float* v)
 {
     for (int i = 0; i < 16; ++i)
-        if (!isfinite(v[i]))
+        if (!finite_fast(v[i]))
             return false;
     return true;
 }
@@ -1467,7 +1471,7 @@ bool finite16(const float* v)
 bool is_inverse_of(const Mat4& c, const Mat4& vp)
 {
     const float p00 = c.m[0]*vp.m[0] + c.m[1]*vp.m[4] + c.m[2]*vp.m[8] + c.m[3]*vp.m[12];
-    if (!isfinite(p00) || fabsf(p00 - 1.0f) > 0.02f)
+    if (!finite_fast(p00) || fabsf(p00 - 1.0f) > 0.02f)
         return false;
 
     Mat4 p;
@@ -1476,7 +1480,7 @@ bool is_inverse_of(const Mat4& c, const Mat4& vp)
         for (int col = 0; col < 4; ++col)
         {
             const float want = (r == col) ? 1.0f : 0.0f;
-            if (!isfinite(p.m[r*4+col]) || fabsf(p.m[r*4+col] - want) > 0.02f)
+            if (!finite_fast(p.m[r*4+col]) || fabsf(p.m[r*4+col] - want) > 0.02f)
                 return false;
         }
     return true;
@@ -4720,13 +4724,73 @@ struct MapRecord
 {
     ID3D11Resource* resource;
     UINT            subresource;
-    void*           data;
+    void*           data;     // what the engine writes into - ours if shadowed
+    void*           real;     // the driver's pointer when data is a shadow
+    int             shadow;   // index into t_cbShadow, -1 when not shadowed
     uint32_t        bytes;
 };
 
 constexpr int kMaxMapped = 16;
 thread_local MapRecord t_mapped[kMaxMapped];
 thread_local int       t_mappedCount = 0;
+
+/* AMD HANDS OUT WRITE-COMBINED MEMORY, AND EVERY READ OF IT STALLS.
+ *
+   A DISCARD map on AMD's D3D11 driver returns uncached, write-combined memory.
+   Writing it is fast; READING it is not - every load goes out to the bus. The
+   census, the latch, the scan and native stereo all read the mapped bytes, and
+   the scan reads 64 bytes at every candidate offset of every buffer, bone
+   palettes included. Measured on an RX 9060 XT: 3.8 fps in native stereo with
+   the render thread 100% inside ucrtbase (memcpy), the GPU idle between passes,
+   and 39.9 fps the instant the scan stood down. An RX 6900 XT never stood down
+   and stayed at 5 fps for the whole battle.
+ *
+   So on AMD the engine is handed a cached buffer of ours to write into. Every
+   reader runs on that, and the finished bytes go to the driver's pointer in one
+   sequential copy at Unmap - writes only, which is what write-combining is for.
+   DISCARD only: its old contents are undefined, so copying the whole buffer back
+   is legal. NO_OVERWRITE keeps what it did not write, and is left alone.
+ *
+   vp_map_shadow: -1 (default) on for AMD only, 0 off, 1 on for any GPU. */
+bool g_mapShadow = false;
+thread_local std::vector<uint8_t>* t_cbShadow = nullptr;   // kMaxMapped of them, never freed
+thread_local uint32_t              t_cbShadowBusy = 0;
+
+void shadow_map(MapRecord& rec, D3D11_MAPPED_SUBRESOURCE* mapped)
+{
+    if (t_cbShadow == nullptr)
+        t_cbShadow = new std::vector<uint8_t>[kMaxMapped];
+
+    for (int k = 0; k < kMaxMapped; ++k)
+    {
+        if (t_cbShadowBusy & (1u << k))
+            continue;
+        t_cbShadowBusy |= 1u << k;
+        if (t_cbShadow[k].size() < rec.bytes)
+            t_cbShadow[k].resize(rec.bytes);
+        rec.real = mapped->pData;
+        rec.shadow = k;
+        rec.data = mapped->pData = t_cbShadow[k].data();
+        return;
+    }
+}
+
+/* Before the real Unmap: the driver's memory gets what the engine wrote and
+   whatever the patch made of it. */
+void shadow_unmap(MapRecord& rec)
+{
+    if (rec.shadow == -1)
+        return;
+    memcpy(rec.real, rec.data, rec.bytes);
+    if (rec.shadow >= 0)
+        t_cbShadowBusy &= ~(1u << rec.shadow);
+    rec.shadow = -1;
+}
+
+/* TEST 1250: grouped second-eye draws need every constant buffer's latest bytes,
+   so while grouping is live the shadow is on for any GPU and is the buffer's own
+   persistent block (stereo_group_cb_block) rather than a reused slot. */
+constexpr int kShadowBlock = -2;
 
 bool constant_buffer_size(ID3D11Resource* resource, uint32_t& outBytes, uint32_t mapType)
 {
@@ -5079,6 +5143,9 @@ void on_map(ID3D11Resource* resource, UINT subresource, D3D11_MAP mapType,
     if (t_mappedCount >= kMaxMapped)
     {
         g_cRecordFull.fetch_add(1, std::memory_order_relaxed);
+        /* Its Unmap never matched, so the engine is long done with it - flush
+           a shadow now or that upload never reaches the driver. */
+        shadow_unmap(t_mapped[0]);
         for (int i = 1; i < kMaxMapped; ++i)
             t_mapped[i - 1] = t_mapped[i];
         t_mappedCount = kMaxMapped - 1;
@@ -5088,7 +5155,20 @@ void on_map(ID3D11Resource* resource, UINT subresource, D3D11_MAP mapType,
     rec.resource = resource;
     rec.subresource = subresource;
     rec.data = mapped->pData;
+    rec.real = nullptr;
+    rec.shadow = -1;
     rec.bytes = bytes;
+    if (mapType == D3D11_MAP_WRITE_DISCARD)
+    {
+        if (uint8_t* block = stereo_group_cb_block(resource, bytes))
+        {
+            rec.real = mapped->pData;
+            rec.shadow = kShadowBlock;
+            rec.data = mapped->pData = block;
+        }
+        else if (g_mapShadow)
+            shadow_map(rec, mapped);
+    }
     g_cMapRecorded.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -5256,6 +5336,10 @@ void on_unmap(ID3D11Resource* resource, UINT subresource)
         scan_and_patch(static_cast<uint8_t*>(t_mapped[i].data),
                        t_mapped[i].bytes, t_mapped[i].bytes, resource);
 
+        /* TEST 1480: a reused shadow cascade's matrix, before the second eye's
+           copy is taken from these bytes, so every view samples it alike. */
+        cascade_cache_on_upload(static_cast<uint8_t*>(t_mapped[i].data), t_mapped[i].bytes);
+
         /* AFTER the substitution, deliberately. Native stereo builds the second
            eye from what the FIRST eye is actually being drawn with, so whatever
            vp_patch just did to the camera lands in BOTH eyes rather than one -
@@ -5264,6 +5348,8 @@ void on_unmap(ID3D11Resource* resource, UINT subresource)
 
         /* Uploads whatever the pass wrote for the other eye, and disarms. */
         finish_other_eye(resource, t_mapped[i].bytes);
+
+        shadow_unmap(t_mapped[i]);
 
         t_mapped[i] = t_mapped[t_mappedCount - 1];
         --t_mappedCount;
@@ -5320,9 +5406,11 @@ thread_local ID3D11Resource* t_rbMapped = nullptr;
 HRESULT STDMETHODCALLTYPE hooked_map(ID3D11DeviceContext* c, ID3D11Resource* r, UINT s,
                                      D3D11_MAP t, UINT f, D3D11_MAPPED_SUBRESOURCE* m)
 {
+    note_ctx_call(c, _ReturnAddress());     /* TEST 1276 */
     /* A readback can wait for the GPU; native stereo's breakdown counts how long
        (stereo_perf - nothing is timed in any other mode). */
     const int64_t mapT0 = stereo_perf_map_begin(t);
+    stereo_group_on_write(c, r, t, false);      /* TEST 1250: before the write */
 
     if (stereo_active() && t == D3D11_MAP_READ)
     {
@@ -5349,6 +5437,7 @@ HRESULT STDMETHODCALLTYPE hooked_map(ID3D11DeviceContext* c, ID3D11Resource* r, 
 
 void STDMETHODCALLTYPE hooked_unmap(ID3D11DeviceContext* c, ID3D11Resource* r, UINT s)
 {
+    note_ctx_call(c, _ReturnAddress());     /* TEST 1276 */
     note_drawing_context(c);
     if (t_rbOrig != nullptr && r == t_rbOrig)
     {
@@ -5367,6 +5456,8 @@ void STDMETHODCALLTYPE hooked_unmap(ID3D11DeviceContext* c, ID3D11Resource* r, U
 void STDMETHODCALLTYPE hooked_update(ID3D11DeviceContext* c, ID3D11Resource* r, UINT s,
                                      const D3D11_BOX* b, const void* d, UINT rp, UINT dp)
 {
+    note_ctx_call(c, _ReturnAddress());     /* TEST 1276 */
+    stereo_group_on_write(c, r, D3D11_MAP_WRITE, true);     /* TEST 1250: before the write */
     if (frame_map_capturing())
         frame_map_update(r, s, b, d);
     if (stereo_active())
@@ -5386,6 +5477,8 @@ void STDMETHODCALLTYPE hooked_update1(ID3D11DeviceContext1* c, ID3D11Resource* r
                                       const D3D11_BOX* b, const void* d, UINT rp, UINT dp,
                                       UINT flags)
 {
+    note_ctx_call(c, _ReturnAddress());     /* TEST 1276 */
+    stereo_group_on_write(c, r, D3D11_MAP_WRITE, true);     /* TEST 1250: before the write */
     if (frame_map_capturing())
         frame_map_update(r, s, b, d);
     if (stereo_active())
@@ -5875,9 +5968,39 @@ std::atomic<uint64_t>* const g_drawCounter[kDrawKinds] = {
     &g_cDraw, &g_cDrawInstanced, &g_cDrawPlain, &g_cDrawInstancedPlain
 };
 
+/* TEST 1330: ONE DRAW, ONE DECISION (found by the outside perf test build).
+
+   The runtime's amortized implementation of a draw does its bookkeeping and
+   then CALLS the plain implementation - and both carry a detour. So a draw can
+   enter these detours twice, nested, on one thread. During the eye-0 call
+   t_inDup is false, so the inner entry ran begin_op again and the other eye was
+   drawn (or recorded for the batch) twice. The inner entry is the same draw
+   still on its way to the driver: it is passed straight on. */
+thread_local int t_drawDepth = 0;
+struct DrawNest
+{
+    DrawNest() { ++t_drawDepth; }
+    ~DrawNest() { --t_drawDepth; }
+};
+inline bool draw_nested()
+{
+    if (t_drawDepth == 0)
+        return false;
+    g_cDrawNested.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
 template <int K, int V>
 void STDMETHODCALLTYPE tramp_draw_indexed(ID3D11DeviceContext* c, UINT a, UINT b, INT d)
 {
+    if (draw_nested())
+    {
+        reinterpret_cast<PFN_DrawIndexed>(g_drawTramp[K][V])(c, a, b, d);
+        return;
+    }
+    if (cascade_cache_skip_draw(c))     /* TEST 1480: a reused shadow cascade */
+        return;
+    DrawNest nest;
     g_drawCounter[K]->fetch_add(1, std::memory_order_relaxed);
     if (g_rtIsEye.load(std::memory_order_relaxed))
         g_cDrawScene.fetch_add(1, std::memory_order_relaxed);
@@ -5895,13 +6018,24 @@ void STDMETHODCALLTYPE tramp_draw_indexed(ID3D11DeviceContext* c, UINT a, UINT b
         frame_map_draw(c, "DrawIndexed", fa);
     }
     StereoOp sop;
-    const bool sdup = stereo_begin(c, sop, false);
+    sop.drawKind = SDK_DRAW_INDEXED;           /* TEST 1252: what a grouped replay calls */
+    sop.drawFn = g_drawTramp[K][V];
+    sop.drawArgs[0] = static_cast<UINT>(a);
+    sop.drawArgs[1] = static_cast<UINT>(b);
+    sop.drawArgs[2] = static_cast<UINT>(d);
+    const bool sdup = stereo_begin_draw(c, sop);   /* TEST 1330: ping-pong may draw eye 1 first */
     if (!sop.skip)
         reinterpret_cast<PFN_DrawIndexed>(g_drawTramp[K][V])(c, a, b, d);
     if (sdup)
     {
-        stereo_bind(c, sop);
-        reinterpret_cast<PFN_DrawIndexed>(g_drawTramp[K][V])(c, a, b, d);
+        if (!sop.deferred)
+        {
+            for (int sv = 1; sv <= stereo_views(); ++sv)   /* TEST 1262: once per extra view */
+            {
+                if (stereo_bind(c, sop, sv))
+                    reinterpret_cast<PFN_DrawIndexed>(g_drawTramp[K][V])(c, a, b, d);
+            }
+        }
         stereo_end(c, sop);
     }
     redirect_second_draw(c, [&]{ reinterpret_cast<PFN_DrawIndexed>(g_drawTramp[K][V])(c, a, b, d); });
@@ -5911,6 +6045,14 @@ template <int K, int V>
 void STDMETHODCALLTYPE tramp_draw_indexed_instanced(ID3D11DeviceContext* c, UINT ipi,
                                                     UINT ic, UINT sil, INT bvl, UINT sil2)
 {
+    if (draw_nested())
+    {
+        reinterpret_cast<PFN_DrawIndexedInstanced>(g_drawTramp[K][V])(c, ipi, ic, sil, bvl, sil2);
+        return;
+    }
+    if (cascade_cache_skip_draw(c))     /* TEST 1480 */
+        return;
+    DrawNest nest;
     g_drawCounter[K]->fetch_add(1, std::memory_order_relaxed);
     if (g_rtIsEye.load(std::memory_order_relaxed))
         g_cDrawScene.fetch_add(1, std::memory_order_relaxed);
@@ -5928,13 +6070,26 @@ void STDMETHODCALLTYPE tramp_draw_indexed_instanced(ID3D11DeviceContext* c, UINT
         frame_map_draw(c, "DrawIndexedInstanced", fa);
     }
     StereoOp sop;
-    const bool sdup = stereo_begin(c, sop, false);
+    sop.drawKind = SDK_DRAW_INDEXED_INSTANCED;           /* TEST 1252: what a grouped replay calls */
+    sop.drawFn = g_drawTramp[K][V];
+    sop.drawArgs[0] = static_cast<UINT>(ipi);
+    sop.drawArgs[1] = static_cast<UINT>(ic);
+    sop.drawArgs[2] = static_cast<UINT>(sil);
+    sop.drawArgs[3] = static_cast<UINT>(bvl);
+    sop.drawArgs[4] = static_cast<UINT>(sil2);
+    const bool sdup = stereo_begin_draw(c, sop);   /* TEST 1330: ping-pong may draw eye 1 first */
     if (!sop.skip)
         reinterpret_cast<PFN_DrawIndexedInstanced>(g_drawTramp[K][V])(c, ipi, ic, sil, bvl, sil2);
     if (sdup)
     {
-        stereo_bind(c, sop);
-        reinterpret_cast<PFN_DrawIndexedInstanced>(g_drawTramp[K][V])(c, ipi, ic, sil, bvl, sil2);
+        if (!sop.deferred)
+        {
+            for (int sv = 1; sv <= stereo_views(); ++sv)   /* TEST 1262: once per extra view */
+            {
+                if (stereo_bind(c, sop, sv))
+                    reinterpret_cast<PFN_DrawIndexedInstanced>(g_drawTramp[K][V])(c, ipi, ic, sil, bvl, sil2);
+            }
+        }
         stereo_end(c, sop);
     }
     redirect_second_draw(c, [&]{ reinterpret_cast<PFN_DrawIndexedInstanced>(g_drawTramp[K][V])(c, ipi, ic, sil, bvl, sil2); });
@@ -5943,6 +6098,14 @@ void STDMETHODCALLTYPE tramp_draw_indexed_instanced(ID3D11DeviceContext* c, UINT
 template <int K, int V>
 void STDMETHODCALLTYPE tramp_draw(ID3D11DeviceContext* c, UINT vc, UINT svl)
 {
+    if (draw_nested())
+    {
+        reinterpret_cast<PFN_Draw>(g_drawTramp[K][V])(c, vc, svl);
+        return;
+    }
+    if (cascade_cache_skip_draw(c))     /* TEST 1480 */
+        return;
+    DrawNest nest;
     g_drawCounter[K]->fetch_add(1, std::memory_order_relaxed);
     if (g_rtIsEye.load(std::memory_order_relaxed))
         g_cDrawScene.fetch_add(1, std::memory_order_relaxed);
@@ -5960,13 +6123,23 @@ void STDMETHODCALLTYPE tramp_draw(ID3D11DeviceContext* c, UINT vc, UINT svl)
         frame_map_draw(c, "Draw", fa);
     }
     StereoOp sop;
-    const bool sdup = stereo_begin(c, sop, false);
+    sop.drawKind = SDK_DRAW;           /* TEST 1252: what a grouped replay calls */
+    sop.drawFn = g_drawTramp[K][V];
+    sop.drawArgs[0] = static_cast<UINT>(vc);
+    sop.drawArgs[1] = static_cast<UINT>(svl);
+    const bool sdup = stereo_begin_draw(c, sop);   /* TEST 1330: ping-pong may draw eye 1 first */
     if (!sop.skip)
         reinterpret_cast<PFN_Draw>(g_drawTramp[K][V])(c, vc, svl);
     if (sdup)
     {
-        stereo_bind(c, sop);
-        reinterpret_cast<PFN_Draw>(g_drawTramp[K][V])(c, vc, svl);
+        if (!sop.deferred)
+        {
+            for (int sv = 1; sv <= stereo_views(); ++sv)   /* TEST 1262: once per extra view */
+            {
+                if (stereo_bind(c, sop, sv))
+                    reinterpret_cast<PFN_Draw>(g_drawTramp[K][V])(c, vc, svl);
+            }
+        }
         stereo_end(c, sop);
     }
     redirect_second_draw(c, [&]{ reinterpret_cast<PFN_Draw>(g_drawTramp[K][V])(c, vc, svl); });
@@ -5976,6 +6149,14 @@ template <int K, int V>
 void STDMETHODCALLTYPE tramp_draw_instanced(ID3D11DeviceContext* c, UINT vpi, UINT ic,
                                             UINT svl, UINT sil)
 {
+    if (draw_nested())
+    {
+        reinterpret_cast<PFN_DrawInstanced>(g_drawTramp[K][V])(c, vpi, ic, svl, sil);
+        return;
+    }
+    if (cascade_cache_skip_draw(c))     /* TEST 1480 */
+        return;
+    DrawNest nest;
     g_drawCounter[K]->fetch_add(1, std::memory_order_relaxed);
     if (g_rtIsEye.load(std::memory_order_relaxed))
         g_cDrawScene.fetch_add(1, std::memory_order_relaxed);
@@ -5993,13 +6174,25 @@ void STDMETHODCALLTYPE tramp_draw_instanced(ID3D11DeviceContext* c, UINT vpi, UI
         frame_map_draw(c, "DrawInstanced", fa);
     }
     StereoOp sop;
-    const bool sdup = stereo_begin(c, sop, false);
+    sop.drawKind = SDK_DRAW_INSTANCED;           /* TEST 1252: what a grouped replay calls */
+    sop.drawFn = g_drawTramp[K][V];
+    sop.drawArgs[0] = static_cast<UINT>(vpi);
+    sop.drawArgs[1] = static_cast<UINT>(ic);
+    sop.drawArgs[2] = static_cast<UINT>(svl);
+    sop.drawArgs[3] = static_cast<UINT>(sil);
+    const bool sdup = stereo_begin_draw(c, sop);   /* TEST 1330: ping-pong may draw eye 1 first */
     if (!sop.skip)
         reinterpret_cast<PFN_DrawInstanced>(g_drawTramp[K][V])(c, vpi, ic, svl, sil);
     if (sdup)
     {
-        stereo_bind(c, sop);
-        reinterpret_cast<PFN_DrawInstanced>(g_drawTramp[K][V])(c, vpi, ic, svl, sil);
+        if (!sop.deferred)
+        {
+            for (int sv = 1; sv <= stereo_views(); ++sv)   /* TEST 1262: once per extra view */
+            {
+                if (stereo_bind(c, sop, sv))
+                    reinterpret_cast<PFN_DrawInstanced>(g_drawTramp[K][V])(c, vpi, ic, svl, sil);
+            }
+        }
         stereo_end(c, sop);
     }
     redirect_second_draw(c, [&]{ reinterpret_cast<PFN_DrawInstanced>(g_drawTramp[K][V])(c, vpi, ic, svl, sil); });
@@ -7182,16 +7375,22 @@ void STDMETHODCALLTYPE tramp_om_set_rt(ID3D11DeviceContext* c, UINT num,
                                        ID3D11RenderTargetView* const* rtvs,
                                        ID3D11DepthStencilView* dsv)
 {
+    note_ctx_call(c, _ReturnAddress());     /* TEST 1276 */
     /* Native stereo's transient twin binds are undone before the engine draws
        again, so the pass context stays the engine's (TEST 181). Never true in
        any other mode. */
     if (!stereo_in_dup())
+    {
         note_render_targets(rtvs, num, dsv);
+        cascade_cache_note_om(c, num, rtvs, dsv);     /* TEST 1480 */
+    }
 
     /* TEST 591: the window's backbuffer, while armed, is our k x target. */
     ID3D11RenderTargetView* sub[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
     const bool ss = !stereo_in_dup() && ui_ss_substitute(c, num, rtvs, sub, &dsv);
+    shadow_note_outputs(c);         /* TEST 1330: the outputs are read back, not inferred */
     reinterpret_cast<PFN_OMSetRenderTargets>(g_rtTramp[V])(c, num, ss ? sub : rtvs, dsv);
+    stereo_note_rt_change();   /* TEST 1270 */
     if (!stereo_in_dup())
         ui_ss_after_bind(c, ss);
 }
@@ -7258,12 +7457,22 @@ void STDMETHODCALLTYPE tramp_dispatch(ID3D11DeviceContext* c, UINT x, UINT y, UI
     }
     StereoOp sop;
     const bool sdup = stereo_begin(c, sop, true);
+    const PFN_Dispatch raw = reinterpret_cast<PFN_Dispatch>(g_dispatchTramp[V]);
     if (!sop.skip)
-        reinterpret_cast<PFN_Dispatch>(g_dispatchTramp[V])(c, x, y, z);
+    {
+        raw(c, x, y, z);
+        finger_skin_after_dispatch(c, x, y, z, raw);   /* TEST 870 */
+    }
     if (sdup)
     {
-        stereo_bind(c, sop);
-        reinterpret_cast<PFN_Dispatch>(g_dispatchTramp[V])(c, x, y, z);
+        for (int sv = 1; sv <= stereo_views(); ++sv)   /* TEST 1262: once per extra view */
+        {
+            if (stereo_bind(c, sop, sv))
+            {
+                raw(c, x, y, z);
+                finger_skin_after_dispatch(c, x, y, z, raw);
+            }
+        }
         stereo_end(c, sop);
     }
 }
@@ -7393,6 +7602,10 @@ template <int V>
 void STDMETHODCALLTYPE tramp_clear_dsv(ID3D11DeviceContext* c, ID3D11DepthStencilView* dsv,
                                        UINT flags, FLOAT depth, UINT8 stencil)
 {
+    /* TEST 1480: a reused shadow cascade keeps last frame's drawing - the clear
+       would wipe it. */
+    if (!g_inRedirect && cascade_cache_skip_clear(c, dsv))
+        return;
     if (!g_inRedirect)
     {
         if (frame_map_capturing())
@@ -7447,15 +7660,21 @@ void STDMETHODCALLTYPE tramp_om_set_rt_uav(ID3D11DeviceContext* c, UINT numRtv,
                                            ID3D11UnorderedAccessView* const* uavs,
                                            const UINT* counts)
 {
+    note_ctx_call(c, _ReturnAddress());     /* TEST 1276 */
     const bool binds = numRtv != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL && !stereo_in_dup();
     if (binds)
+    {
         note_render_targets(rtvs, numRtv, dsv);
+        cascade_cache_note_om(c, numRtv, rtvs, dsv);  /* TEST 1480 */
+    }
 
     /* TEST 591, as in tramp_om_set_rt. */
     ID3D11RenderTargetView* sub[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
     const bool ss = binds && ui_ss_substitute(c, numRtv, rtvs, sub, &dsv);
+    shadow_note_outputs(c);         /* TEST 1330 */
     reinterpret_cast<PFN_OMSetRenderTargetsAndUAVs>(g_rtUavTramp[V])(
         c, numRtv, ss ? sub : rtvs, dsv, uavStart, numUav, uavs, counts);
+    stereo_note_rt_change();   /* TEST 1270: any call, KEEP included - cheap and safe */
     if (binds)
         ui_ss_after_bind(c, ss);
 }
@@ -7477,7 +7696,9 @@ template <int V>
 void STDMETHODCALLTYPE tramp_rs_viewports(ID3D11DeviceContext* c, UINT n, const D3D11_VIEWPORT* vps)
 {
     D3D11_VIEWPORT scratch[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
-    reinterpret_cast<PFN_RSSetViewports>(g_vpTramp[V])(c, n, ui_ss_viewports(c, n, vps, scratch));
+    const D3D11_VIEWPORT* use = ui_ss_viewports(c, n, vps, scratch);
+    shadow_note_viewports(c, n, use);       /* TEST 1330: what is really set, after the UI substitution */
+    reinterpret_cast<PFN_RSSetViewports>(g_vpTramp[V])(c, n, use);
 }
 
 template <int V>
@@ -8145,6 +8366,35 @@ bool vp_install_hooks(ID3D11DeviceContext* context)
 
     g_maxCbBytes = static_cast<uint32_t>(config_float("vp_max_cb_bytes", 65536.0f));
 
+    {
+        UINT vendor = 0;
+        ID3D11Device* dev = nullptr;
+        context->GetDevice(&dev);
+        IDXGIDevice* dxgiDev = nullptr;
+        if (dev != nullptr &&
+            SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgiDev))))
+        {
+            IDXGIAdapter* adapter = nullptr;
+            DXGI_ADAPTER_DESC desc = {};
+            if (SUCCEEDED(dxgiDev->GetAdapter(&adapter)) && SUCCEEDED(adapter->GetDesc(&desc)))
+                vendor = desc.VendorId;
+            if (adapter != nullptr)
+                adapter->Release();
+            dxgiDev->Release();
+        }
+        if (dev != nullptr)
+            dev->Release();
+
+        const float want = config_float("vp_map_shadow", -1.0f);
+        g_mapShadow = want > 0.0f || (want < 0.0f && vendor == 0x1002);
+        BVR_INFO("Constant-buffer map shadow %s (vendor 0x%04X, vp_map_shadow %.0f): %s",
+                 g_mapShadow ? "ON" : "off", vendor, want,
+                 g_mapShadow ? "the engine writes into cached memory of ours and it is "
+                               "copied to the driver at Unmap, so nothing here reads "
+                               "write-combined memory."
+                             : "scanning reads the driver's mapped memory directly.");
+    }
+
     hook_context(context, "ID3D11DeviceContext(immediate)", false);
 
     /* The deferred vtable as well, via a throwaway context of our own - the same
@@ -8191,7 +8441,26 @@ bool vp_install_hooks(ID3D11DeviceContext* context)
        installed only once they exist. Inert unless frame_map = 1. */
     if (device != nullptr)
         frame_map_install(device, context);
+
+    /* TEST 1330: last, so every detour it only watches is in. Off unless perf_shadow = 1. */
+    shadow_install(context);
     return true;
+}
+
+void* shadow_vs_set_cb_impl()
+{
+    return reinterpret_cast<void*>(g_origVsSetCb);
+}
+
+/* TEST 1530: tester d3d11 (RTX 5080, 3 of 4 runs) put a third OMSetRenderTargets /
+   +UAVs / RSSetViewports / RSSetScissorRects implementation in its slots only
+   mid-frame, so the per-Present scan never saw it and binds through it went
+   unseen (the TEST 1270 "RT cache disagreed" line, then the grouped-replay TDR).
+   The state shadow sees the slot move per op; it calls this to hook it then. */
+void shadow_scan_watched_now()
+{
+    if (g_watchedVtable != nullptr && GetCurrentThreadId() == present_thread_id())
+        scan_draw_slots(g_watchedVtable);
 }
 
 /* ---------------------------------------------------------------------------
@@ -8798,11 +9067,13 @@ void vp_frame_boundary()
        and starts one when the trigger fires. A load and a return when off. */
     frame_map_present(engine_context());
     stereo_frame_boundary();
+    cascade_cache_frame_boundary();     /* TEST 1480 */
 
     static int tick = 0;
     if (++tick < 450)          /* ~5 s at 90 fps */
         return;
     tick = 0;
+    report_ctx_calls();     /* TEST 1276 */
 
     const int32_t vp      = g_statVp.exchange(0, std::memory_order_relaxed);
     const int32_t inv     = g_statInv.exchange(0, std::memory_order_relaxed);
@@ -9949,5 +10220,20 @@ bool vp_view_jitter(float* ndcX, float* ndcY)
     if (ndcY) *ndcY = g_jitterY.load(std::memory_order_relaxed);
     return true;
 }
+
+/* TEST 1250. */
+HRESULT vp_raw_map(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub, D3D11_MAP type,
+                   UINT flags, D3D11_MAPPED_SUBRESOURCE* m)
+{
+    return g_origMap ? g_origMap(c, r, sub, type, flags, m) : c->Map(r, sub, type, flags, m);
+}
+
+void vp_raw_unmap(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub)
+{
+    if (g_origUnmap) g_origUnmap(c, r, sub);
+    else c->Unmap(r, sub);
+}
+
+bool vp_map_shadow_on() { return g_mapShadow; }   /* TEST 1502 */
 
 } // namespace bvr

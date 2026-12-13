@@ -202,6 +202,12 @@ namespace BannerlordVR.VR
                 return;
             }
 
+            // TEST 1391 refused every live rebuild once the campaign map's view was
+            // bound, after two crashes toggling quad views in VR Settings on the map.
+            // TEST 1490 removed the cause instead: the map's view was being re-pointed
+            // at the new eye texture while the game had it disabled (see
+            // VrMapStereo.EnsureBound). It now waits until the map is on top again.
+
             _frames = 0;
             Stage = ApplyStage.Requesting;
 

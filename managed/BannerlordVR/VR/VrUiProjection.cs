@@ -95,6 +95,9 @@ namespace BannerlordVR.VR
         /// <summary>The panel's distance as native shows it, metres (TEST 398).</summary>
         private static float _distance;
 
+        /// <summary>Where native hangs the HUD now (the published geometry).</summary>
+        internal static float HudDistance => _distance > 0f ? _distance : VrUiSettings.Distance;
+
         private static bool _mapPlane;
         private static bool _split;
         private static bool _loggedSplit;
@@ -411,6 +414,21 @@ namespace BannerlordVR.VR
         /// depends on WHEN that happens. Null before the first build.</summary>
         internal static Camera Built => _ready ? _cam : null;
 
+        private static bool _havePanel;
+        private static Vec3 _panelAt, _panelN;
+
+        /// <summary>TEST 1064: how far along a world ray (dir unit) it meets the split's
+        /// world panel, in world units; false if it never does going forward.</summary>
+        internal static bool TryPanelCross(Vec3 from, Vec3 dir, out float t)
+        {
+            t = 0f;
+            float dn = Vec3.DotProduct(dir, _panelN);
+            if (!_ready || !_havePanel || Math.Abs(dn) < 1e-4f)
+                return false;
+            t = Vec3.DotProduct(_panelAt - from, _panelN) / dn;
+            return t > 0f;
+        }
+
         public static Camera For()
         {
             // A pinned menu (TEST 378) is one image for both eyes.
@@ -640,6 +658,17 @@ namespace BannerlordVR.VR
             MatrixFrame eyeStage = head;
             eyeStage.origin = eyePos;
             MatrixFrame world = VrCameraDriver.StageMetresToWorld(eyeStage);
+
+            // TEST 1064: the world panel's plane in the world, for the laser to end on.
+            _havePanel = _split;
+            if (_split)
+            {
+                MatrixFrame mid = head;
+                mid.origin = head.origin + head.rotation.f * d;
+                MatrixFrame panel = VrCameraDriver.StageMetresToWorld(mid);
+                _panelAt = panel.origin;
+                _panelN = panel.rotation.f.NormalizedCopy();
+            }
 
             if (_cam == null)
                 _cam = Camera.CreateCamera();

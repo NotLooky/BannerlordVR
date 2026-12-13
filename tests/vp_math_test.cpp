@@ -50,9 +50,12 @@ void frame_map_cb_upload(ID3D11Resource*, const void*, UINT, UINT, const char*) 
 void frame_map_map(ID3D11Resource*, UINT, D3D11_MAP) { abort(); }
 void frame_map_update(ID3D11Resource*, UINT, const D3D11_BOX*, const void*) { abort(); }
 void late_latch_note_upload(const void*, UINT) { abort(); }
+void finger_skin_after_dispatch(ID3D11DeviceContext*, UINT, UINT, UINT, PFN_FingerDispatch) { abort(); }
 bool stereo_active() { abort(); }
 void stereo_on_cb_upload(ID3D11Resource*, const void*, UINT) { abort(); }
 void stereo_on_update(ID3D11DeviceContext*, ID3D11Resource*, UINT, const D3D11_BOX*, const void*, UINT, UINT) { abort(); }
+void stereo_group_on_write(ID3D11DeviceContext*, ID3D11Resource*, D3D11_MAP, bool) { abort(); }
+uint8_t* stereo_group_cb_block(ID3D11Resource*, uint32_t) { abort(); }
 ID3D11Resource* stereo_readback_map(ID3D11DeviceContext*, ID3D11Resource*, UINT, D3D11_MAP, UINT,
     D3D11_MAPPED_SUBRESOURCE*, HRESULT (__stdcall*)(ID3D11DeviceContext*, ID3D11Resource*, UINT,
     D3D11_MAP, UINT, D3D11_MAPPED_SUBRESOURCE*), HRESULT*) { abort(); }
@@ -67,6 +70,22 @@ void stereo_perf_map_end(int64_t, ID3D11Resource*) { abort(); }
 void frame_map_clear_rtv(ID3D11DeviceContext*, ID3D11RenderTargetView*, const float[4]) { abort(); }
 void stereo_clear_rtv(ID3D11DeviceContext*, ID3D11RenderTargetView*, const float[4]) { abort(); }
 void xr_note_vp_published(const float[3]) { abort(); }
+/* Release 0.3.5 snapshot: stubs for the stereo-group native's newer hooks. */
+std::atomic<uint64_t> g_cDrawNested{0};
+bool cascade_cache_skip_clear(ID3D11DeviceContext*, ID3D11DepthStencilView*) { abort(); }
+bool cascade_cache_skip_draw(ID3D11DeviceContext*) { abort(); }
+void cascade_cache_frame_boundary() { abort(); }
+void cascade_cache_note_om(ID3D11DeviceContext*, UINT, ID3D11RenderTargetView* const*, ID3D11DepthStencilView*) { abort(); }
+void cascade_cache_on_upload(uint8_t*, UINT) { abort(); }
+bool shadow_install(ID3D11DeviceContext*) { abort(); }
+void shadow_note_outputs(ID3D11DeviceContext*) { abort(); }
+void shadow_note_viewports(ID3D11DeviceContext*, UINT, const D3D11_VIEWPORT*) { abort(); }
+bool stereo_begin_draw(ID3D11DeviceContext*, StereoOp&) { abort(); }
+bool stereo_bind(ID3D11DeviceContext*, StereoOp&, int) { abort(); }
+int stereo_views() { abort(); }
+void stereo_note_rt_change() { abort(); }
+void note_ctx_call(ID3D11DeviceContext*, void*) { abort(); }
+void report_ctx_calls() { abort(); }
 bool ui_ss_substitute(ID3D11DeviceContext*, UINT, ID3D11RenderTargetView* const*, ID3D11RenderTargetView**,
                       ID3D11DepthStencilView**) { abort(); }
 void ui_ss_after_bind(ID3D11DeviceContext*, bool) { abort(); }

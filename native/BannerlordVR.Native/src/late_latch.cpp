@@ -1,4 +1,5 @@
 #include "late_latch.h"
+#include "latch_scan.h"
 
 #include "bvr_config.h"
 #include "perf_options.h"
@@ -43,7 +44,18 @@ struct EngineBuild { uintptr_t builder, sceneRet, sceneVtbl; const char* name; }
 const EngineBuild kBuilds[] = {
     { 0x28C210, 0x3656F0, 0xB03360, "stable (pre-1.5.5)" },
     { 0x270D40, 0x34A9F0, 0xB05060, "1.5.5 beta" },
+    /* 1.5.6 keeps the builder/frame layout; the scene setup moved by +0x760.
+       rglScene_view::vf28 (+0x349B40) calls +0x34AB80, then the builder at +0x5D0. */
+    { 0x270D40, 0x34B150, 0xB06078, "1.5.6 beta" },
+    /* 1.5.6 beta patch of 2026-11-06 (DLL sha256 fa3eb85f...): builder -0xE0, vf28 at
+       +0x349B30 calls +0x34AB70, builder call returns at +0x5D0 as before. */
+    { 0x270C60, 0x34B140, 0xB07028, "1.5.6 beta (2026-11-06)" },
+    /* 1.5.7 (DLL sha256 27df81f6...): builder unchanged; vf28 +0x349B50 calls +0x34AB90,
+       builder call returns at +0x5D0 as before. */
+    { 0x270C60, 0x34B160, 0xB07078, "1.5.7" },
 };
+/* No row matches -> latch_scan.h finds the same three numbers on the live DLL. */
+EngineBuild        g_scanned = {};
 const EngineBuild* g_build = nullptr;
 constexpr size_t   kOffFrame = 0xF0;     /* 4 x float4 */
 
@@ -51,8 +63,7 @@ constexpr size_t   kOffFrame = 0xF0;     /* 4 x float4 */
    lea rbp,[r11-298h] / sub rsp,388h. A game update that moves or rewrites the
    function fails this, and the hook is refused rather than planted in the
    middle of whatever now lives there. */
-const uint8_t kSig[] = { 0x4C, 0x8B, 0xDC, 0x55, 0x53, 0x49, 0x8D, 0xAB, 0x68, 0xFD,
-                         0xFF, 0xFF, 0x48, 0x81, 0xEC, 0x88, 0x03, 0x00, 0x00 };
+const auto& kSig = kLatchSig;
 
 /* Four register arguments passed straight through: the builder is only seen
    using rcx, but forwarding what it does not use costs nothing and assuming it
@@ -251,7 +262,7 @@ bool finite_m3(const M3& a)
 {
     for (int i = 0; i < 3; ++i)
         for (int j = 0; j < 3; ++j)
-            if (!isfinite(a.m[i][j]))
+            if (!finite_fast(a.m[i][j]))
                 return false;
     return true;
 }
@@ -721,12 +732,23 @@ void late_latch_install()
     }
     if (g_build == nullptr)
     {
-        BVR_WARN("Late latch REFUSED: no known game build matches TaleWorlds.Native.dll (the "
-                 "view matrix builder's signature and its scene call site were checked for %u "
-                 "build(s)). The game has probably been updated; add a row to kBuilds in "
-                 "late_latch.cpp, re-derived with tools/native_xref.py. Nothing was hooked.",
-                 static_cast<unsigned>(sizeof(kBuilds) / sizeof(kBuilds[0])));
-        return;
+        const LatchScan scan = latch_scan(reinterpret_cast<const uint8_t*>(g_base));
+        if (scan.why != nullptr)
+        {
+            BVR_WARN("Late latch REFUSED: no known game build matches TaleWorlds.Native.dll (%u "
+                     "build(s) checked) and the scan failed: %s. The engine changed more than a "
+                     "small patch; add a row to kBuilds in late_latch.cpp, re-derived with "
+                     "tools/native_xref.py. Nothing was hooked.",
+                     static_cast<unsigned>(sizeof(kBuilds) / sizeof(kBuilds[0])), scan.why);
+            return;
+        }
+        g_scanned = { scan.builder, scan.sceneRet, scan.sceneVtbl, "unknown (found by scan)" };
+        g_build = &g_scanned;
+        BVR_WARN("Late latch: no kBuilds row for this game build; the scan found it - add "
+                 "{ 0x%llX, 0x%llX, 0x%llX } to kBuilds.",
+                 static_cast<unsigned long long>(scan.builder),
+                 static_cast<unsigned long long>(scan.sceneRet),
+                 static_cast<unsigned long long>(scan.sceneVtbl));
     }
 
     void* target = reinterpret_cast<void*>(g_base + g_build->builder);

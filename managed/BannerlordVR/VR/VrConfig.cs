@@ -57,10 +57,12 @@ namespace BannerlordVR.VR
                 if (!File.Exists(Path))
                 {
                     VrLog.Info("No config at " + Path + "; using defaults.");
+                    Relayer();
                     return;
                 }
 
                 VrLog.Info($"Loaded {ReadInto(Path)} setting(s) from {Path}.");
+                Relayer();
 
                 if (Values.TryGetValue("mode", out string mode))
                 {
@@ -72,6 +74,47 @@ namespace BannerlordVR.VR
             catch (Exception ex)
             {
                 VrLog.Error("Could not read the config; using defaults.", ex);
+            }
+        }
+
+        // TEST 1420: A CONTROLLER'S OWN DEFAULTS. Weapon poses (skin_*) are one set
+        // for every controller, tuned on the owner's; a controller whose hand and
+        // weapon alignment someone else tuned ships it as
+        // <module>\Controllers\<grip_controller>.cfg, read between the shipped
+        // defaults and the player's file: the player's own values still win.
+        private static string _layer;
+
+        private static void Relayer()
+        {
+            string name = Values.TryGetValue("grip_controller", out string c) ? c.Trim().ToLowerInvariant() : string.Empty;
+            string file = string.IsNullOrEmpty(name) || string.IsNullOrEmpty(_shipped) ? null
+                : System.IO.Path.Combine(System.IO.Path.GetDirectoryName(_shipped), "Controllers", name + ".cfg");
+            bool has = file != null && File.Exists(file);
+            if (!has && _layer == null)
+                return;
+
+            Values.Clear();
+            if (File.Exists(_shipped))
+                ReadInto(_shipped);
+            int n = has ? ReadInto(file) : 0;
+            if (!string.IsNullOrEmpty(Path) && File.Exists(Path))
+                ReadInto(Path);
+            _layer = has ? file : null;
+            VrLog.Info(has ? $"TEST 1420: {n} setting(s) for the '{name}' controller from {file} (your own file still wins)."
+                           : "TEST 1420: no controller layer for '" + name + "'; shipped defaults and your file only.");
+        }
+
+        /// <summary>TEST 1420: grip_controller changed - the controller layer is read again.</summary>
+        public static void ReloadForController()
+        {
+            Load();
+            try
+            {
+                Relayer();
+            }
+            catch (Exception ex)
+            {
+                VrLog.Error("TEST 1420: could not re-read the controller layer.", ex);
             }
         }
 
@@ -268,6 +311,33 @@ namespace BannerlordVR.VR
             {
                 VrLog.Error("Could not write " + key + " to " + file + ".", ex);
                 return false;
+            }
+        }
+
+        /// <summary>The settings window's Reset to Defaults: a key's value in the
+        /// mod's own default cfg (the release's tested settings), or null.</summary>
+        public static string Shipped(string key)
+        {
+            Load();
+            try
+            {
+                if (string.IsNullOrEmpty(_shipped) || !File.Exists(_shipped))
+                    return null;
+                string found = null;
+                foreach (string raw in File.ReadAllLines(_shipped))   // the LAST occurrence wins, like ReadInto
+                {
+                    string line = raw.Trim();
+                    int eq = line.IndexOf('=');
+                    if (eq > 0 && line[0] != '#' && line[0] != ';'
+                        && string.Equals(line.Substring(0, eq).Trim(), key, StringComparison.OrdinalIgnoreCase))
+                        found = line.Substring(eq + 1).Trim();
+                }
+                return found;
+            }
+            catch (Exception ex)
+            {
+                VrLog.Error("Could not read " + key + " from the default cfg.", ex);
+                return null;
             }
         }
 

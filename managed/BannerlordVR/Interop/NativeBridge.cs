@@ -105,6 +105,8 @@ namespace BannerlordVR.Interop
         /// <summary>The HUD quad's width in metres; it hangs at the world panel's
         /// distance, so the two never disagree in depth.</summary>
         public float HudWidthM;
+        /// <summary>TEST 1156: > 0 hangs the HUD at this distance instead (campaign map).</summary>
+        public float HudDistanceM;
     }
 
     /// <summary>TEST 378: where the laser landed this frame. 24 bytes, matching
@@ -476,11 +478,73 @@ namespace BannerlordVR.Interop
         /// -1 DLSS's own). Two-way; managed saves it. Appended LAST.</summary>
         public int DlssPreset;
         public int GripToggle;
+        public int ChestFollowsHead;
+        public float HeadForwardMounted;
+        public int DynamicArmLength;
+        public int ImprovedArmIk;
+        public int OriginalWeight;
+        public int MountedCameraLimited;
+        public int WorldCollision;   // TEST 853: two-way, managed saves `world`
 
         /// <summary>Enemy physics: -1 hides the panel's box (enemy_physics = 0),
         /// else 0 off / 1 on. Two-way; managed saves enemy_physics_active.
         /// Appended LAST.</summary>
         public int EnemyPhysics;
+
+        /// <summary>Enemy physics: -1 hides the box, else 1 a swing's kill plays the
+        /// vanilla death (no ragdoll). Two-way; managed saves
+        /// enemy_physics_swing_vanilla_death. Appended LAST.</summary>
+        public int EnemySwingVanillaDeath;
+
+        /// <summary>TEST 1005: two-way, the right thumbrest is the middle mouse button.</summary>
+        public int MiddleThumbrest;
+
+        /// <summary>Two-way: the main hand when no hand chose, 0 right / 1 left.
+        /// Managed saves left_handed.</summary>
+        public int LeftHanded;
+        public int BattleChat;
+        public int SolidLongShafts;   // TEST 1038: two-way, managed saves handle_body_two_handed
+        public int CatchKeepsSpot;    // TEST 1052: two-way, managed saves catch_keep_spot
+
+        /// <summary>TEST 1070, the Holsters tab. HolsterClassic: two-way, the holster
+        /// mode - TEST 1108: 0 ours, 1 classic (v0.2.7), 2 the game's spots (managed saves
+        /// holster_mode and holster_classic). HolsterSlot: the panel's weapon
+        /// slot 0..3, echoed back. HolsterZone / HolsterLive / HolsterValue /
+        /// HolsterLabel / HolsterStatus: push-only, like the Calibration tool's
+        /// (HolsterZone = VrHolsterView.ZoneLabels index). HolsterCommand:
+        /// poll-only, see <see cref="BvrHolsterCommand"/>. Appended LAST.</summary>
+        public int HolsterClassic;
+        public int HolsterSlot;
+        public int HolsterZone;
+        public int HolsterLive;
+        public int HolsterCommand;
+
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 6)]
+        public float[] HolsterValue;
+
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+        public string HolsterLabel;
+
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+        public string HolsterStatus;
+
+        public int HideShoulders;     // TEST 1090: two-way, managed saves hide_shoulders.
+        public int FarWeaponLod0;     // TEST 1145: two-way, managed saves far_weapon_lod0. Appended LAST.
+    }
+
+    /// <summary>TEST 1070: the Holsters tab's buttons. SAME VALUES as
+    /// BVR_HOLSTER_CMD_* in bvr_api.h.</summary>
+    public enum BvrHolsterCommand
+    {
+        None = 0,
+        Adjust = 1,      // a slider moved; HolsterValue carries it
+        SaveItem = 2,
+        SaveClass = 3,
+        Zero = 4,
+        Revert = 5,
+        Mirror = 6,      // TEST 1080: this spot's pose onto the other side's
+        Place = 7,       // TEST 1080: place by hand, after a countdown
+        Zone0 = 10,      // 10..15: the spot, VrHolsterView.ZoneLabels order
     }
 
     /// <summary>TEST 750: the Calibration tool's buttons. SAME VALUES as
@@ -551,6 +615,13 @@ namespace BannerlordVR.Interop
         /// <summary>Grip past 0.7. Analog value in
         /// <see cref="BvrHandState.Grip"/>.</summary>
         Grip = 1 << 5,
+
+        /// <summary>Steam Frame's left D-pad (its own OpenXR profile), left hand only.
+        /// Never set by Touch, Index, Vive or WMR.</summary>
+        DpadUp = 1 << 6,
+        DpadDown = 1 << 7,
+        DpadLeft = 1 << 8,
+        DpadRight = 1 << 9,
     }
 
     public enum BvrStatus
@@ -603,6 +674,11 @@ namespace BannerlordVR.Interop
 
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         internal static extern int bvr_poll_events(out int sessionState);
+
+        /// <summary>Runtime recentres so far (XR reference space changes). Missing from
+        /// older DLLs (EntryPointNotFoundException).</summary>
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int bvr_reference_space_changes();
 
         // [Out] is explicit rather than implied. Blittable arrays are pinned by
         // Mono and native writes do come back - bvr_get_version proves that in
@@ -892,6 +968,11 @@ namespace BannerlordVR.Interop
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         internal static extern int bvr_set_in_mission(int active);
 
+        /// <summary>VR off (VrFlatMode): eye texture 0 is the game's own camera;
+        /// show it stretched to the window and on the headset screen.</summary>
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int bvr_set_flat_game(int active);
+
         /// <summary>Size and distance of the keyed interface layer, in metres.
         /// Set from the VR panel; saved and pushed back by VrUiSettings.</summary>
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
@@ -1003,11 +1084,66 @@ namespace BannerlordVR.Interop
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         internal static extern int bvr_latch_input(float leadFrames);
 
+        /// <summary>TEST 827: each hand's prediction cap, ms past now (below 0 =
+        /// the full display prediction), left then right. Every mission tick;
+        /// stale after 0.25 s.</summary>
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int bvr_set_hand_predict(float leftMs, float rightMs);
+
+        /// <summary>TEST 870: a hand mesh's rig for the GPU finger joints - 8 floats a
+        /// vertex (bind xyz, joint piece*10+side*5+digit or -1, bone weights xyz, 0),
+        /// three marker vertices and their nudged positions; vertexCount 0 clears.</summary>
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int bvr_finger_gpu_set_piece(int index, int vertexCount, float[] rig, int[] markIdx, float[] mark);
+
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int bvr_finger_gpu_clear();
+
+        /// <summary>TEST 870: 240 joints x 12 floats (row-major 3x4, bind space), every frame.</summary>
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int bvr_finger_gpu_pose(float[] joints);
+
+        /// <summary>TEST 870: groups that re-skinned each piece (cumulative); returns skinning dispatches seen.</summary>
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int bvr_finger_gpu_hits(int[] perPiece, int n);
+
         /// <summary>TEST 482: the touch sensors - the left hand in bits 0-7, the
         /// right in 8-15, each a VrFingerRig.Touch* set. Never swapped by
         /// controls_swap_trigger_grip: the finger hands read the physical controls.</summary>
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         internal static extern uint bvr_get_finger_touch();
+
+        /// <summary>The OpenXR interaction profile bound to a hand (0 left, 1 right), e.g.
+        /// "/interaction_profiles/valve/frame_controller_valve"; "" before one is bound.
+        /// For the button icons (VrGlyphs). Missing from older DLLs (EntryPointNotFoundException).</summary>
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
+        internal static extern int bvr_input_profile(int hand, System.Text.StringBuilder buf, int size);
+
+        /// <summary>TEST 1266: quad views live sizes - box next frame, outer resolution at
+        /// the next eye rebuild; 0 leaves either alone. Ok only while quad views runs.
+        /// Missing from DLLs without quad views (EntryPointNotFoundException).</summary>
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int bvr_set_quad(float box, float scale);
+
+        /// <summary>TEST 1284: quad views on/off without a restart. Ok = taken at the next
+        /// eye rebuild (request ResolutionApply); otherwise applied at once (no session).</summary>
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int bvr_set_quad_on(int on);
+
+        /// <summary>TEST 1280: where the sharp box sits - follow the gaze (1/0), toward the
+        /// nose in both eyes (+), down (+); NDC of the half-axis. Next frame.</summary>
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int bvr_set_quad_place(int follow, float inward, float down);
+        /// <summary>TEST 1300: Monitor View, live - eye 0/1, aspect 0 16:9 / 1 square, zoom,
+        /// smoothing (s). Missing from older DLLs (EntryPointNotFoundException).</summary>
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int bvr_set_monitor_view(int eye, int aspect, float zoom, float smooth, int screens);
+
+        /// <summary>TEST 1300: 1 (and the values) when the in-headset panel changed the
+        /// Monitor View since the last call, for managed to save.</summary>
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int bvr_poll_monitor_view(out int eye, out int aspect, out float zoom, out float smooth,
+            out int screens);
 
         /// <summary>The controllers, with controls_swap_trigger_grip applied: on,
         /// the GRIP does everything the trigger did (two-hand hold, the slide,
@@ -1038,6 +1174,30 @@ namespace BannerlordVR.Interop
         /// <summary>The physical trigger, likewise.</summary>
         internal static float PhysicalTrigger(in BvrHandState hand) =>
             SwapTriggerGrip ? hand.Grip : hand.Trigger;
+
+        /// <summary>TEST 1502: the physical trigger let go, whichever field it is.</summary>
+        internal static void ClearPhysicalTrigger(ref BvrHandState hand)
+        {
+            if (SwapTriggerGrip)
+            {
+                hand.Grip = 0f;
+                hand.Buttons &= ~(int)BvrButton.Grip;
+            }
+            else
+            {
+                hand.Trigger = 0f;
+                hand.Buttons &= ~(int)BvrButton.Trigger;
+            }
+        }
+
+        /// <summary>The map table's layout, whatever controls_swap_trigger_grip says:
+        /// gripsZoom = the grips are the game's triggers (zoom) and the index triggers its
+        /// bumpers; otherwise the index trigger is the trigger again.</summary>
+        internal static void MapTriggerLayout(ref BvrHandState hand, bool gripsZoom)
+        {
+            if (SwapTriggerGrip != gripsZoom)
+                SwapTriggerAndGrip(ref hand);
+        }
 
         private static bool SwapTriggerGrip
         {

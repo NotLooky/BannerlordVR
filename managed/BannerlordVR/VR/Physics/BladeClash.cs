@@ -27,7 +27,7 @@ namespace BannerlordVR.VR.Physics
     internal static class BladeClash
     {
         // A new mission: the last one's agents and entities are gone.
-        internal static void ForgetMission() { Enemy.Clear(); ContactAt.Clear(); ParriedUntil.Clear(); ParriedAttack.Clear(); NearAt.Clear(); }
+        internal static void ForgetMission() { Enemy.Clear(); ContactAt.Clear(); TouchAt.Clear(); ParriedUntil.Clear(); ParriedAttack.Clear(); NearAt.Clear(); }
         public const float MaxLag = .6f, PlayerRadius = .015f, RecoilMinWeaponSpeed = 1, ContactCooldown = .25f;
         // The parried swing's hold and rewind (LivingRagdollMissionLogic
         // ParryStop + RewindSeconds), then a little: no longer. Held 0.8 s,
@@ -37,6 +37,9 @@ namespace BannerlordVR.VR.Physics
         private struct Last { public Vec3 Point; public long At; public Vec3 Normal; public Vec3 Grip, Tip; }
         private static readonly Dictionary<int, Last> Enemy = new Dictionary<int, Last>();
         private static readonly Dictionary<int, long> ContactAt = new Dictionary<int, long>();
+        // The last frame each blade (or the shield, -1 - index) touched.
+        private static readonly Dictionary<int, long> TouchAt = new Dictionary<int, long>();
+        private const float TouchGap = .15f, KnockSpeed = 3;
         private static readonly Dictionary<Agent, float> ParriedUntil = new Dictionary<Agent, float>();
         private static readonly Dictionary<Agent, int> ParriedAttack = new Dictionary<Agent, int>();
         // An attacking blade seen within NearReach of the guard: the engine's
@@ -93,13 +96,13 @@ namespace BannerlordVR.VR.Physics
             HeldAt[(int)role] != 0 && Stopwatch.GetTimestamp() - HeldAt[(int)role] < Stopwatch.Frequency / 10;
         private static bool ApplyCore(HandRole role, ref MatrixFrame world, MatrixFrame previous, Vec3 gripLocal, Vec3 tipLocal)
         {
-            if (_broken || !EnemyPhysicsSettings.SolidWeapons) return false;
+            if (_broken || !EnemyPhysicsSettings.Clash) return false;
             try
             {
                 Mission mission = Mission.Current;
                 Agent player = mission?.MainAgent;
                 if (player == null || (tipLocal - gripLocal).Length < .1f) return false;
-                if (mission != _mission) { Enemy.Clear(); ContactAt.Clear(); ParriedUntil.Clear(); _mission = mission; }
+                if (mission != _mission) { Enemy.Clear(); ContactAt.Clear(); TouchAt.Clear(); ParriedUntil.Clear(); _mission = mission; }
                 long now = Stopwatch.GetTimestamp();
                 // A shield is not pushed aside by the blades it stops (that
                 // carried it out of the swing it was blocking): a blade that
@@ -111,7 +114,7 @@ namespace BannerlordVR.VR.Physics
                 }
                 Vec3 total = Vec3.Zero;
                 bool moved = false;
-                foreach (Agent agent in EnemyPhysicsRuntime.TrackedLiving())
+                foreach (Agent agent in Opponents(mission, player))
                 {
                     EquipmentIndex slot = agent.GetPrimaryWieldedItemIndex();
                     if (slot == EquipmentIndex.None || agent.Equipment[slot].CurrentUsageItem?.IsMeleeWeapon != true) continue;
@@ -231,6 +234,36 @@ namespace BannerlordVR.VR.Physics
             return true;
         }
 
+        // The enemies whose blades are solid: the bodies the physics tracks,
+        // or with only the blocking box on, every armed enemy in reach.
+        private static readonly MBList<Agent> Near = new MBList<Agent>();
+        private static System.Collections.Generic.IEnumerable<Agent> Opponents(Mission mission, Agent player)
+        {
+            if (EnemyPhysicsSettings.Enabled) return EnemyPhysicsRuntime.TrackedLiving();
+            Near.Clear();
+            mission.GetNearbyAgents(player.Position.AsVec2, EnemyPhysicsSettings.Radius, Near);
+            for (int i = Near.Count - 1; i >= 0; i--)
+                if (Near[i] == player || !Near[i].IsActive() || !Near[i].IsHuman || !EnemyBody.Hostile(Near[i], player)) Near.RemoveAt(i);
+            return Near;
+        }
+
+        // Blocking box only: the physics tick that learns the shown blade
+        // (EnemyPhysicsRuntime.UpdateHand) does not run, so it is learnt here,
+        // at the same seam.
+        internal static void LearnHands(Mission mission)
+        {
+            Agent player = mission?.MainAgent;
+            Skeleton skeleton = player?.AgentVisuals?.GetSkeleton();
+            if (skeleton == null || !player.IsActive() || !VrHandSlots.Resolve(player, skeleton, out VrHandSlot main, out VrHandSlot off)) return;
+            Learn(player, main);
+            Learn(player, off);
+        }
+        private static void Learn(Agent player, VrHandSlot slot)
+        {
+            if (!slot.Valid || slot.Equipment == EquipmentIndex.None || player.Equipment[slot.Equipment].CurrentUsageItem?.IsMeleeWeapon != true) return;
+            if (VrBlade.TryGet(player, slot, out VrBlade.Segment blade) && blade.Valid) PhysicalBlade.LearnBlade(slot.Role, blade.GripWorld, blade.TipWorld);
+        }
+
         // Creature_PlayerDefault forcePositionSpringDamper.x / forceRotationSpringDamper.x.
         private const float PositionSpring = 5000, RotationSpring = 1000, MaxTurn = .6f, PressDepth = .015f, Lookahead = 1.5f;
         private static Vec3 Rotate(Vec3 v, Vec3 axis, float angle)
@@ -274,6 +307,13 @@ namespace BannerlordVR.VR.Physics
                 // A slow push still recoils the blade away from the player's.
                 EnemyPhysicsRuntime.Parried(agent, speed > RecoilMinWeaponSpeed ? impact : -shift.NormalizedCopy() * 2);
             }
+            // A blade laid on theirs and held there touches every frame: the
+            // clash and buzz came again each cooldown, a sound loop on a still
+            // guard. Only the meeting sounds, or a knock of their blade into it.
+            int key = shield ? -1 - agent.Index : agent.Index;
+            bool resting = TouchAt.TryGetValue(key, out long touched) && now - touched < Stopwatch.Frequency * TouchGap;
+            TouchAt[key] = now;
+            if (resting && enemyVelocity.Length < KnockSpeed) return;
             if (ContactAt.TryGetValue(agent.Index, out long last) && now - last < Stopwatch.Frequency * ContactCooldown) return;
             ContactAt[agent.Index] = now;
             try
@@ -300,7 +340,7 @@ namespace BannerlordVR.VR.Physics
         {
             if (FastAccess.OwnPlate == null || !FastAccess.OwnPlate(player, out VrBlade.Plate plate) || !plate.Valid) return;
             Vec3 n = plate.N.NormalizedCopy();
-            foreach (Agent agent in EnemyPhysicsRuntime.TrackedLiving())
+            foreach (Agent agent in Opponents(mission, player))
             {
                 EquipmentIndex slot = agent.GetPrimaryWieldedItemIndex();
                 if (slot == EquipmentIndex.None || agent.Equipment[slot].CurrentUsageItem?.IsMeleeWeapon != true) continue;
@@ -467,7 +507,7 @@ namespace BannerlordVR.VR.Physics
 
         // The engine's hit of a parried swing bounces off the player's guard.
         [HarmonyPatch]
-        private static class BouncePatch
+        internal static class BouncePatch
         {
             private static MethodBase Target => AccessTools.Method(typeof(Mission), "MeleeHitCallback", new[]
             {
@@ -480,7 +520,7 @@ namespace BannerlordVR.VR.Physics
             [HarmonyPriority(Priority.First)]
             public static bool Prefix(ref AttackCollisionData collisionData, Agent attacker, Agent victim, ref MeleeCollisionReaction colReaction, ref HitParticleResultData hitParticleResultData)
             {
-                if (!EnemyPhysicsSettings.Enabled || victim == null || attacker == null || !victim.IsMainAgent || collisionData.IsMissile) return true;
+                if (!EnemyPhysicsSettings.Clash || victim == null || attacker == null || !victim.IsMainAgent || collisionData.IsMissile) return true;
                 // The engine's own block or parry (the VR guard) stands as it is.
                 if (collisionData.AttackBlockedWithShield || collisionData.CollisionResult == CombatCollisionResult.Blocked ||
                     collisionData.CollisionResult == CombatCollisionResult.Parried || collisionData.CollisionResult == CombatCollisionResult.ChamberBlocked)

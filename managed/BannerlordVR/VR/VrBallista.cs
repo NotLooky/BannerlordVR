@@ -165,7 +165,7 @@ namespace BannerlordVR.VR
                 return false;
 
             float raw = _ring0 + _ringSign * (RingAt(_ring, _progress) + _crankOff[hand]);
-            Vec3 c = _skeleton.GetBoneEntitialFrameWithIndex(_wheel).origin;
+            Vec3 c = _skeleton.SafeGetBoneEntitialFrameWithIndex(_wheel).origin;
             Vec3 p = c + _axle * _crankAxial[hand]
                      + (_e1 * (float)Math.Cos(raw) + _e2 * (float)Math.Sin(raw)) * _crankRad[hand];
             at = _owner.GetGlobalFrame().TransformToParent(p);
@@ -420,7 +420,7 @@ namespace BannerlordVR.VR
         private static void OnRing(Vec3 at, out float axial, out float raw, out float rad)
         {
             Vec3 l = _owner.GetGlobalFrame().TransformToLocalNonOrthogonal(at)
-                     - _skeleton.GetBoneEntitialFrameWithIndex(_wheel).origin;
+                     - _skeleton.SafeGetBoneEntitialFrameWithIndex(_wheel).origin;
             axial = Vec3.DotProduct(l, _axle);
             float x = Vec3.DotProduct(l, _e1), y = Vec3.DotProduct(l, _e2);
             raw = (float)Math.Atan2(y, x);
@@ -440,7 +440,7 @@ namespace BannerlordVR.VR
             {
                 for (sbyte k = 0; k < _skeleton.GetBoneCount() && k >= 0; k++)
                 {
-                    if ((_skeleton.GetBoneName(k) ?? "").ToLowerInvariant().Contains("wheel"))
+                    if ((_skeleton.SafeGetBoneName(k) ?? "").ToLowerInvariant().Contains("wheel"))
                     {
                         _wheel = k;
                         break;
@@ -474,7 +474,7 @@ namespace BannerlordVR.VR
             {
                 _skeleton.SetAnimationParameterAtChannel(0, k / (float)Samples);
                 _skeleton.TickAnimationsAndForceUpdate(0.0001f, g, false);
-                rot[k] = _skeleton.GetBoneEntitialFrameWithIndex(_wheel).rotation;
+                rot[k] = _skeleton.SafeGetBoneEntitialFrameWithIndex(_wheel).rotation;
             }
             _skeleton.SetAnimationParameterAtChannel(0, keep);
             _skeleton.TickAnimationsAndForceUpdate(0.0001f, g, false);
@@ -524,7 +524,7 @@ namespace BannerlordVR.VR
             for (int k = 1; k <= Samples; k++)
                 _ring[k] = Math.Max(_ring[k - 1] + floor, _ringSign * turned[k]);
             _ringReady = true;
-            Log("TEST 519 ring: '" + _skeleton.GetBoneName(_wheel) + "' turns " + F(Math.Abs(total) / (float)(2.0 * Math.PI))
+            Log("TEST 519 ring: '" + _skeleton.SafeGetBoneName(_wheel) + "' turns " + F(Math.Abs(total) / (float)(2.0 * Math.PI))
                 + " turn(s) over the reload about its " + "sfu"[axle] + " axis (held within "
                 + F((float)Math.Acos(Math.Min(1f, held)) * 57.2957795f) + " deg), half of it by parameter "
                 + F(ParamFor(_ring, _ring[Samples] * 0.5f)) + "; the whole wind takes at least " + F(MinS) + " s.");
@@ -549,7 +549,7 @@ namespace BannerlordVR.VR
             d = float.MaxValue;
             if (_wheel < 0)
                 return false;
-            d = at.Distance(_owner.GetGlobalFrame().TransformToParent(_skeleton.GetBoneEntitialFrameWithIndex(_wheel).origin));
+            d = at.Distance(_owner.GetGlobalFrame().TransformToParent(_skeleton.SafeGetBoneEntitialFrameWithIndex(_wheel).origin));
             return d <= WheelM;
         }
 
@@ -784,7 +784,7 @@ namespace BannerlordVR.VR
             {
                 text.Append(" skeleton:");
                 for (sbyte k = 0; k < skeleton.GetBoneCount() && k >= 0; k++)
-                    text.Append(" " + skeleton.GetBoneName(k) + "(" + V(skeleton.GetBoneEntitialFrameWithIndex(k).origin) + ")");
+                    text.Append(" " + skeleton.SafeGetBoneName(k) + "(" + V(skeleton.SafeGetBoneEntitialFrameWithIndex(k).origin) + ")");
             }
             if (TrySeat(out Vec3 seat))
                 text.Append(" groove (" + V(body.TransformToLocalNonOrthogonal(seat)) + ")");

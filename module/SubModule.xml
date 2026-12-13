@@ -11,7 +11,7 @@
 
        So the alpha number lives in the git tag, the zip name and the CHANGELOG,
        never here. -->
-  <Version value="v0.2.7" />
+  <Version value="v0.3.5" />
   <SingleplayerModule value="true" />
 
   <!-- Deliberately false. The camera and input hooks are indistinguishable from

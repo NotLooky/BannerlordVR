@@ -1,4 +1,5 @@
 using System;
+using BannerlordVR.Interop;
 using TaleWorlds.Core;
 using TaleWorlds.Engine;
 using TaleWorlds.Library;
@@ -236,7 +237,9 @@ namespace BannerlordVR.VR
                     return false;
 
                 Agent agent = Mission.Current?.MainAgent;
-                return agent != null && agent.IsActive() && (!agent.HasMount || (HeadMode && HeadMounted));
+                // TEST 1001: seated on a chair the game's sit animation is the body.
+                return agent != null && agent.IsActive() && (!agent.HasMount || (HeadMode && HeadMounted))
+                       && !VrCrouch.Seated(agent);
             }
         }
 
@@ -250,13 +253,13 @@ namespace BannerlordVR.VR
         /// then lands the moved pelvis rather than the animation's.
         /// </summary>
         public static bool Apply(MBAgentVisuals visuals, Skeleton skeleton,
-                                 bool frozen, ref MatrixFrame rootWanted)
+                                 bool frozen, ref MatrixFrame rootWanted, in BvrInputState input)
         {
             if (!Drives || frozen || _broken || visuals == null || skeleton == null)
                 return false;
 
             if (HeadMode)
-                return ApplyHead(visuals, skeleton, ref rootWanted);
+                return ApplyHead(visuals, skeleton, ref rootWanted, input);
 
             // Nothing to follow until the standing neutral has been measured: the
             // raw offset before that is relative to whatever pose the recentre
@@ -283,7 +286,7 @@ namespace BannerlordVR.VR
                 // so a read after the first write returns the animation's value for
                 // one bone and ours for the next. Every source frame is taken here,
                 // and none is re-read below.
-                MatrixFrame animPelvis = skeleton.GetBoneEntitialFrameWithIndex(spine.Pelvis);
+                MatrixFrame animPelvis = skeleton.SafeGetBoneEntitialFrameWithIndex(spine.Pelvis);
 
                 MatrixFrame animSpine = default(MatrixFrame);
                 MatrixFrame animSpine1 = default(MatrixFrame);
@@ -291,9 +294,9 @@ namespace BannerlordVR.VR
 
                 if (spine.Valid)
                 {
-                    animSpine = skeleton.GetBoneEntitialFrameWithIndex(spine.Spine);
-                    animSpine1 = skeleton.GetBoneEntitialFrameWithIndex(spine.Spine1);
-                    animSpine2 = skeleton.GetBoneEntitialFrameWithIndex(spine.Spine2);
+                    animSpine = skeleton.SafeGetBoneEntitialFrameWithIndex(spine.Spine);
+                    animSpine1 = skeleton.SafeGetBoneEntitialFrameWithIndex(spine.Spine1);
+                    animSpine2 = skeleton.SafeGetBoneEntitialFrameWithIndex(spine.Spine2);
                 }
 
                 // ---- the held upper body, when only the legs animate -----------
@@ -371,7 +374,7 @@ namespace BannerlordVR.VR
                 {
                     MatrixFrame srcThigh = LegsOnly && _heldValid
                         ? _heldThighLeft
-                        : skeleton.GetBoneEntitialFrameWithIndex(left.Thigh);
+                        : skeleton.SafeGetBoneEntitialFrameWithIndex(left.Thigh);
 
                     wrote |= SolveLeg(skeleton, left, newPelvis, srcThigh.origin + pelvisDelta);
                 }
@@ -380,7 +383,7 @@ namespace BannerlordVR.VR
                 {
                     MatrixFrame srcThigh = LegsOnly && _heldValid
                         ? _heldThighRight
-                        : skeleton.GetBoneEntitialFrameWithIndex(right.Thigh);
+                        : skeleton.SafeGetBoneEntitialFrameWithIndex(right.Thigh);
 
                     wrote |= SolveLeg(skeleton, right, newPelvis, srcThigh.origin + pelvisDelta);
                 }
@@ -405,7 +408,8 @@ namespace BannerlordVR.VR
 
         /// <summary>TEST 352: body_anim = head. No capture and no room offset:
         /// the body is solved from the headset itself (VrHeadBody).</summary>
-        private static bool ApplyHead(MBAgentVisuals visuals, Skeleton skeleton, ref MatrixFrame rootWanted)
+        private static bool ApplyHead(MBAgentVisuals visuals, Skeleton skeleton, ref MatrixFrame rootWanted,
+                                      in BvrInputState input)
         {
             try
             {
@@ -415,7 +419,7 @@ namespace BannerlordVR.VR
                                                out VrLegChain left, out VrLegChain right))
                     return false;
 
-                return VrHeadBody.Apply(agent, visuals, skeleton, spine, left, right, ref rootWanted);
+                return VrHeadBody.Apply(agent, visuals, skeleton, spine, left, right, ref rootWanted, input);
             }
             catch (Exception ex)
             {
@@ -454,7 +458,7 @@ namespace BannerlordVR.VR
 
             // Not ForceUpdateBoneFrames (VrEyePoint.HeadPoint's way): that would
             // rebuild from the animation and read back a head we did not draw.
-            MatrixFrame head = skeleton.GetBoneEntitialFrameWithIndex(bone);
+            MatrixFrame head = skeleton.SafeGetBoneEntitialFrameWithIndex(bone);
             Vec3 eyeEntity = head.TransformToParent(monster.FirstPersonCameraOffsetWrtHead);
             MatrixFrame entity = visuals.GetFrame();
             Vec3 drawn = entity.TransformToParentDouble(eyeEntity);
@@ -511,12 +515,12 @@ namespace BannerlordVR.VR
                 return;
             }
 
-            _jitterNow[0] = skeleton.GetBoneEntitialFrameWithIndex(spine.Pelvis).origin;
-            _jitterNow[1] = skeleton.GetBoneEntitialFrameWithIndex(left.Calf).origin;
-            _jitterNow[2] = skeleton.GetBoneEntitialFrameWithIndex(right.Calf).origin;
-            _jitterNow[3] = skeleton.GetBoneEntitialFrameWithIndex((sbyte)HumanBone.ForearmL).origin;
-            _jitterNow[4] = skeleton.GetBoneEntitialFrameWithIndex((sbyte)HumanBone.ForearmR).origin;
-            Vec3 chest = skeleton.GetBoneEntitialFrameWithIndex(spine.Spine2).rotation.f;
+            _jitterNow[0] = skeleton.SafeGetBoneEntitialFrameWithIndex(spine.Pelvis).origin;
+            _jitterNow[1] = skeleton.SafeGetBoneEntitialFrameWithIndex(left.Calf).origin;
+            _jitterNow[2] = skeleton.SafeGetBoneEntitialFrameWithIndex(right.Calf).origin;
+            _jitterNow[3] = skeleton.SafeGetBoneEntitialFrameWithIndex((sbyte)HumanBone.ForearmL).origin;
+            _jitterNow[4] = skeleton.SafeGetBoneEntitialFrameWithIndex((sbyte)HumanBone.ForearmR).origin;
+            Vec3 chest = skeleton.SafeGetBoneEntitialFrameWithIndex(spine.Spine2).rotation.f;
             _jitterNow[5] = chest.LengthSquared > 1e-8f ? chest.NormalizedCopy() : chest;
 
             if (_jitterHave)
@@ -555,8 +559,8 @@ namespace BannerlordVR.VR
         {
             float len = leg.ThighLen + leg.CalfLen;
             return len > 1e-4f
-                ? (skeleton.GetBoneEntitialFrameWithIndex(leg.Foot).origin
-                   - skeleton.GetBoneEntitialFrameWithIndex(leg.Thigh).origin).Length / len
+                ? (skeleton.SafeGetBoneEntitialFrameWithIndex(leg.Foot).origin
+                   - skeleton.SafeGetBoneEntitialFrameWithIndex(leg.Thigh).origin).Length / len
                 : 0f;
         }
 
@@ -565,12 +569,12 @@ namespace BannerlordVR.VR
             // The rest pose is unscaled and the drawn bones carry the character's
             // scale: the forearm's rest length is scaled by the live upper arm's
             // (the upper arm is rigid; a pinned hand can stretch the forearm).
-            Vec3 u = skeleton.GetBoneEntitialRestFrame((sbyte)upper, false).origin;
-            Vec3 f = skeleton.GetBoneEntitialRestFrame((sbyte)fore, false).origin;
-            Vec3 h = skeleton.GetBoneEntitialRestFrame((sbyte)hand, false).origin;
-            Vec3 lu = skeleton.GetBoneEntitialFrameWithIndex((sbyte)upper).origin;
-            Vec3 lf = skeleton.GetBoneEntitialFrameWithIndex((sbyte)fore).origin;
-            Vec3 lh = skeleton.GetBoneEntitialFrameWithIndex((sbyte)hand).origin;
+            Vec3 u = skeleton.SafeGetBoneEntitialRestFrame((sbyte)upper, false).origin;
+            Vec3 f = skeleton.SafeGetBoneEntitialRestFrame((sbyte)fore, false).origin;
+            Vec3 h = skeleton.SafeGetBoneEntitialRestFrame((sbyte)hand, false).origin;
+            Vec3 lu = skeleton.SafeGetBoneEntitialFrameWithIndex((sbyte)upper).origin;
+            Vec3 lf = skeleton.SafeGetBoneEntitialFrameWithIndex((sbyte)fore).origin;
+            Vec3 lh = skeleton.SafeGetBoneEntitialFrameWithIndex((sbyte)hand).origin;
             float restUpper = (f - u).Length, liveUpper = (lf - lu).Length;
             float len = restUpper > 1e-4f ? liveUpper + (h - f).Length * liveUpper / restUpper : 0f;
             return len > 1e-4f ? (lh - lu).Length / len : 0f;
@@ -696,8 +700,8 @@ namespace BannerlordVR.VR
 
                 if (spine.Neck >= 0 && spine.Head >= 0)
                 {
-                    MatrixFrame neck = skeleton.GetBoneEntitialFrameWithIndex(spine.Neck);
-                    MatrixFrame head = skeleton.GetBoneEntitialFrameWithIndex(spine.Head);
+                    MatrixFrame neck = skeleton.SafeGetBoneEntitialFrameWithIndex(spine.Neck);
+                    MatrixFrame head = skeleton.SafeGetBoneEntitialFrameWithIndex(spine.Head);
 
                     // Relative, so they ride the chest's position and tilt.
                     _heldNeckLocal = s2.TransformToLocalNonOrthogonal(neck);
@@ -707,10 +711,10 @@ namespace BannerlordVR.VR
             }
 
             if (left.Valid)
-                _heldThighLeft = skeleton.GetBoneEntitialFrameWithIndex(left.Thigh);
+                _heldThighLeft = skeleton.SafeGetBoneEntitialFrameWithIndex(left.Thigh);
 
             if (right.Valid)
-                _heldThighRight = skeleton.GetBoneEntitialFrameWithIndex(right.Thigh);
+                _heldThighRight = skeleton.SafeGetBoneEntitialFrameWithIndex(right.Thigh);
 
             // NOT centred by shifting the pelvis. TEST 267 tried subtracting the
             // held eye's horizontal offset from every held origin so the eye would
@@ -812,9 +816,9 @@ namespace BannerlordVR.VR
         internal static bool SolveLeg(Skeleton skeleton, VrLegChain leg,
                                       MatrixFrame newPelvis, Vec3 hip, MatrixFrame? wantFootFrame = null)
         {
-            MatrixFrame animThigh = skeleton.GetBoneEntitialFrameWithIndex(leg.Thigh);
-            MatrixFrame animCalf = skeleton.GetBoneEntitialFrameWithIndex(leg.Calf);
-            MatrixFrame animFoot = skeleton.GetBoneEntitialFrameWithIndex(leg.Foot);
+            MatrixFrame animThigh = skeleton.SafeGetBoneEntitialFrameWithIndex(leg.Thigh);
+            MatrixFrame animCalf = skeleton.SafeGetBoneEntitialFrameWithIndex(leg.Calf);
+            MatrixFrame animFoot = skeleton.SafeGetBoneEntitialFrameWithIndex(leg.Foot);
             MatrixFrame footAt = wantFootFrame ?? animFoot;
 
             // TEST 352c: never past the leg's length. SolveElbowWithBend stretches
@@ -837,7 +841,7 @@ namespace BannerlordVR.VR
             Vec3 toeDir = Vec3.Zero;
             if (leg.Toe >= 0)
             {
-                MatrixFrame animToe = skeleton.GetBoneEntitialFrameWithIndex(leg.Toe);
+                MatrixFrame animToe = skeleton.SafeGetBoneEntitialFrameWithIndex(leg.Toe);
                 Vec3 toe = footAt.TransformToParent(animFoot.TransformToLocalNonOrthogonal(animToe).origin);
                 if ((toe - footAt.origin).LengthSquared > 1e-8f)
                     toeDir = (toe - footAt.origin).NormalizedCopy();
@@ -1003,8 +1007,8 @@ namespace BannerlordVR.VR
             if (span < 1e-4f)
                 return true;
 
-            MatrixFrame thigh = skeleton.GetBoneEntitialFrameWithIndex(leg.Thigh);
-            MatrixFrame foot = skeleton.GetBoneEntitialFrameWithIndex(leg.Foot);
+            MatrixFrame thigh = skeleton.SafeGetBoneEntitialFrameWithIndex(leg.Thigh);
+            MatrixFrame foot = skeleton.SafeGetBoneEntitialFrameWithIndex(leg.Foot);
 
             return (foot.origin - thigh.origin).Length / span <= CaptureReachMax;
         }

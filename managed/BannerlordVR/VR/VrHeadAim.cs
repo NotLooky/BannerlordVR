@@ -107,7 +107,10 @@ namespace BannerlordVR.VR
                 // TEST 510: on a ladder the engine faces the body up the rungs; no
                 // look, held look or body facing of ours. Active stays as it was, so
                 // the anchor keeps reading the body heading.
-                if (VrLadder.Gated(agent))
+                // TEST 1001b: nor on the way into a chair and sat in it - "I need to
+                // face forward, then it sits": the game turns the body to the seat
+                // before the sit plays, and our look and facing held it to the head.
+                if (VrLadder.Gated(agent) || VrCrouch.Seated(agent))
                 {
                     HoldBody(null);
                     _haveWrote = _haveFaced = false;
@@ -303,8 +306,11 @@ namespace BannerlordVR.VR
                 return false;
 
             // TEST 373: the manual crossbow aims with the hands, like the manual bow.
+            // TEST 1103: so does a throw under grip_hold (VrThrow) - the body turned
+            // with the head at once, "fast, without any weight", while one was out.
             return !(held.CurrentUsageItem.IsBow && VrBow.Enabled)
-                   && !(held.CurrentUsageItem.IsCrossBow && VrCrossbow.Enabled);
+                   && !(held.CurrentUsageItem.IsCrossBow && VrCrossbow.Enabled)
+                   && !(held.CurrentUsageItem.IsConsumable && VrGrab.HoldOn);
         }
 
         /// <summary>

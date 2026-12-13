@@ -70,7 +70,7 @@
        which reads like a stale lock from a running game and is not. The tests
        therefore build the module exactly as the solution does, deploy included. -->
   <ItemGroup>
-    <ProjectReference Include="..\..\managed\BannerlordVR\BannerlordVR.csproj" />
+    <ProjectReference Include="E:\BL2VR\BannerlordVR\managed\BannerlordVR\BannerlordVR.csproj" />
   </ItemGroup>
 
 </Project>

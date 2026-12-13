@@ -78,6 +78,7 @@ bool vp_enabled();
    Anything deciding whether the machinery RUNS wants this; anything deciding
    whether matrices are REWRITTEN wants vp_enabled(). */
 bool vp_active();
+bool vp_map_shadow_on();   /* TEST 1502: crash lines */
 
 /* Installs the Map / Unmap / UpdateSubresource hooks on the engine's immediate
    context. Idempotent; safe to call every Present. */
@@ -156,6 +157,13 @@ bool vp_prev_latch_homography(float out16[16], float outInv16[16]);
    Diagnostic reads - no ordering is promised against the render thread. */
 bool vp_debug_published(VpFrame* frame, VpFrame* other);
 bool vp_debug_engine_camera(float pos[3], float basis[9]);
+
+/* TEST 1250: the immediate context's own Map / Unmap, past every hook of ours
+   (stereo grouping's snapshot buffers). Falls back to the context's methods
+   before the hooks exist. */
+HRESULT vp_raw_map(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub, D3D11_MAP type,
+                   UINT flags, D3D11_MAPPED_SUBRESOURCE* m);
+void vp_raw_unmap(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub);
 
 } // namespace bvr
 

@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
+using System.Linq;
+using BannerlordVR.Interop;
 using TaleWorlds.DotNet;
 using TaleWorlds.Engine;
 using TaleWorlds.Library;
@@ -84,6 +86,23 @@ namespace BannerlordVR.VR
         private static readonly int HoldKeys = Math.Max(2, Math.Min(16, VrConfig.Int("finger_hold_keys", 12)));
         private static readonly float FingerLength = VrConfig.Float("finger_length_m", 0.09f);
         private static readonly float McpBack = VrConfig.Float("finger_mcp_back_m", 0.012f);
+
+        /// <summary>TEST 1220: a glove whose fingers cannot bend (a modelled fist, or
+        /// no fingers found) is cut at the knuckles and the bare hand's fingers come
+        /// out from under it. 0 off, 1 those gloves, 2 every glove; finger_cut_meshes
+        /// (comma list, part of a mesh name) forces it for those. finger_cut_m moves
+        /// the cut along the hand (+ toward the fingertips); the palm side is cut
+        /// finger_cut_palm_m further back (a fist's curled tips lie there).</summary>
+        private static readonly int CutMode = VrConfig.Int("finger_cut", 1);
+        private static readonly float CutM = VrConfig.Float("finger_cut_m", 0f);
+        private static readonly float CutPalmM = VrConfig.Float("finger_cut_palm_m", 0.10f);
+
+
+        /// <summary>TEST 1221: how far toward the palm (from the hand's middle) the
+        /// cut slants back its full CutPalmM - no step at the sides.</summary>
+        private static readonly float CutSlantM = Math.Max(0.002f, VrConfig.Float("finger_cut_slant_m", 0.015f));
+        private static readonly string[] CutMeshes = (VrConfig.String("finger_cut_meshes", string.Empty) ?? string.Empty)
+            .Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
         private static readonly Vec3 RelaxDeg = V3("finger_relax_deg", 12f, 22f, 10f);
         private static readonly Vec3 FistDeg = V3("finger_fist_deg", 85f, 100f, 70f);
         private static readonly Vec3 ThumbRelaxDeg = V3("finger_thumb_relax_deg", 12f, 12f, 10f);
@@ -126,8 +145,96 @@ namespace BannerlordVR.VR
         private const float Rad = (float)(Math.PI / 180.0);
         private const string Prefix = "bvr_fingers_";
 
+        /// <summary>
+        /// TEST 870 (finger_gpu): the fingers bend on the GPU - native re-skins our
+        /// base copy right after the engine's skinning pass (finger_skin.cpp) with
+        /// 15 joints a hand sent every frame (PoseGpu), so every finger bends on its
+        /// own curl, continuously; no grid or hold copies are built (a hold keeps its
+        /// wraps, baked as before). The base keeps every vertex, three of them nudged
+        /// MarkM (Mark) so the pass tells our copy from the same gloves on anyone
+        /// else. If the pass has not matched every piece FallbackS after going live,
+        /// the copies take over for the session (_gpuOff).
+        /// </summary>
+        private static readonly bool GpuWanted = VrConfig.Bool("finger_gpu", true);
+        private const int GpuPieces = 8, GpuFloats = GpuPieces * 30 * 12;
+        private const float MarkM = 0.003f, FallbackS = 6f;   // TEST 870b: the search + map take ~1 s
+        private static bool _gpu, _gpuOff, _gpuChecked;
+        private static long _gpuLiveAt;
+        private static readonly float[] _joints = new float[GpuFloats];
+
+        /// <summary>TEST 872: each free finger stops on what the hand touches
+        /// (VrWorldCollide.FingerPlanes) and, pressed flat, bends back toward
+        /// finger_bend_back_deg; the solved curl eases over finger_contact_ms.</summary>
+        private static readonly bool Conformed = VrConfig.Bool("finger_contact", true);
+        private static readonly Vec3 BackDeg = V3("finger_bend_back_deg", -60f, 0f, 0f);
+        private static readonly Vec3 ThumbBackDeg = V3("finger_thumb_bend_back_deg", 0f, 0f, 0f);
+        private static readonly float ContactR = VrConfig.Float("finger_contact_r_m", 0.007f);
+
+        /// <summary>TEST 877: the solved curl follows on a critically damped spring -
+        /// finger_contact_open_ms when a surface pushes it open, finger_contact_ms when
+        /// it closes - and ignores changes under finger_contact_band (rough ground's
+        /// bumps); the surfaces of a hand stay finger_plane_hold_ms after its solve
+        /// last found any. 872's 25 ms ease followed every bump: "fingers jitter".
+        /// TEST 896: opening 60 ms ("make fingers bend slower a bit when an object
+        /// bends them"); closing stays 25 ms.
+        /// TEST 1030 ("near instant, no delay, but smooth"): opening 15 ms, closing 20 ms.
+        /// TEST 1036 ("slightly less fast"): opening 25 ms, closing 30 ms.</summary>
+        private static readonly float ContactS = Math.Max(0.005f, VrConfig.Float("finger_contact_ms", 30f) * 0.001f);
+        private static readonly float OpenS = Math.Max(0.005f, VrConfig.Float("finger_contact_open_ms", 25f) * 0.001f);
+        /// <summary>TEST 914: a touching finger's target follows the surface through
+        /// this low-pass (s). It used to ignore changes under finger_contact_band and
+        /// then step the whole way - stair-steps on a rough edge. TEST 1030: 10 ms; TEST 1036: 15 ms.</summary>
+        private static readonly float FollowS = Math.Max(0f, VrConfig.Float("finger_contact_follow_ms", 15f) * 0.001f);
+
+        /// <summary>TEST 1030 ("fingers go through the sword's edge when I move fast"):
+        /// however the smoothing lags, a touching fingertip is never more than this
+        /// far (m) inside the surface - bumps under it glide, a fast edge carries
+        /// the finger with it at once.</summary>
+        private static readonly float SinkM = Math.Max(0f, VrConfig.Float("finger_contact_sink_m", 0.003f));
+
+        /// <summary>TEST 1031 ("sometimes it snaps to bend"): past the sink the finger
+        /// is caught up over this time constant (s), not in one frame - a jump in
+        /// the surface's own curl glides over a few frames.</summary>
+        private static readonly float CatchS = Math.Max(0f, VrConfig.Float("finger_contact_catch_ms", 22f) * 0.001f);
+        private static readonly float PlaneHoldS = VrConfig.Float("finger_plane_hold_ms", 50f) * 0.001f;
+
+        /// <summary>TEST 923: how a finger comes back to its input once a surface lets
+        /// it go (s, time constant) - and which fingers are still coming back.</summary>
+        private static readonly float ReleaseS = Math.Max(0.005f, VrConfig.Float("finger_release_ms", 120f) * 0.001f);
+
+        /// <summary>TEST 1034 ("the grip snaps to the fingers' pose"): how long the
+        /// fingers take to close onto a hold's wrap or open off it (s, eased in and
+        /// out); 0 = the old jump.</summary>
+        private static readonly float HoldBlendS = Math.Max(0f, VrConfig.Float("finger_hold_blend_ms", 120f) * 0.001f);
+        private static long _blendAt;
+        private static readonly bool[,] _released = new bool[2, VrFingerRig.Digits];
+
+        /// <summary>TEST 878: how much further than asked a free finger curls down onto
+        /// a surface under it (0: never).</summary>
+        private static readonly float Drape = VrConfig.Float("finger_drape", 0.5f);
+        private static readonly float[,] _want = new float[2, VrFingerRig.Digits];
+        private static readonly float[,] _conformVel = new float[2, VrFingerRig.Digits];
+
+        /// <summary>TEST 921: the way each finger is being pushed while it touches
+        /// (-1 back, 1 curled, 0 free) - see VrFingerRig.Conform.</summary>
+        private static readonly int[,] _bend = new int[2, VrFingerRig.Digits];
+        private static readonly Vec3[,] _heldN = new Vec3[2, 16];
+        private static readonly float[,] _heldO = new float[2, 16];
+        private static readonly int[] _heldCount = new int[2];
+        private static readonly long[] _heldAt = new long[2];
+        private static readonly MatrixFrame[] _handWorld = new MatrixFrame[2];
+        private static readonly bool[] _haveHandWorld = new bool[2];
+        private static readonly sbyte[] _bone = { -1, -1 };
+        private static readonly float[,] _conform = new float[2, VrFingerRig.Digits];
+        private static readonly Vec3[] _planeN = new Vec3[16];
+        private static readonly float[] _planeO = new float[16];
+        private static long _conformAt;
+        private static readonly int[] _gpuHits = new int[GpuPieces];
+
         /// <summary>True while our copies are drawn instead of the game's hands.</summary>
         internal static bool Live { get; private set; }
+
+        internal static bool ContactLive => Live && _gpu && Conformed;
 
         /// <summary>One keyframe: a posed copy and the metamesh it hangs on the
         /// skeleton by.</summary>
@@ -186,6 +293,11 @@ namespace BannerlordVR.VR
             /// <summary>TEST 662: a hold replaced since the last swap, its shown copy
             /// still on - dropped in Show after what replaces it is on.</summary>
             public HoldSet Old;
+
+            /// <summary>TEST 1034: the hold the fingers are easing into or out of, and
+            /// how far (0 free .. 1 on it).</summary>
+            public HoldSet Shown;
+            public float Blend;
             public string Want;
             public long WantSince;
             public int ShownGrid = -1, ShownHold = -1;
@@ -234,9 +346,14 @@ namespace BannerlordVR.VR
             public Vec3[] W;
             public readonly Side[] Sides = new Side[2];
             public Copy Base;
+            public uint? SkinColor, SkinColor2;
         }
 
         private static readonly List<Piece> _pieces = new List<Piece>();
+
+        /// <summary>TEST 1220: armour cut at the knuckles - drawn in place of the
+        /// game's piece, no fingers of its own.</summary>
+        private static readonly List<Piece> _cut = new List<Piece>();
         private static readonly Queue<Action> _jobs = new Queue<Action>();
 
         /// <summary>TEST 494: hold bakes run before the grid's in-between keys.</summary>
@@ -262,6 +379,81 @@ namespace BannerlordVR.VR
         /// aligned for them (TEST 495 - its pose has the seat in it).</summary>
         internal static Vec3 SeatOf(HandRole role) =>
             Live && (int)role < 2 && !VrSkinnedWeapon.FingerPosed(role) ? _seat[(int)role] : Vec3.Zero;
+
+        // TEST 1651: how far inside either end of a flail's stick the fist's middle may sit.
+        private static readonly float FlailGripEndM = Math.Max(0f, VrConfig.Float("flail_grip_end_m", 0.05f));
+        // TEST 1653: a stick nearer the palm channel than this is the owner's alignment - left alone.
+        private static readonly float FlailFoldMinM = Math.Max(0f, VrConfig.Float("flail_seat_fold_min_m", 0.02f));
+
+        /// <summary>TEST 1651, pure: the move that puts the stick a..b through `channel` - at
+        /// the stick's spot nearest it, kept `endM` inside both ends. Square to the stick
+        /// while the channel is beside it.</summary>
+        internal static Vec3 OntoStick(Vec3 a, Vec3 b, Vec3 channel, float endM)
+        {
+            Vec3 u = b - a;
+            float len = u.Normalize();
+            if (len < 1e-4f)
+                return channel - a;
+            float lo = Math.Min(endM, 0.5f * len);
+            float t = Math.Max(lo, Math.Min(len - lo, Vec3.DotProduct(channel - a, u)));
+            return channel - (a + u * t);
+        }
+
+        // TEST 838: each hand's palm from its fit, in its hand bone's frame (x to
+        // the fingertips): wrist, knuckles and tips along x, the palm's middle in
+        // y and half its thickness, the finger columns' span across z - what the
+        // solid world collides. (TEST 831's box of every vertex was the curled
+        // bind pose: 11 cm thick.)
+        private const int ShapeFields = 7;
+        private static readonly float[] _shape = new float[2 * ShapeFields];
+        private static readonly bool[] _haveShape = new bool[2];
+
+        internal static bool TryHandShape(int s, out float wrist, out float knuckle, out float tip, out float yMid,
+                                          out float zLo, out float zHi, out float halfThick)
+        {
+            int o = s * ShapeFields;
+            wrist = _shape[o];
+            knuckle = _shape[o + 1];
+            tip = _shape[o + 2];
+            yMid = _shape[o + 3];
+            zLo = _shape[o + 4];
+            zHi = _shape[o + 5];
+            halfThick = _shape[o + 6];
+            return Live && _haveShape[s];
+        }
+
+        /// <summary>The palm slab between the outer finger columns (plus half a
+        /// finger), 10 cm back from the knuckles; its thickness from the slab's
+        /// middle to the palm side's top. Nothing for a fit that does not measure
+        /// like a hand.</summary>
+        private static void FitShape(int s, VrFingerRig.Fit fit)
+        {
+            _haveShape[s] = false;
+            if (fit == null || !fit.Valid)
+                return;
+
+            float zLo = Math.Min(fit.Center[0], fit.Center[3]) - 0.009f;
+            float zHi = Math.Max(fit.Center[0], fit.Center[3]) + 0.009f;
+            float half = fit.PalmTop - fit.PalmCenter.y * fit.PalmSign;
+            float fingers = fit.TipX - fit.KnuckleX;
+            if (zHi - zLo < 0.04f || zHi - zLo > 0.14f || half < 0.004f || half > 0.04f || fingers < 0.03f)
+            {
+                VrLog.Info(string.Format(CultureInfo.InvariantCulture,
+                    "TEST 838 hand shape: side {0}'s fit does not measure like a palm (across {1:F3}, half thickness "
+                    + "{2:F3}, fingers {3:F3} m); the world uses world_hand_box_m.", s, zHi - zLo, half, fingers));
+                return;
+            }
+
+            int o = s * ShapeFields;
+            _shape[o] = Math.Max(0f, fit.KnuckleX - 0.10f);
+            _shape[o + 1] = fit.KnuckleX;
+            _shape[o + 2] = fit.TipX;
+            _shape[o + 3] = fit.PalmCenter.y;
+            _shape[o + 4] = zLo;
+            _shape[o + 5] = zHi;
+            _shape[o + 6] = Math.Max(0.008f, Math.Min(0.016f, half));   // TEST 839: the fit read 0.025 (clamped) - a 5 cm palm
+            _haveShape[s] = true;
+        }
 
         private static Mission _mission;
         private static UIntPtr _skeleton;
@@ -431,6 +623,18 @@ namespace BannerlordVR.VR
                 if (_jobs.Count > 0 || _holdJobs.Count > 0)
                     RunJobs();
 
+                // TEST 872: where each hand bone is this tick, for its fingers' contacts.
+                if (_gpu && Conformed)
+                {
+                    MatrixFrame global = entity.GetGlobalFrame();
+                    for (int s = 0; s < 2; s++)
+                    {
+                        _haveHandWorld[s] = _bone[s] >= 0 && _bone[s] < skeleton.GetBoneCount();
+                        if (_haveHandWorld[s])
+                            _handWorld[s] = global.TransformToParent(skeleton.SafeGetBoneEntitialFrameWithIndex(_bone[s]));
+                    }
+                }
+
                 if (!Live && (_initialLeft > 0 || _pieces.Count == 0))
                     return;
 
@@ -459,6 +663,32 @@ namespace BannerlordVR.VR
         /// our copies come off the skeleton and the game's hands come back first;
         /// with it gone, the scene took them off already.
         /// </summary>
+        private static bool _gpuRigSent;
+
+        /// <summary>
+        /// TEST 1160: no mission - the native finger pass stops. The rig outlived
+        /// the mission (only Rebuild/shutdown cleared it), so once the hands were
+        /// gone its search ran on every skinning-sized dispatch through the scene
+        /// teardown and onto the campaign map; the GPU reset the moment map stereo
+        /// started (tournament Leave after a fought round, 4 of 4). Engine meshes
+        /// are left to the next Rebuild as before.
+        /// </summary>
+        internal static void ClearGpuRig()
+        {
+            if (!_gpuRigSent)
+                return;
+            _gpuRigSent = false;
+            try
+            {
+                NativeMethods.bvr_finger_gpu_clear();
+                VrLog.Info("TEST 1160: mission over - the GPU finger pass is stopped.");
+            }
+            catch (Exception)
+            {
+                // An older native DLL holds no rig.
+            }
+        }
+
         internal static void Reset()
         {
             GameEntity alive = null;
@@ -484,6 +714,7 @@ namespace BannerlordVR.VR
             }
 
             _pieces.Clear();
+            _cut.Clear();
             _jobs.Clear();
             _holdJobs.Clear();
             _fineLeft = 0;
@@ -517,10 +748,11 @@ namespace BannerlordVR.VR
             foreach (VrHandSlot slot in new[] { main, off })
             {
                 int s = slot.Controller == VrHand.Left ? 0 : 1;
-                rest[s] = skeleton.GetBoneEntitialRestFrame(slot.Bone, false);
+                _bone[s] = slot.Bone;
+                rest[s] = skeleton.SafeGetBoneEntitialRestFrame(slot.Bone, false);
                 sbyte item = ItemOf(skeleton, slot.Bone);
                 _channel[s] = item >= 0
-                    ? rest[s].rotation.TransformToLocal(skeleton.GetBoneEntitialRestFrame(item, false).origin - rest[s].origin)
+                    ? rest[s].rotation.TransformToLocal(skeleton.SafeGetBoneEntitialRestFrame(item, false).origin - rest[s].origin)
                     : new Vec3(0.084f, 0.015f, 0f);
             }
 
@@ -593,12 +825,18 @@ namespace BannerlordVR.VR
             {
                 fits[s] = VrFingerRig.FitHand(points[s], FingerLength, McpBack, ConvergeDeg, _channel[s]);
                 Describe(fits[s], s, read.Count, points[s].Count);
+                FitShape(s, fits[s]);
             }
 
+            _gpu = GpuWanted && !_gpuOff && read.Count <= GpuPieces;
+            _gpuChecked = false;
+            _gpuLiveAt = 0;
+            if (CutWanted(read, fits))
+                CutGloves(entity, all, rest, read, fits);
             foreach (KeyValuePair<Piece, ManagedMeshEditOperations> pair in read)
             {
                 Piece piece = pair.Key;
-                if (Prepare(entity, piece, pair.Value, fits, rest))
+                if (Prepare(entity, piece, pair.Value, fits, rest, _pieces.Count))
                 {
                     _pieces.Add(piece);
                     continue;
@@ -609,7 +847,8 @@ namespace BannerlordVR.VR
 
             // TEST 624: a sparse first tier - the hands go live on it (~0.3 s, not
             // 494's ~3 s for every other key) - then every other key, then the rest.
-            for (int tier = 0; tier < 3; tier++)
+            // TEST 870: none on the GPU.
+            for (int tier = 0; tier < 3 && !_gpu; tier++)
             {
                 foreach (Piece piece in _pieces)
                     Queue(piece, tier);
@@ -617,7 +856,7 @@ namespace BannerlordVR.VR
 
             // The wrappers of the game's meshes no piece keeps go now as well.
             var kept = new HashSet<Mesh>();
-            foreach (Piece piece in _pieces)
+            foreach (Piece piece in _pieces.Concat(_cut))
                 kept.UnionWith(piece.Originals);
             foreach (Mesh m in all)
             {
@@ -629,6 +868,305 @@ namespace BannerlordVR.VR
                        + " finger copies to build, ~" + BuildMs.ToString("F1", CultureInfo.InvariantCulture)
                        + " ms a frame. The game's hands stay until they are ready (TEST 494: then " + _fineLeft
                        + " in-between keys).");
+        }
+
+        /// <summary>TEST 1220: cut these gloves? A modelled fist (mitten) or a hand
+        /// with no fingers found cannot bend; finger_cut 2 or a named mesh forces it.</summary>
+        private static bool CutWanted(List<KeyValuePair<Piece, ManagedMeshEditOperations>> read, VrFingerRig.Fit[] fits)
+        {
+            if (CutMode <= 0 || read.Count == 0)
+                return false;
+
+            if (CutMode >= 2)
+                return true;
+
+            foreach (KeyValuePair<Piece, ManagedMeshEditOperations> pair in read)
+            {
+                foreach (string part in CutMeshes)
+                {
+                    if (pair.Key.Name.IndexOf(part.Trim(), StringComparison.OrdinalIgnoreCase) >= 0)
+                        return true;
+                }
+            }
+
+            // ponytail: one side bad cuts both (gloves come in pairs).
+            return fits[0].Mitten || fits[1].Mitten || !fits[0].Valid || !fits[1].Valid;
+        }
+
+        /// <summary>TEST 1220: the bare hand (the game's own, as with no gloves) is
+        /// read and fitted; on a good fit every glove piece is cut at its knuckles
+        /// (Cut) and the bare hand becomes the only piece with fingers - read and
+        /// fits are swapped for it. On a bad fit nothing changes.</summary>
+        private static void CutGloves(GameEntity entity, List<Mesh> all, MatrixFrame[] rest,
+                                      List<KeyValuePair<Piece, ManagedMeshEditOperations>> read, VrFingerRig.Fit[] fits)
+        {
+            // TEST 1231: the owner's bare hand (finger_cut_hand_mesh may still name
+            // others); the first in the list that fits with five fingers is used.
+            bool female = Agent.Main != null && Agent.Main.IsFemale;
+            string list = VrConfig.String("finger_cut_hand_mesh", string.Empty);
+            if (string.IsNullOrEmpty(list))
+                list = (female ? "hands_female_a," : string.Empty) + "hands_male_a";
+
+            Piece bare = null;
+            ManagedMeshEditOperations bareOps = null;
+            var pts = new[] { new List<Vec3>(), new List<Vec3>() };
+            var bf = new VrFingerRig.Fit[2];
+            foreach (string part in list.Split(','))
+            {
+                string n = part.Trim();
+                Mesh source = n.Length == 0 ? null : LoadMesh(n);
+                bare = source == null ? null : Read(source, rest, out bareOps);
+                if (bare == null)
+                {
+                    VrLog.Info("TEST 1220: no hand mesh '" + n + "' to put under the gloves.");
+                    Release(source);
+                    continue;
+                }
+
+                pts[0].Clear();
+                pts[1].Clear();
+                for (int v = 0; v < bare.Count; v++)
+                    pts[bare.SideOf[v]].Add(bare.Local[v]);
+                for (int s = 0; s < 2; s++)
+                    bf[s] = VrFingerRig.FitHand(pts[s], FingerLength, McpBack, ConvergeDeg, _channel[s]);
+                if (bf[0].Valid && bf[1].Valid && !bf[0].Mitten && !bf[1].Mitten)
+                    break;
+
+                VrLog.Info("TEST 1220: the hand '" + bare.Name + "' did not fit with five fingers (" + bf[0].Why + " / "
+                           + bf[1].Why + ").");
+                Release(bareOps);
+                Release(bare.Base.Mesh);
+                Release(source);
+                bare = null;
+            }
+
+            if (bare == null)
+            {
+                VrLog.Info("TEST 1220: none of '" + list + "' fits; the gloves keep the game's look.");
+                return;
+            }
+
+            // TEST 1231: bare hand, whole - the stand-in glove, its trim and tint
+            // (1221-1230) are gone; the full hand fills the bracer, so nothing shows through.
+            foreach (KeyValuePair<Piece, ManagedMeshEditOperations> pair in read)
+            {
+                if (Cut(entity, pair.Key, pair.Value, bf, rest))
+                {
+                    _cut.Add(pair.Key);
+                    continue;
+                }
+
+                Drop(null, pair.Key.Base);
+            }
+
+            // The skin's colour from the body's own skin meshes (the head), as the
+            // game's hands would have it - bare skin only, a glove keeps its own.
+            foreach (Mesh m in bare.Name.StartsWith("hands_", StringComparison.Ordinal) ? all : new List<Mesh>())
+            {
+                string n = (m.Name ?? string.Empty).ToLowerInvariant();
+                if (n.StartsWith("head", StringComparison.Ordinal) || n.StartsWith("body", StringComparison.Ordinal))
+                {
+                    bare.SkinColor = m.Color;
+                    bare.SkinColor2 = m.Color2;
+                    VrLog.Info("TEST 1220: bare hand skin colour from '" + m.Name + "' (0x" + m.Color.ToString("X8")
+                               + " / 0x" + m.Color2.ToString("X8") + ").");
+                    break;
+                }
+            }
+
+            read.Clear();
+            read.Add(new KeyValuePair<Piece, ManagedMeshEditOperations>(bare, bareOps));
+            for (int s = 0; s < 2; s++)
+            {
+                fits[s] = bf[s];
+                Describe(bf[s], s, 1, pts[s].Count);
+                FitShape(s, bf[s]);
+            }
+
+            VrLog.Info("TEST 1220: " + _cut.Count + " glove piece(s) cut at the knuckles; the fingers are the hand mesh '"
+                       + bare.Name + "' (" + bare.Count + " vertices) under them.");
+        }
+
+        /// <summary>TEST 1220/1226: an armour piece cut at the stand-in's knuckles
+        /// (CutPlane); a vertex past it is pushed back onto it along the hand. The
+        /// rest is the game's armour, skinned as the game skins it. False when
+        /// nothing is cut.</summary>
+        private static bool Cut(GameEntity entity, Piece piece, ManagedMeshEditOperations ops, VrFingerRig.Fit[] bare,
+                                MatrixFrame[] rest)
+        {
+            // TEST 1221: one cut surface, so the edge is a clean line. TEST 1226 ("the
+            // artifact in the middle of the palm"): 1221/1225's extra rules (the fist's
+            // curled tips, armour over the thumb) folded vertices onto their nearest
+            // kept one - shards on the palm. Gone: the palm side is cut back to near
+            // the wrist instead (finger_cut_palm_m 0.10), the stand-in's palm takes over.
+            int cut = 0;
+            float shift = ShiftOf(piece.Name);
+            var gone = new bool[piece.Count];
+            var plane = new float[piece.Count];
+            for (int v = 0; v < piece.Count; v++)
+            {
+                plane[v] = CutPlane(bare[piece.SideOf[v]], piece.Local[v]);
+                gone[v] = piece.Local[v].x > plane[v];
+            }
+
+            try
+            {
+                for (int v = 0; v < piece.Count; v++)
+                {
+                    int s = piece.SideOf[v];
+                    Vec3 p = piece.Local[v];
+                    if (!gone[v])
+                    {
+                        // TEST 1222: a cut piece can be shifted too. TEST 1233: snap the edge.
+                        bool snap = p.x > plane[v] - SnapM;
+                        if (shift != 0f || snap)
+                            ops.SetPositionOfVertex(v, Shifted(snap ? new Vec3(plane[v], p.y, p.z) : p, shift, bare[s], rest[s]));
+                        continue;
+                    }
+
+                    // TEST 1234: just past the line -> onto the line (a smooth edge strip);
+                    // only what lies further folds into the hand (TEST 1233's point).
+                    // Folding the near ones dragged the edge's faces inward: V-shaped
+                    // bites along the edge.
+                    ops.SetPositionOfVertex(v, p.x <= plane[v] + EdgeBandM
+                        ? Shifted(new Vec3(plane[v], p.y, p.z), shift, bare[s], rest[s])
+                        : Fold(s, rest));
+
+                    cut++;
+                }
+
+                ops.FinalizeEditing();
+            }
+            finally
+            {
+                Release(ops);
+            }
+
+            VrLog.Info("TEST 1220 '" + piece.Name + "': " + cut + " of " + piece.Count + " vertices cut away at the knuckles.");
+            if (cut == 0)
+                return false;
+
+            Finish(piece.Base.Mesh, piece, "cut");
+            piece.Base.Meta = Hang(entity, piece.Base.Mesh, piece.Name + "_cut", true);
+            piece.Base.On = true;
+            return true;
+        }
+
+        /// <summary>TEST 1221: where the cut lies at a point (x along the hand): at the
+        /// knuckles on the back of the hand, CutPalmM further back on the palm,
+        /// slanting between over CutSlantM so the edge has no step at the sides.</summary>
+        private static float CutPlane(VrFingerRig.Fit f, Vec3 p)
+        {
+            return f.KnuckleX + CutM - CutPalmM * PalmT(f, p);
+        }
+
+        /// <summary>0 on the back of the hand .. 1 on the palm (over CutSlantM).</summary>
+        /// TEST 1232: the sides count as palm (finger_cut_side_m toward the back) - the
+        /// bracer's side walls stood up beside the palm (owner's red lines).
+        private static float PalmT(VrFingerRig.Fit f, Vec3 p) =>
+            Math.Max(0f, Math.Min(1f, (f.PalmSign * p.y + CutSideM) / CutSlantM));
+
+        private static readonly float CutSideM = VrConfig.Float("finger_cut_side_m", 0.015f);
+
+        /// <summary>TEST 1233: where a cut vertex goes - ONE point deep in the hand
+        /// (finger_cut_fold_m along it, on its centre line: the bare hand is ~6 cm
+        /// thick there, ~3 cm of skin all round). 1232's grip-bone origin sits just
+        /// OUT of the palm (a leather cone on the palm); 1227's centre line reaches the
+        /// palm surface past ~8 cm (the wedges). Fins from the cut edge to here run
+        /// inside the hand.</summary>
+        private static Vec3 Fold(int s, MatrixFrame[] rest) =>
+            rest[s].origin + rest[s].rotation.TransformToParent(new Vec3(FoldM, 0f, 0f));
+
+        private static readonly float FoldM = VrConfig.Float("finger_cut_fold_m", 0.03f);
+
+        /// <summary>TEST 1233: kept armour this close in front of the cut is snapped onto
+        /// it, so the edge follows the cut line, not the mesh's staircase.</summary>
+        private static readonly float SnapM = VrConfig.Float("finger_cut_snap_m", 0.008f);
+
+        /// <summary>TEST 1234: cut vertices this close past the cut are laid onto it
+        /// (a clean edge) instead of folded into the hand.</summary>
+        private static readonly float EdgeBandM = VrConfig.Float("finger_cut_edge_band_m", 0.02f);
+
+        /// <summary>TEST 1222: how far a cover's hand end moves toward the thumb (m),
+        /// finger_cover_shift_m_[mesh]. The owner: the scale cover's top sat 4 cm
+        /// off the hand toward the pinky.</summary>
+        private static float ShiftOf(string name) =>
+            VrConfig.Float("finger_cover_shift_m_" + name, 0f);   // TEST 1235: no default - only cut gloves are touched
+
+        /// <summary>TEST 1222: 0 up the forearm .. 1 at the hand end, so the cover
+        /// stays joined to the sleeve while its top moves.</summary>
+        private static float ShiftAt(float x) => Math.Max(0f, Math.Min(1f, (x - ShiftFromM) / Math.Max(0.005f, ShiftFullM - ShiftFromM)));
+
+        private static readonly float ShiftFromM = VrConfig.Float("finger_cover_shift_from_m", -0.10f);
+        private static readonly float ShiftFullM = VrConfig.Float("finger_cover_shift_full_m", -0.02f);
+
+        /// <summary>A local point moved by its piece's shift, back in bind space.</summary>
+        private static Vec3 Shifted(Vec3 local, float shift, VrFingerRig.Fit fit, MatrixFrame rest)
+        {
+            if (shift != 0f && fit != null && fit.Valid)
+                local.z += shift * fit.ThumbSide * ShiftAt(local.x);
+            return rest.origin + rest.rotation.TransformToParent(local);
+        }
+
+        /// <summary>TEST 1221: a hand mesh by name - a mesh resource, or the first
+        /// mesh of a metamesh (an item's multimesh).</summary>
+        private static Mesh LoadMesh(string name)
+        {
+            // TEST 1222: a missing name is not null - the engine hands back its
+            // placeholder ('entry_arrow'); only a mesh of that very name counts.
+            try
+            {
+                Mesh m = Mesh.GetFromResource(name);
+                if (m != null && m.Pointer != UIntPtr.Zero && string.Equals(m.Name, name, StringComparison.OrdinalIgnoreCase))
+                    return m;
+                Release(m);
+            }
+            catch (Exception)
+            {
+                // Not a mesh resource: try it as a metamesh.
+            }
+
+            MetaMesh meta = null;
+            try
+            {
+                meta = MetaMesh.GetCopy(name, false, true);
+                // TEST 1223: an item's metamesh names its meshes '<name>.lod0.gen',
+                // '.lod1' ..; 1222 skipped every '.lod' and found none. The best
+                // LOD is the one without '.lod', else '.lod0', else the first.
+                Mesh found = null;
+                int rank = int.MaxValue;
+                var names = new System.Text.StringBuilder();
+                for (int i = 0; meta != null && i < meta.MeshCount; i++)
+                {
+                    Mesh m = meta.SafeGetMeshAtIndex(i);
+                    string n = m?.Name ?? string.Empty;
+                    names.Append(i > 0 ? ", " : string.Empty).Append(n);
+                    int r = m == null || m.Pointer == UIntPtr.Zero || n == "entry_arrow" ? int.MaxValue
+                        : !n.Contains(".lod") ? 0 : n.Contains(".lod0") ? 1 : 2 + i;
+                    if (r < rank)
+                    {
+                        Release(found);
+                        found = m;
+                        rank = r;
+                    }
+                    else
+                    {
+                        Release(m);
+                    }
+                }
+
+                VrLog.Info("TEST 1223: metamesh '" + name + "' holds [" + names + "]; "
+                           + (found == null ? "no mesh taken." : "taking '" + found.Name + "'."));
+                return found;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+            finally
+            {
+                Release(meta);
+            }
         }
 
         /// <summary>TEST 500: a mesh that IS hands - fingers out past the palm on a
@@ -758,7 +1296,7 @@ namespace BannerlordVR.VR
         /// moving vertex hidden) finished and hung. False when no vertex of it
         /// moves with a finger (a cuff): the game's own piece stays.</summary>
         private static bool Prepare(GameEntity entity, Piece piece, ManagedMeshEditOperations ops, VrFingerRig.Fit[] fits,
-                                    MatrixFrame[] rest)
+                                    MatrixFrame[] rest, int index)
         {
             try
             {
@@ -789,7 +1327,8 @@ namespace BannerlordVR.VR
 
                     piece.Digit[v] = d;
                     piece.W[v] = w;
-                    ops.SetPositionOfVertex(v, side.Root[d]);
+                    if (!_gpu)
+                        ops.SetPositionOfVertex(v, side.Root[d]);
                     moving++;
                 }
 
@@ -820,6 +1359,8 @@ namespace BannerlordVR.VR
                         piece.W[idx[k]] = ws[k];
                 }
 
+                if (_gpu)
+                    Mark(piece, ops, index);
                 ops.FinalizeEditing();
             }
             finally
@@ -827,7 +1368,7 @@ namespace BannerlordVR.VR
                 Release(ops);
             }
 
-            Finish(piece.Base.Mesh, piece.Source, "base");
+            Finish(piece.Base.Mesh, piece, "base");
             piece.Base.Meta = Hang(entity, piece.Base.Mesh, piece.Name + "_base", true);
             piece.Base.On = true;
             int count = 0;
@@ -838,6 +1379,51 @@ namespace BannerlordVR.VR
         }
 
         private static float Sum(Vec3 w) => w.x + w.y + w.z;
+
+        /// <summary>TEST 870: three vertices of the base nudged MarkM (one along each
+        /// axis) - the same gloves on anyone else are not - and the piece's rig sent
+        /// to native in bind space. The pass re-skins the nudged ones from the true
+        /// bind; a nudge left by a pass that never ran is 3 mm.</summary>
+        private static void Mark(Piece piece, ManagedMeshEditOperations ops, int index)
+        {
+            int n = piece.Count;
+            var idx = new[] { 0, n / 2, n - 1 };
+            var mark = new float[9];
+            for (int m = 0; m < 3; m++)
+            {
+                Vec3 at = piece.Bind[idx[m]] + new Vec3(m == 0 ? MarkM : 0f, m == 1 ? MarkM : 0f, m == 2 ? MarkM : 0f);
+                ops.SetPositionOfVertex(idx[m], at);
+                mark[m * 3] = at.x;
+                mark[m * 3 + 1] = at.y;
+                mark[m * 3 + 2] = at.z;
+            }
+
+            var rig = new float[n * 8];
+            for (int v = 0; v < n; v++)
+            {
+                Vec3 b = piece.Bind[v], w = piece.W[v];
+                int d = piece.Digit[v];
+                rig[v * 8] = b.x;
+                rig[v * 8 + 1] = b.y;
+                rig[v * 8 + 2] = b.z;
+                rig[v * 8 + 3] = d >= 0 ? index * 10 + piece.SideOf[v] * 5 + d : -1f;
+                rig[v * 8 + 4] = w.x;
+                rig[v * 8 + 5] = w.y;
+                rig[v * 8 + 6] = w.z;
+            }
+
+            try
+            {
+                NativeMethods.bvr_finger_gpu_set_piece(index, n, rig, idx, mark);
+                _gpuRigSent = true;
+            }
+            catch (Exception ex)
+            {
+                // An older native DLL: the copies, from the next build on.
+                _gpuOff = true;
+                VrLog.Info("TEST 870: no GPU finger joints in this native DLL (" + ex.GetType().Name + "); the finger copies are used.");
+            }
+        }
 
         /// <summary>TEST 494/624: tier 0 (index open/closed, every 4th grip key and
         /// the last) - the hands go live once it is built; tier 1 the rest of the
@@ -1013,7 +1599,7 @@ namespace BannerlordVR.VR
             }
 
             string name = (s == 0 ? "l_" : "r_") + tag;
-            Finish(mesh, piece.Source, name);
+            Finish(mesh, piece, name);
             _built++;
             var copy = new Copy { Mesh = mesh, Meta = Hang(_entity, mesh, piece.Name + "_" + name, !AttachShown) };
             copy.On = !AttachShown;
@@ -1054,6 +1640,11 @@ namespace BannerlordVR.VR
                     _freshUntil[s] = now + (long)(FreshS * Stopwatch.Frequency);
                 }
 
+                // TEST 1504: turning in the hand (a trigger flip) - no hold, so the free
+                // grid shows the fingers opening and closing again (VrFingers).
+                if (VrFingers.Holds(grip) && VrSkinnedWeapon.FlipProgress(role) >= 0f)
+                    continue;
+
                 bool fresh = now < _freshUntil[s];
                 bool stockGrip = VrCrossbow.TryMainGrip((VrHand)s, out Vec3 stockPoint,
                     out Vec3 stockAxis, out string stockItem);
@@ -1087,6 +1678,29 @@ namespace BannerlordVR.VR
                     from = "its vertices";
                     key = K(itemInHand.origin, 0.001f) + K(itemInHand.rotation.u, 0.01f) + K(itemInHand.rotation.f, 0.01f);
                 }
+                else if ((copies == null || copies.Count == 0)
+                         && VrHeldExtras.FlailHandleMesh((int)role, out Vec3 flailA, out Vec3 flailB, out float flailR))
+                {
+                    if (flailR > 0.005f)
+                        radius = flailR;
+                    // TEST 1622: a flail - the handle line fitted to its own vertices (TEST 1622 log).
+                    Vec3 a = itemInHand.TransformToParent(flailA), b = itemInHand.TransformToParent(flailB);
+                    // TEST 1651 ("I want to be able to grip it"): the saved pose held the stick
+                    // 6.8-8.6 cm off the palm channel and every finger closed beside it. Once a
+                    // hold, a stick outside the fist is moved onto the channel (its nearest spot,
+                    // FlailGripEndM inside its ends) and seated (TEST 491) - TEST 1653: by moving
+                    // its POSE, so the tool edits it freely after (a live seat undid every nudge).
+                    if (!VrSkinnedWeapon.SeatFolded(role))
+                    {
+                        Vec3 onto = OntoStick(a, b, _channel[s], FlailGripEndM);
+                        Vec3 move = onto.Length < FlailFoldMinM ? Vec3.Zero
+                            : onto + SeatFor(s, VrFingerRig.LineHandle(a + onto, b - a, _channel[s], radius, HoldZone));
+                        VrSkinnedWeapon.FoldSeat(role, move, onto.Length);
+                    }
+                    handle = VrFingerRig.LineHandle(a, b - a, _channel[s], radius, HoldZone);
+                    from = "the flail's stick";
+                    key = K(handle.Center, 0.001f) + K(handle.Axis, 0.01f);
+                }
                 else
                 {
                     handle = VrFingerRig.LineHandle(itemInHand.origin, itemInHand.rotation.u, _channel[s], radius, HoldZone);
@@ -1106,6 +1720,21 @@ namespace BannerlordVR.VR
                     handle.Center = handle.Center + _seatOf[s];
                     seat[(int)role] = _seatOf[s];
                     key += K(_seatOf[s], 0.001f);
+                }
+
+                // TEST 961: a hand drawn turned by its held-hand pose closes on the
+                // weapon where it is - the handle into the drawn hand's frame, back
+                // across the palm channel.
+                if (VrWeaponHands.TryHandShift(s, out MatrixFrame shift, out MatrixFrame pose))
+                {
+                    itemInHand = shift.TransformToParent(itemInHand);
+                    if (handle != null)
+                    {
+                        handle.Axis = shift.rotation.TransformToParent(handle.Axis).NormalizedCopy();
+                        handle.Center = shift.TransformToParent(handle.Center);
+                        handle.Center += handle.Axis * Vec3.DotProduct(_channel[s] - handle.Center, handle.Axis);
+                    }
+                    key += K(pose.origin, 0.001f) + K(pose.rotation.u, 0.01f) + K(pose.rotation.f, 0.01f);
                 }
 
                 key = s + "|" + itemId + "|" + key + (radius * 1000f).ToString("F0", CultureInfo.InvariantCulture);
@@ -1210,7 +1839,8 @@ namespace BannerlordVR.VR
                 return set;
             }
 
-            set.Copies = new Copy[side.Has[0] ? ThumbKeys : 1, HoldKeys];
+            // TEST 870: on the GPU a hold is its wraps; one empty copy marks it ready.
+            set.Copies = _gpu ? new Copy[1, 1] : new Copy[side.Has[0] ? ThumbKeys : 1, HoldKeys];
 
             // TEST 504: the fingers first - the thumb stops on them as wrapped.
             for (int k = 1; k <= VrFingerRig.Digits; k++)
@@ -1243,7 +1873,15 @@ namespace BannerlordVR.VR
                 ArrowRest(piece, s, side, set, handle);
                 set.Wrapped = true;
                 LogWrap(label, from, handle, set, s);
-                QueueHold(piece, s, side, set);
+                if (_gpu)
+                {
+                    set.Copies[0, 0] = new Copy();
+                    set.Built = 1;
+                }
+                else
+                {
+                    QueueHold(piece, s, side, set);
+                }
             });
             return set;
         }
@@ -1291,7 +1929,7 @@ namespace BannerlordVR.VR
         /// hand bone's frame: the static item frame x each mesh's own frame. The
         /// temporary copies they are read through are finalized and let go of
         /// at once (TEST 486).</summary>
-        private static List<Vec3> HeldPoints(List<MetaMesh> copies, MatrixFrame itemInHand)
+        internal static List<Vec3> HeldPoints(List<MetaMesh> copies, MatrixFrame itemInHand)
         {
             var pts = new List<Vec3>();
             foreach (MetaMesh meta in copies)
@@ -1299,7 +1937,7 @@ namespace BannerlordVR.VR
                 int n = meta.MeshCount;
                 for (int i = 0; i < n; i++)
                 {
-                    Mesh m = meta.GetMeshAtIndex(i);
+                    Mesh m = meta.SafeGetMeshAtIndex(i);
                     Material material = m?.GetMaterial();
                     if (m == null || (m.Name ?? string.Empty).Contains(".lod") || material == null)
                     {
@@ -1548,7 +2186,7 @@ namespace BannerlordVR.VR
 
         private static void GoLive()
         {
-            foreach (Piece piece in _pieces)
+            foreach (Piece piece in _pieces.Concat(_cut))
             {
                 foreach (Mesh lod in piece.Originals)
                 {
@@ -1576,6 +2214,22 @@ namespace BannerlordVR.VR
 
             _hideNext.Clear();
 
+            if (_gpu)
+                PoseGpu();
+            else
+                ShowCopies();
+
+            long now = Stopwatch.GetTimestamp();
+            if (now < _logAt)
+                return;
+
+            _logAt = now + 5 * Stopwatch.Frequency;
+            VrLog.Info("TEST 481 curls thumb/index/middle/ring/pinky - left " + Curls(0) + ", right " + Curls(1)
+                       + "; on the handle thumb/index - left " + Closes(0) + ", right " + Closes(1) + ".");
+        }
+
+        private static void ShowCopies()
+        {
             foreach (Piece piece in _pieces)
             {
                 for (int s = 0; s < 2; s++)
@@ -1658,14 +2312,314 @@ namespace BannerlordVR.VR
                     side.Old = null;
                 }
             }
+        }
 
+        /// <summary>
+        /// TEST 870/871: every digit's three joints this frame, per piece and hand, as
+        /// the copies would have been built (BuildGrid / QueueHold) but from the
+        /// curls themselves - middle, ring and pinky each on their own, no keys - sent
+        /// to native as bind-space matrices.
+        /// </summary>
+        private static void PoseGpu()
+        {
+            Conform();
             long now = Stopwatch.GetTimestamp();
-            if (now < _logAt)
+            float step = _blendAt == 0 || HoldBlendS <= 0f ? 1f
+                : Math.Min(1f, (float)((now - _blendAt) / (double)Stopwatch.Frequency) / HoldBlendS);
+            _blendAt = now;
+            for (int p = 0; p < _pieces.Count; p++)
+            {
+                Piece piece = _pieces[p];
+                for (int s = 0; s < 2; s++)
+                {
+                    Side side = piece.Sides[s];
+                    if (side == null)
+                        continue;
+
+                    if (side.Next != null && side.Next.Ready)
+                    {
+                        Retire(_entity, side);
+                        side.Hold = side.Next;
+                        side.Next = null;
+                    }
+
+                    DropSet(_entity, side.Old);
+                    side.Old = null;
+
+                    HoldSet set = side.Hold;
+                    bool hold = _wantKey[s] != null && set != null && set.Ready
+                                && (set.Key == _wantKey[s] || set.Item == _wantItem[s]);
+
+                    // TEST 1034: the fingers ease onto the hold's wrap and back off it -
+                    // middle, ring and pinky used to jump straight to the wrap.
+                    if (hold)
+                        side.Shown = set;
+                    side.Blend = hold ? Math.Min(1f, side.Blend + step) : Math.Max(0f, side.Blend - step);
+                    if (side.Blend <= 0f)
+                        side.Shown = null;
+                    float w = side.Blend * side.Blend * (3f - 2f * side.Blend);
+                    for (int d = 0; d < VrFingerRig.Digits; d++)
+                    {
+                        Pose(side, s, d, w > 0f ? side.Shown : null, out Vec3 a, out Vec3 turn, out Vec3 slide);
+                        if (w > 0f && w < 1f)
+                        {
+                            Pose(side, s, d, null, out Vec3 fa, out Vec3 ft, out Vec3 fs);
+                            a = fa + (a - fa) * w;
+                            turn = ft + (turn - ft) * w;
+                            slide = fs + (slide - fs) * w;
+                        }
+                        Joints(((p * 2 + s) * 5 + d) * 3, side, d, a, turn, slide);
+                    }
+                }
+            }
+
+            try
+            {
+                NativeMethods.bvr_finger_gpu_pose(_joints);
+            }
+            catch (Exception)
+            {
+                // CheckGpu falls back.
+            }
+
+            CheckGpu();
+        }
+
+        /// <summary>TEST 870: digit d's joint angles (radians), turn and slide this
+        /// frame - on the hold set (QueueHold's, at the index's and thumb's closure)
+        /// or free (BuildGrid's, at the digit's own curl).</summary>
+        private static void Pose(Side side, int s, int d, HoldSet set, out Vec3 a, out Vec3 turn, out Vec3 slide)
+        {
+            turn = slide = Vec3.Zero;
+            if (set != null)
+            {
+                float ct = VrFingers.Close[s, 0], ci = VrFingers.Close[s, 1];
+                if (d == 0)
+                {
+                    a = ThumbRelaxDeg * Rad + (set.Wrap[0] - ThumbRelaxDeg * Rad) * ct;
+                    turn = set.Lift * ct;
+                    return;
+                }
+
+                float c = d == 1 ? ci : 1f;
+                a = d == 1 ? RelaxOf(side, 1) * Rad + (set.Wrap[1] - RelaxOf(side, 1) * Rad) * ci : set.Wrap[d];
+                turn = side.Fit.Normal * VrFingerRig.Spread(side.Fit, d, AdductRest, AdductFist, c);
+                slide = set.Slide[d] * c;
+                return;
+            }
+
+            float curl = Conformed ? _conform[s, d] : VrFingers.Curl[s, d];
+            if (d == 0)
+            {
+                a = VrFingerRig.CurlAngles(ThumbRelaxDeg, ThumbFistDeg, ThumbBackDeg, curl);
+                turn = VrFingerRig.ContactTurn(side.Fit, d, 0f, 0f, curl);
+                return;
+            }
+
+            a = VrFingerRig.CurlAngles(RelaxOf(side, d), FistOf(side, d), BackDeg, curl);
+            turn = side.Fit.Normal * VrFingerRig.Spread(side.Fit, d, AdductRest, AdductFist, curl);
+        }
+
+        /// <summary>
+        /// TEST 872/877/878: each free finger's curl this frame - its own target (VrFingers)
+        /// stopped on the surfaces round its hand, every finger on its own (the
+        /// first piece's fit stands for the hand; the pieces share one rig) - eased
+        /// toward ContactS, or draped onto a reachable surface. With nothing near,
+        /// the target itself.
+        /// </summary>
+        private static void Conform()
+        {
+            if (!Conformed)
                 return;
 
-            _logAt = now + 5 * Stopwatch.Frequency;
-            VrLog.Info("TEST 481 curls thumb/index/middle/ring/pinky - left " + Curls(0) + ", right " + Curls(1)
-                       + "; on the handle thumb/index - left " + Closes(0) + ", right " + Closes(1) + ".");
+            long now = Stopwatch.GetTimestamp();
+            float dt = _conformAt == 0 ? 0f : Math.Min(0.1f, (float)((now - _conformAt) / (double)Stopwatch.Frequency));
+            _conformAt = now;
+            for (int s = 0; s < 2; s++)
+            {
+                Side side = null;
+                foreach (Piece piece in _pieces)
+                {
+                    side = piece.Sides[s];
+                    if (side != null)
+                        break;
+                }
+
+                int planes = side != null && _haveHandWorld[s] ? VrWorldCollide.FingerPlanes((VrHand)s, _planeN, _planeO) : 0;
+                if (planes > 0)
+                {
+                    _heldCount[s] = planes;
+                    _heldAt[s] = now;
+                    // TEST 1051: kept from the hand, not the world - at a gallop a 50 ms
+                    // old world plane was 10-20 cm off and the fingers snapped.
+                    for (int i = 0; i < planes; i++)
+                    {
+                        _heldN[s, i] = _planeN[i];
+                        _heldO[s, i] = _planeO[i] - Vec3.DotProduct(_planeN[i], _handWorld[s].origin);
+                    }
+                }
+                else if (side != null && _haveHandWorld[s] && _heldCount[s] > 0
+                         && now - _heldAt[s] < (long)(PlaneHoldS * Stopwatch.Frequency))
+                {
+                    planes = _heldCount[s];
+                    for (int i = 0; i < planes; i++)
+                    {
+                        _planeN[i] = _heldN[s, i];
+                        _planeO[i] = _heldO[s, i] + Vec3.DotProduct(_heldN[s, i], _handWorld[s].origin);
+                    }
+                }
+
+                for (int d = 0; d < VrFingerRig.Digits; d++)
+                {
+                    float target = VrFingers.Curl[s, d];
+                    if (planes == 0 || !side.Has[d])
+                        _bend[s, d] = 0;
+                    float want = planes == 0 || !side.Has[d]
+                        ? target
+                        : VrFingerRig.Conform(side.Fit, d, d == 0 ? ThumbRelaxDeg : RelaxOf(side, d),
+                                              FistOf(side, d), d == 0 ? ThumbBackDeg : BackDeg,
+                                              d == 0 ? 0f : AdductRest, d == 0 ? 0f : AdductFist,
+                                              _handWorld[s], _planeN, _planeO, planes, ContactR, target,
+                                              d == 0 ? 0f : Drape, ref _bend[s, d]);
+
+                    bool touching = planes > 0 && Math.Abs(want - target) > 0.0001f;
+                    FollowContact(s, d, want, touching, dt);
+                    if (touching && SinkM > 0f)
+                    {
+                        float held = Unsunk(_conform[s, d], want, _bend[s, d], SinkM / Math.Max(0.01f, side.Fit.Length[d]),
+                                            CatchS > 0f && dt > 0f ? 1f - (float)Math.Exp(-dt / CatchS) : 1f);
+                        if (held != _conform[s, d])
+                        {
+                            _conform[s, d] = held;
+                            _conformVel[s, d] = 0f;
+                        }
+                    }
+                }
+            }
+        }
+
+        /// <summary>TEST 892: how far surfaces hold this hand's free fingers open past
+        /// what the player asks - mean over its digits of the curl given up times the
+        /// digit's length, m (about the tip's travel); 0 with nothing pressed.</summary>
+        internal static float Press(VrHand controller)
+        {
+            int s = controller == VrHand.Left ? 0 : 1;
+            if (!ContactLive)
+                return 0f;
+
+            Side side = null;
+            foreach (Piece piece in _pieces)
+            {
+                side = piece.Sides[s];
+                if (side != null)
+                    break;
+            }
+            if (side == null)
+                return 0f;
+
+            float sum = 0f;
+            int digits = 0;
+            for (int d = 0; d < VrFingerRig.Digits; d++)
+            {
+                if (!side.Has[d])
+                    continue;
+                digits++;
+                sum += Math.Max(0f, VrFingers.Curl[s, d] - _conform[s, d]) * side.Fit.Length[d];
+            }
+
+            return digits > 0 ? sum / digits : 0f;
+        }
+
+        /// <summary>TEST 1030: `curl` held at most `sink` (curl units) past the
+        /// surface's own curl `want` - into it is more curl for a finger pushed
+        /// back (bend -1) or draped onto it (0), less for one pushed curled (1).
+        /// TEST 1031: share `a` of the way past it taken this frame (1: all).</summary>
+        internal static float Unsunk(float curl, float want, int bend, float sink, float a)
+        {
+            float bound = bend > 0 ? Math.Max(curl, want - sink) : Math.Min(curl, want + sink);
+            return curl + (bound - curl) * a;
+        }
+
+        private static void FollowContact(int s, int d, float want, bool touching, float dt)
+        {
+            // TEST 914: small contact bumps are smoothed out, not stepped over;
+            // free fingers follow their input at once.
+            if (!touching || FollowS <= 0f || dt <= 0f)
+                _want[s, d] = want;
+            else
+                _want[s, d] += (want - _want[s, d]) * (1f - (float)Math.Exp(-dt / FollowS));
+            if (touching)
+                _released[s, d] = true;
+
+            // TEST 923: a finger a surface let go of eases back to its input over
+            // finger_release_ms ("snaps back instead of a slow curl back"); one that
+            // was never held still follows its input at once.
+            if (!touching && _released[s, d] && dt > 0f && Math.Abs(_want[s, d] - _conform[s, d]) > 0.002f)
+            {
+                _conform[s, d] += (_want[s, d] - _conform[s, d]) * (1f - (float)Math.Exp(-dt / ReleaseS));
+                _conformVel[s, d] = 0f;
+                return;
+            }
+
+            if (!touching || dt <= 0f)
+            {
+                _released[s, d] = false;
+                _conform[s, d] = _want[s, d];
+                _conformVel[s, d] = 0f;
+                return;
+            }
+
+            float omega = 1f / (_want[s, d] < _conform[s, d] ? OpenS : ContactS);
+            var p = new Vec3(_conform[s, d], 0f, 0f);
+            var v = new Vec3(_conformVel[s, d], 0f, 0f);
+            // A reversal must not carry opening momentum past the new contact curl.
+            VrWeight.Spring(ref p, ref v, new Vec3(_want[s, d], 0f, 0f), omega, 1f, dt, true);
+            _conform[s, d] = p.x;
+            _conformVel[s, d] = v.x;
+        }
+
+        private static void Joints(int j, Side side, int d, Vec3 angles, Vec3 turn, Vec3 slide) =>
+            VrFingerRig.BindJoints(side.Fit, d, angles, turn, slide, side.Rest, _joints, j * 12);
+
+        /// <summary>TEST 870: FallbackS after going live, every piece must have been
+        /// re-skinned by the pass; if not, the copies from here on (logged).</summary>
+        private static void CheckGpu()
+        {
+            if (_gpuChecked)
+                return;
+            long now = Stopwatch.GetTimestamp();
+            if (_gpuLiveAt == 0)
+                _gpuLiveAt = now;
+            if (now - _gpuLiveAt < (long)(FallbackS * Stopwatch.Frequency))
+                return;
+
+            _gpuChecked = true;
+            int seen = 0;
+            try
+            {
+                seen = NativeMethods.bvr_finger_gpu_hits(_gpuHits, GpuPieces);
+            }
+            catch (Exception)
+            {
+                Array.Clear(_gpuHits, 0, GpuPieces);
+            }
+
+            var text = new System.Text.StringBuilder();
+            bool all = _pieces.Count > 0;
+            for (int p = 0; p < _pieces.Count; p++)
+            {
+                text.Append(p > 0 ? ", '" : "'").Append(_pieces[p].Name).Append("' (").Append(_pieces[p].Count)
+                    .Append(" vertices) ").Append(_gpuHits[p]);
+                all &= _gpuHits[p] > 0;
+            }
+
+            VrLog.Info("TEST 870 finger joints: " + seen + " skinning dispatches seen; groups re-skinned " + text
+                       + (all ? " - every finger bends on the GPU." : " - a piece never matched; the finger copies take over."));
+            if (all)
+                return;
+
+            _gpuOff = true;
+            Reset();
         }
 
         private static void SwapLegacy(Side side, int held, int grid)
@@ -1787,7 +2741,25 @@ namespace BannerlordVR.VR
         private static void Forget(GameEntity entity)
         {
             Live = false;
-            foreach (Piece piece in _pieces)
+            _conformAt = 0;
+            Array.Clear(_haveHandWorld, 0, _haveHandWorld.Length);
+            Array.Clear(_heldCount, 0, _heldCount.Length);
+            Array.Clear(_heldAt, 0, _heldAt.Length);
+            Array.Clear(_want, 0, _want.Length);
+            Array.Clear(_conform, 0, _conform.Length);
+            Array.Clear(_conformVel, 0, _conformVel.Length);
+            Array.Clear(_bend, 0, _bend.Length);
+            Array.Clear(_released, 0, _released.Length);
+            try
+            {
+                NativeMethods.bvr_finger_gpu_clear();
+            }
+            catch (Exception)
+            {
+                // An older native DLL holds no rig.
+            }
+
+            foreach (Piece piece in _pieces.Concat(_cut))
             {
                 foreach (Mesh lod in piece.Originals)
                 {
@@ -1815,6 +2787,7 @@ namespace BannerlordVR.VR
             }
 
             _pieces.Clear();
+            _cut.Clear();
             _jobs.Clear();
             _holdJobs.Clear();
             _hideNext.Clear();
@@ -1843,7 +2816,7 @@ namespace BannerlordVR.VR
         /// <summary>TEST 486: one engine reference let go of now, on the calling
         /// (main) thread, instead of by its wrapper's finalizer on the
         /// finalizer thread. Safe twice.</summary>
-        private static void Release(NativeObject o)
+        internal static void Release(NativeObject o)
         {
             try
             {
@@ -1855,11 +2828,13 @@ namespace BannerlordVR.VR
             }
         }
 
-        private static void Finish(Mesh mesh, Mesh source, string tag)
+        private static void Finish(Mesh mesh, Piece piece, string tag)
         {
+            Mesh source = piece.Source;
             mesh.RecomputeBoundingBox();
-            mesh.Color = source.Color | 0xFF000000u;   // TEST 760: never bake a FadeIn alpha
-            mesh.Color2 = source.Color2;
+            // TEST 1220: the bare hand under cut gloves takes the body's skin colour.
+            mesh.Color = (piece.SkinColor ?? source.Color) | 0xFF000000u;   // TEST 760: never bake a FadeIn alpha
+            mesh.Color2 = piece.SkinColor2 ?? source.Color2;
             mesh.SetLocalFrame(source.GetLocalFrame());
             mesh.Name = Prefix + source.Name + "_" + tag;
         }

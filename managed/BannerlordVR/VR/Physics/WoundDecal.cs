@@ -235,12 +235,12 @@ namespace BannerlordVR.VR.Physics
                 Skeleton skeleton = agent.AgentVisuals.GetSkeleton();
                 if (skeleton == null || bone >= skeleton.GetBoneCount()) return;
                 MatrixFrame visuals = agent.AgentVisuals.GetGlobalFrame();
-                MatrixFrame boneWorld = visuals.TransformToParent(skeleton.GetBoneEntitialFrameWithIndex(bone));
+                MatrixFrame boneWorld = visuals.TransformToParent(skeleton.SafeGetBoneEntitialFrameWithIndex(bone));
                 // Out of the body: from the bone's line to the contact; a hit
                 // on the line itself faces back along the blow.
                 Vec3 a = boneWorld.origin, b = a;
-                if (skeleton.GetBoneChildCount(bone) > 0)
-                    b = visuals.TransformToParent(skeleton.GetBoneEntitialFrameWithIndex(skeleton.GetBoneChildAtIndex(bone, 0))).origin;
+                if (skeleton.SafeGetBoneChildCount(bone) > 0)
+                    b = visuals.TransformToParent(skeleton.SafeGetBoneEntitialFrameWithIndex(skeleton.SafeGetBoneChildAtIndex(bone, 0))).origin;
                 Vec3 ab = b - a;
                 float t = ab.LengthSquared > 1e-6f ? Math.Max(0, Math.Min(1, InteractionMath.Dot(contact - a, ab) / ab.LengthSquared)) : 0;
                 Vec3 normal = contact - (a + ab * t);
@@ -263,11 +263,11 @@ namespace BannerlordVR.VR.Physics
                 Vec3 localNormal = boneWorld.rotation.TransformToLocal(normal);
                 if (!Readers.ContainsKey(agent)) Prepare(agent);
                 List<Vec3> vertices = Readers.TryGetValue(agent, out Reader reader) && reader.Vertices.Count > 0 ? reader.Vertices : null;
-                MatrixFrame restBone = skeleton.GetBoneEntitialRestFrame(bone);
+                MatrixFrame restBone = skeleton.SafeGetBoneEntitialRestFrame(bone);
                 Vec3 restA = restBone.origin, restAxis = Vec3.Zero;
-                if (skeleton.GetBoneChildCount(bone) > 0)
+                if (skeleton.SafeGetBoneChildCount(bone) > 0)
                 {
-                    restAxis = skeleton.GetBoneEntitialRestFrame(skeleton.GetBoneChildAtIndex(bone, 0)).origin - restA;
+                    restAxis = skeleton.SafeGetBoneEntitialRestFrame(skeleton.SafeGetBoneChildAtIndex(bone, 0)).origin - restA;
                     if (restAxis.Length > 1e-4f) restAxis.Normalize(); else restAxis = Vec3.Zero;
                 }
                 int fitted = 0;
@@ -292,7 +292,7 @@ namespace BannerlordVR.VR.Physics
                 if (!_logged)
                 {
                     _logged = true;
-                    PhysicsLog.Info("WOUND first wound on agent " + agent.Index + " bone " + skeleton.GetBoneName(bone) + (cut ? " (cut)" : " (stab)") +
+                    PhysicsLog.Info("WOUND first wound on agent " + agent.Index + " bone " + skeleton.SafeGetBoneName(bone) + (cut ? " (cut)" : " (stab)") +
                         " surface=" + (vertices == null ? "capsule (vertices not read yet)" : fitted + "/" + (RimPoints + 1) + " points on the drawn mesh (" + vertices.Count + " vertices)") +
                         " at (" + contact.x.ToString("F2") + "," + contact.y.ToString("F2") + "," + contact.z.ToString("F2") + ")");
                 }
@@ -332,7 +332,7 @@ namespace BannerlordVR.VR.Physics
                     if (visuals == null || !visuals.IsValid()) continue;
                     Skeleton skeleton = visuals.GetSkeleton();
                     if (skeleton == null || w.Bone >= skeleton.GetBoneCount()) continue;
-                    MatrixFrame frame = visuals.GetGlobalFrame().TransformToParent(skeleton.GetBoneEntitialFrameWithIndex(w.Bone)).TransformToParent(w.Local);
+                    MatrixFrame frame = visuals.GetGlobalFrame().TransformToParent(skeleton.SafeGetBoneEntitialFrameWithIndex(w.Bone)).TransformToParent(w.Local);
                     w.Entity.SetGlobalFrame(in frame);
                 }
             }

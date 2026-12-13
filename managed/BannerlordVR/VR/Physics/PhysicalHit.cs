@@ -246,6 +246,14 @@ namespace BannerlordVR.VR.Physics
             try { victim.RegisterBlow(blow, in collision); }
             finally { DeliveringOwnBlow = false; }
             Perf.Mark("engine_blow");
+            // Vanilla's hit blood is spawned from Mission.MeleeHitCallback, which a
+            // blow registered straight on the agent never reaches: a weapon's
+            // blow sprays here, killing ones included (they return below), as
+            // BannerlordVR's own hits do. Quiet blows (bleeding, penetration
+            // depth) and NoBlood weapons do not.
+            if (!bloodLoss && usage != null && (usage.WeaponFlags & WeaponFlags.NoBlood) == 0 &&
+                mission != null && mission == Mission.Current && !mission.IsFinalized)
+                BloodFx.Burst(BloodFx.Kind.Enter, contact, direction);
             // A blow can synchronously remove its victim or end the mission.
             // Query the captured index before reading the native health again.
             if (mission == null || mission != Mission.Current || mission.IsFinalized ||

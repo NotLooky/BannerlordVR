@@ -106,7 +106,7 @@ namespace BannerlordVR.VR.Physics
                 {
                     int count = Math.Min(64, (int)skeleton.GetBoneCount());
                     byBone = new float[64];
-                    for (sbyte b = 0; b < count; b++) byBone[b] = Generic(skeleton.GetBoneName(b) ?? "");
+                    for (sbyte b = 0; b < count; b++) byBone[b] = Generic(skeleton.SafeGetBoneName(b) ?? "");
                 }
             }
             catch (Exception) { byBone = null; }

@@ -108,7 +108,7 @@ namespace BannerlordVR.VR.Physics
             return leftGround ? left.z - leftGap : rightGround ? right.z - rightGap : 0;
         }
         private static Vec3 Point(Skeleton skeleton, MatrixFrame frame, sbyte bone) =>
-            frame.TransformToParent(skeleton.GetBoneEntitialFrameWithIndex(bone)).origin;
+            frame.TransformToParent(skeleton.SafeGetBoneEntitialFrameWithIndex(bone)).origin;
         private static bool Ground(Scene scene, Vec3 foot, out float gap)
         {
             gap = float.NaN;

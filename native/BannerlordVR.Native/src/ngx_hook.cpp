@@ -12,6 +12,7 @@
 #include <d3dcompiler.h>
 #include <MinHook.h>
 #include <algorithm>
+#include <utility>
 #include <atomic>
 #include <cmath>
 #include <windows.h>
@@ -500,6 +501,7 @@ NVSDK_NGX_Result __cdecl EvaluateFeature_hook(ID3D11DeviceContext* ctx,
                                               const NVSDK_NGX_Parameter* params,
                                               void* callback)
 {
+    bvr::stereo_flip_flush(ctx);    /* TEST 1330: NGX saves and restores the context's state */
     g_evalCount.fetch_add(1, std::memory_order_relaxed);
 
     /* ONCE PER CONFIGURATION, NOT ONCE PER PROCESS.
@@ -680,6 +682,10 @@ NVSDK_NGX_Result __cdecl EvaluateFeature_hook(ID3D11DeviceContext* ctx,
     if (useFeature == nullptr)
         useFeature = pick_feature(feature);
 
+    /* TEST 1250: DLSS reads the second eye's inputs; nothing of theirs may still
+       be waiting in a batch. */
+    bvr::stereo_group_flush_ngx();
+
     /* In a frame-map capture, DLSS's whole input set goes into the op stream at
        the point it is consumed. NGX's Get hands back its own pointers, not
        AddRef'd ones, so nothing here is released. */
@@ -730,7 +736,17 @@ NVSDK_NGX_Result __cdecl EvaluateFeature_hook(ID3D11DeviceContext* ctx,
             const_cast<NVSDK_NGX_Parameter*>(params)->Get("Reset", &gameReset);
             const_cast<NVSDK_NGX_Parameter*>(params)->Set("Reset", 1);
         }
-        r = evaluate_sized(ctx, useFeature, params, callback, 0);
+        {
+            /* TEST 1531: as eye 1's evaluation - whatever NGX itself draws or binds on
+               the context is not the engine's frame. Tracked, it was recorded into a
+               batch and replayed x3 after NGX had returned: both RTX 5080 crashes of
+               2026-11-21 fault in the driver at the first replay after DLSS, a
+               1-draw batch flushed for 'targets'. The shadow still follows NGX's
+               state calls (its detours ignore nothing). */
+            bvr::StereoIgnore ignore;
+            r = evaluate_sized(ctx, useFeature, params, callback, 0);
+        }
+        bvr::stereo_note_rt_change();   /* NGX may have bound targets of its own */
         dlss_dump_output(ctx, params, useFeature);
         if (resetGame)
             const_cast<NVSDK_NGX_Parameter*>(params)->Set("Reset", gameReset);
@@ -1531,6 +1547,48 @@ void stereo_twin_release(const char* why)
     g_stereoTwin = nullptr;
     g_stereoTwinW = g_stereoTwinH = 0;
     g_stereoPairedWith = nullptr;
+}
+
+/* TEST 1263: views 2..N (the focus views) have DLSS features of their own. The
+   globals above are view 1's; another view's are parked here and swapped in for
+   the length of its evaluation or release, so every path above serves any view. */
+struct StereoFeat
+{
+    NVSDK_NGX_Handle*       twin = nullptr;
+    unsigned                w = 0, h = 0, preset = 0;
+    const NVSDK_NGX_Handle* paired = nullptr;
+    const NVSDK_NGX_Handle* failedFor = nullptr;
+    uint64_t                retryAt = 0;
+    bool                    reset = true;
+};
+StereoFeat g_viewFeat[bvr::kStereoMaxViews + 1];
+
+void feat_swap(int v)
+{
+    if (v < 2 || v > bvr::kStereoMaxViews)
+        return;
+    StereoFeat& f = g_viewFeat[v];
+    std::swap(f.twin, g_stereoTwin);
+    std::swap(f.w, g_stereoTwinW);
+    std::swap(f.h, g_stereoTwinH);
+    std::swap(f.preset, g_stereoTwinPreset);
+    std::swap(f.paired, g_stereoPairedWith);
+    std::swap(f.failedFor, g_stereoFailedFor);
+    std::swap(f.retryAt, g_stereoRetryAt);
+    std::swap(f.reset, g_stereoReset);
+}
+
+void stereo_twin_release_all(const char* why)
+{
+    stereo_twin_release(why);
+    g_stereoReset = true;
+    for (int v = 2; v <= bvr::kStereoMaxViews; ++v)
+    {
+        feat_swap(v);
+        stereo_twin_release(why);
+        g_stereoReset = true;
+        feat_swap(v);
+    }
 }
 
 void stereo_missed(const char* why)
@@ -2402,8 +2460,7 @@ void stereo_second_eye(ID3D11DeviceContext* ctx, const NVSDK_NGX_Handle* feature
 {
     if (!bvr::stereo_active() || !stereo_ngx_enabled())
     {
-        if (g_stereoTwin != nullptr)
-            stereo_twin_release("native stereo is off");
+        stereo_twin_release_all("native stereo is off");
         fov_release("native stereo is off");
         g_stereoReset = true;
         g_stereoLastLog = 0;
@@ -2418,11 +2475,55 @@ void stereo_second_eye(ID3D11DeviceContext* ctx, const NVSDK_NGX_Handle* feature
     if (output == nullptr)
         return;
 
+    /* TEST 1370: view 0's depth and render size, for the other eye's warp */
+    {
+        ID3D11Resource* depth = nullptr;
+        p->Get("Depth", &depth);
+        unsigned int w = 0, h = 0;
+        p->Get("DLSS.Render.Subrect.Dimensions.Width", &w);
+        p->Get("DLSS.Render.Subrect.Dimensions.Height", &h);
+        ID3D11Texture2D* t = nullptr;
+        if (depth != nullptr &&
+            SUCCEEDED(depth->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&t))) && t)
+        {
+            D3D11_TEXTURE2D_DESC d = {};
+            t->GetDesc(&d);
+            if (w == 0 || w > d.Width) w = d.Width;
+            if (h == 0 || h > d.Height) h = d.Height;
+            t->Release();
+            bvr::quad_warp_note_depth(depth, w, h);
+        }
+    }
+
     bool produced = false;
     if (!NGX_SUCCEED(first))
         stereo_missed("the engine's own evaluation failed");
     else
-        produced = stereo_evaluate_eye1(ctx, feature, p, callback, output);
+    {
+        /* TEST 1360: the probe's 3-render windows keep view 1's last output.
+           TEST 1372: and its history is reset when it is next used - after 3 pass
+           is turned off it resumed on a history seconds old (smeared characters). */
+        if (bvr::quad_probe_skip_view1())
+        {
+            produced = true;
+            g_stereoReset = true;
+        }
+        else
+            produced = stereo_evaluate_eye1(ctx, feature, p, callback, output);
+
+        /* TEST 1263: each focus view resolves its own image, with a feature and a
+           history of its own - same jitter, same motion-vector scale. */
+        for (int v = 2; v <= bvr::stereo_views(); ++v)
+        {
+            float kx, ky, ox, oy;
+            if (!bvr::stereo_view_zoom(v, &kx, &ky, &ox, &oy))
+                continue;
+            bvr::StereoViewScope vs(v);
+            feat_swap(v);
+            stereo_evaluate_eye1(ctx, feature, p, callback, output);
+            feat_swap(v);
+        }
+    }
 
     /* Whatever happened, eye 1 must never read a STALE eye-1 output: without a
        fresh one it reads the shared original, which is this frame's eye 0. */
@@ -2809,8 +2910,15 @@ NVSDK_NGX_Result __cdecl ReleaseFeature_hook(NVSDK_NGX_Handle* handle)
 {
     /* Native stereo's eye-1 feature goes with the game feature it was paired with,
        and so do the foveated ones (TEST 430). */
-    if (handle != nullptr && handle == g_stereoPairedWith)
-        stereo_twin_release("the game released its DLSS feature");
+    for (int v = 1; v <= bvr::kStereoMaxViews; ++v)    /* TEST 1263: every view's */
+    {
+        feat_swap(v);
+        if (handle != nullptr && handle == g_stereoPairedWith)
+            stereo_twin_release("the game released its DLSS feature");
+        if (handle != nullptr && handle == g_stereoFailedFor)
+            g_stereoFailedFor = nullptr;
+        feat_swap(v);
+    }
     if (handle != nullptr && handle == g_fovPairedWith)
         fov_release("the game released its DLSS feature");
     if (handle != nullptr && handle == g_fovFailedFor)
@@ -2850,6 +2958,7 @@ const NVSDK_NGX_Handle* pick_feature(const NVSDK_NGX_Handle* incoming)
 } /* namespace */
 
 void ngx_set_cheeky_running() { g_cheekyRunning.store(true); }
+bool ngx_cheeky_running() { return g_cheekyRunning.load(std::memory_order_relaxed); }   /* TEST 1502 */
 
 void ngx_set_preset(int preset) { g_presetChoice.store(preset, std::memory_order_relaxed); }
 
@@ -3218,4 +3327,117 @@ void ngx_dump_final(ID3D11DeviceContext* ctx, ID3D11Texture2D* tex, int stage)
     }
     st->Release();
     dev->Release();
+}
+
+/* MAP TERRAIN RESET AFTER AN EYE SIZE CHANGE (2026-11-25).
+ *
+   The campaign map's ground is the engine's adaptive terrain: a GPU tree of
+   triangle keys refined two levels a frame toward a target set by lod_factor,
+   which is 1/(view output width +0x8588). A merge is written by child 0 only
+   (adaptive_terrain_common.rsh update_subd_buffer): child 1 drops out and relies on
+   it. When child 0 is itself split, it first climbs one level, and if the target
+   rises again before it reaches the parent, child 1's area has NO key - and only
+   existing keys can split, so the hole is permanent ("holes until reload", both
+   eyes, bigger at lower resolution = a coarser tree). An eye rebuild (resolution
+   scale, quad views on/off) swings the width exactly like that.
+   The engine re-seeds the tree only once, when the terrain is made (+0x325480 sets
+   +0x7C); the uniform fill (+0x328130, rcx = the terrain, rdx = the view) copies
+   +0x7C into the view's init flag and clears it. So: per view, once its width has
+   changed and then held for kSettle calls, +0x7C is set once - the engine's own
+   map-load reset. Only the subdivision restarts (two root triangles refined again
+   over a few frames); heightmap, textures and the scene are untouched, so its cost
+   does not grow with the map. map_terrain_reset = 0 turns it off. */
+namespace
+{
+typedef uintptr_t(__fastcall* PFN_TerrainUniforms)(uint8_t*, uint8_t*, uintptr_t, uintptr_t, uintptr_t);
+PFN_TerrainUniforms g_realTerrainUniforms = nullptr;
+
+struct TerrainViewSeen { const uint8_t* view; int width; int calm; bool pending; };
+TerrainViewSeen g_terrViews[8] = {};
+std::mutex      g_terrLock;
+constexpr int   kSettle = 30;
+
+uintptr_t __fastcall terrain_uniforms_hook(uint8_t* terrain, uint8_t* view, uintptr_t a3, uintptr_t a4,
+                                           uintptr_t a5)
+{
+    if (terrain != nullptr && view != nullptr)
+    {
+        const int width = *reinterpret_cast<const int*>(view + 0x8588);
+        bool reset = false;
+        {
+            std::lock_guard<std::mutex> guard(g_terrLock);
+            TerrainViewSeen* s = nullptr;
+            for (TerrainViewSeen& t : g_terrViews)
+                if (t.view == view) { s = &t; break; }
+            if (s == nullptr)
+            {
+                /* First sight: the tree is the engine's fresh one. The oldest slot goes. */
+                for (TerrainViewSeen& t : g_terrViews)
+                    if (t.view == nullptr) { s = &t; break; }
+                if (s == nullptr)
+                    s = &g_terrViews[0];
+                *s = { view, width, 0, false };
+            }
+            else if (s->width != width)
+            {
+                s->width = width;
+                s->calm = 0;
+                s->pending = true;
+            }
+            else if (s->pending && ++s->calm >= kSettle)
+            {
+                s->pending = false;
+                reset = true;
+            }
+        }
+        if (reset)
+        {
+            terrain[0x7C] = 1;
+            BVR_INFO("Map terrain: the view's width settled at %d px after a change - the terrain "
+                     "subdivision is re-seeded (the engine's map-load reset), so no lost triangles stay "
+                     "as holes.", width);
+        }
+    }
+    return g_realTerrainUniforms(terrain, view, a3, a4, a5);
+}
+} // namespace
+
+void terrain_reset_install()
+{
+    static bool tried = false;
+    if (tried)
+        return;
+    tried = true;
+    if (!config_bool("map_terrain_reset", true))
+        return;
+    /* +0x328130's head: mov [rsp+20h],rbx / push rbp rsi rdi r12-r15 / lea rbp,[rsp-360h] /
+       sub rsp,460h / movaps [rsp+450h],xmm6 / mov rax,[cookie] / xor rax,rsp /
+       mov [rbp+348h],rax / mov rsi,[rbp+3C0h] / mov rbx,rdx / mov rdi,rcx /
+       mov [rsp+20h],r9b / lea rdx,[rsp+24h] / mov r13,r8 / lea rcx,[rsi+100h] / call. */
+    static const int kSig[] = {
+        0x48,0x89,0x5C,0x24,0x20,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,0x48,0x8D,
+        0xAC,0x24,0xA0,0xFC,0xFF,0xFF,0x48,0x81,0xEC,0x60,0x04,0x00,0x00,0x0F,0x29,0xB4,0x24,0x50,
+        0x04,0x00,0x00,0x48,0x8B,0x05,-1,-1,-1,-1,0x48,0x33,0xC4,0x48,0x89,0x85,0x48,0x03,0x00,0x00,
+        0x48,0x8B,0xB5,0xC0,0x03,0x00,0x00,0x48,0x8B,0xDA,0x48,0x8B,0xF9,0x44,0x88,0x4C,0x24,0x20,
+        0x48,0x8D,0x54,0x24,0x24,0x4D,0x8B,0xE8,0x48,0x8D,0x8E,0x00,0x01,0x00,0x00,0xE8 };
+    int matches = 0;
+    const uint8_t* base = nullptr;
+    const uint8_t* found = find_native_code(kSig, sizeof(kSig) / sizeof(kSig[0]), &matches, &base);
+    if (found == nullptr)
+    {
+        BVR_WARN("Map terrain: the engine's terrain uniform fill was found %d time(s), not once "
+                 "(another game build?). A resolution change may leave holes in the map ground.",
+                 matches);
+        return;
+    }
+    if (MH_CreateHook(const_cast<uint8_t*>(found), reinterpret_cast<LPVOID>(&terrain_uniforms_hook),
+                      reinterpret_cast<LPVOID*>(&g_realTerrainUniforms)) != MH_OK ||
+        MH_EnableHook(const_cast<uint8_t*>(found)) != MH_OK)
+    {
+        BVR_WARN("Map terrain: MinHook refused the engine's terrain uniform fill.");
+        return;
+    }
+    BVR_INFO("Map terrain: the engine's terrain uniform fill (TaleWorlds.Native.dll+0x%llX) is "
+             "watched; a view whose width changes gets its terrain re-seeded once it settles.",
+             static_cast<unsigned long long>(found - base));
 }

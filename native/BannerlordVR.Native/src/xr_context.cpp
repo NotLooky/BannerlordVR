@@ -4,6 +4,7 @@
 #include "d3d_hooks.h"
 #include "stereo_dup.h"
 #include "vr_sharpen.h"
+#include "quad_compose.h"
 #include "perf_options.h"
 #include "vp_patch.h"
 #include "vr_overlay.h"
@@ -36,6 +37,9 @@
 
 namespace bvr {
 namespace {
+
+/* Runtime recentres (Meta / SteamVR button): the app space moved under us. */
+std::atomic<int32_t> g_refSpaceChanges{0};
 
 constexpr uint32_t kEyeCount = 2;
 constexpr XrViewConfigurationType kViewConfig = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
@@ -573,6 +577,11 @@ struct XrState
     bool  wristReady = false;
     bool  wristAttempted = false;
     float wristFade[2] = {};
+    /* TEST 1303: an eye's world-label quad that went INTO its eye image this
+       frame (TEST 635) instead of up as a layer - the window's copy of the eye
+       has no labels, so it draws them from this. */
+    XrCompositionLayerQuad monBaked[2] = {};
+    bool monBakedValid[2] = {};
     std::mutex wristLock;
     BvrWristRegions wristRegions{};
 
@@ -677,6 +686,13 @@ struct XrState
        the game opens on the main menu, which is exactly what the flat screen is
        for, and a mission has to announce itself before the stereo path runs. */
     std::atomic<bool> missionActive{ false };
+
+    /* VR switched off from the VR Settings window. The world still renders
+       into eye texture 0 (a bound scene view cannot be handed back to the
+       window), but from the GAME's own camera at the window's aspect - so the
+       window and the headset screen both show that texture stretched to the
+       window, with the interface flat on top. */
+    std::atomic<bool> flatGame{ false };
 
     uint64_t frameCount = 0;
     bool loggedFirstFrame = false;
@@ -848,6 +864,9 @@ bool g_depthExtAvailable = false;
 /* TEST 428: XR_EXT_eye_gaze_interaction offered, and enabled on the instance. */
 bool g_gazeExtAvailable = false;
 bool g_gazeExtEnabled = false;
+/* The Steam Frame controller profile (input: its D-pad and button icons). */
+bool g_frameExtAvailable = false;
+bool g_timeExtAvailable = false;
 
 /* True once the extension is actually ENABLED on the instance, which is a
    different question from the runtime offering it: the config can decline it,
@@ -918,6 +937,10 @@ bool has_d3d11_extension()
 
         if (std::strcmp(p.extensionName, XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME) == 0)
             g_gazeExtAvailable = true;
+        if (std::strcmp(p.extensionName, "XR_VALVE_frame_controller_interaction") == 0)
+            g_frameExtAvailable = true;
+        if (std::strcmp(p.extensionName, XR_KHR_WIN32_CONVERT_PERFORMANCE_COUNTER_TIME_EXTENSION_NAME) == 0)
+            g_timeExtAvailable = true;
     }
 
     if (haveD3D11)
@@ -1535,7 +1558,7 @@ bool create_session(ID3D11Device* device)
     /* Actions must be attached before the first sync and cannot be attached
        twice, so this is the one place it can happen. A failure here leaves
        input inactive and everything else exactly as it was. */
-    input_create(g_xr.instance, g_xr.session, g_gazeExtEnabled);
+    input_create(g_xr.instance, g_xr.session, g_gazeExtEnabled, g_timeExtAvailable, g_frameExtAvailable);
     return true;
 }
 
@@ -1639,6 +1662,7 @@ void poll_events()
             break;
 
         case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING:
+            g_refSpaceChanges.fetch_add(1, std::memory_order_relaxed);
             BVR_INFO("Reference space changed (recentre).");
             break;
 
@@ -2448,6 +2472,51 @@ void apply_render_scale(float scale)
                    g_xr.viewConfigs[0].recommendedImageRectHeight / 1.0e6);
 }
 
+/* QUAD VIEWS (TEST 1264): quad_views = 2 renders every view at HALF the eye
+   size - the engine's eye texture, so DLSS too - while the swapchains stay at the
+   eye size; staging stretches the eyes up and the focus boxes go on top at 1:1. */
+bool quad_half()
+{
+    return bvr::stereo_quad_mode() >= 2;   /* TEST 1284: live, changed only in a rescale */
+}
+
+/* TEST 1284: the panel's quad views on/off (-1 none), taken by the next rescale
+   with the outer resolution - the eye targets are re-made at the new size. */
+std::atomic<int> g_quadOnWant{ -1 };
+
+/* TEST 1265: the fraction of the eye size every view renders at (the VR menu's
+   preset: Quality 0.7, Balanced 0.6, Performance 0.5). */
+float clamp_quad_scale(float v) { return v < 0.4f ? 0.4f : (v > 0.9f ? 0.9f : v); }
+
+/* TEST 1266: the panel's outer resolution waits here for the next rescale
+   (rescale_let_go), so the size managed reads always matches the built targets. */
+std::atomic<float> g_quadScaleWant{ 0.0f };
+std::atomic<float> g_quadScaleNow{ 0.0f };
+
+float quad_scale()
+{
+    float f = g_quadScaleNow.load(std::memory_order_relaxed);
+    if (f <= 0.0f)
+    {
+        f = clamp_quad_scale(config_float("quad_scale", 0.5f));
+        g_quadScaleNow.store(f, std::memory_order_relaxed);
+    }
+    return f;
+}
+
+void quad_scale_take()
+{
+    const int on = g_quadOnWant.exchange(-1, std::memory_order_relaxed);
+    if (on >= 0)
+        bvr::stereo_set_quad_mode(on ? 2 : 0);   /* TEST 1284 */
+    const float want = g_quadScaleWant.exchange(0.0f, std::memory_order_relaxed);
+    if (want > 0.0f && quad_half() && want != quad_scale())
+    {
+        g_quadScaleNow.store(want, std::memory_order_relaxed);
+        BVR_INFO("Quad views (TEST 1266): outer resolution now %.2f of the eye.", want);
+    }
+}
+
 /* BVR_COPY=0 keeps the SceneViews rendering but stops us touching the engine's
    context at all, so the headset falls back to the flat colours. That single
    switch separates "the eye copy is unsafe" from "two extra scene renders are
@@ -3149,7 +3218,7 @@ XrVector3f rotate_by(const XrQuaternionf& q, const XrVector3f& v);
    rather than the backbuffer - see the note at its CopyResource. */
 bool ensure_ui_overlay(ID3D11Device* device, ID3D11Texture2D* backbuffer);
 bool build_mirror_image(ID3D11DeviceContext* context, ID3D11Texture2D* backbuffer,
-                        bool preferLiveEye);
+                        bool preferLiveEye, bool forMonitor);
 
 /* The backbuffer is the SOURCE, so its format decides ours: CopyResource will
    not cross typeless families any more here than it will for depth. */
@@ -3798,7 +3867,7 @@ bool flat_screen_submit(ID3D11DeviceContext* context, IDXGISwapChain* swapChain,
         static const bool liveWorld = config_bool("flat_screen_live_world", false);
         if (g_xr.inMission.load(std::memory_order_acquire) &&
             ensure_ui_overlay(engine_device(), backbuffer) &&
-            build_mirror_image(context, backbuffer, /* preferLiveEye */ liveWorld))
+            build_mirror_image(context, backbuffer, /* preferLiveEye */ liveWorld, false))
         {
             source = g_xr.uiMirror;
         }
@@ -4568,6 +4637,8 @@ struct UiSplitView
     int32_t world[4], hud[4];
     float   worldUv[4], hudUv[4];
     float   hudWidthM;
+    float   hudDistanceM;   /* TEST 1156: 0 = the world panel's distance */
+    bool    hold;   /* TEST 1150: active 2 - the HUD holds like a pinned screen */
 };
 
 bool ui_split_now(UiSplitView* out)
@@ -4599,6 +4670,8 @@ bool ui_split_now(UiSplitView* out)
     toSource(0.0f, 0.0f, s.worldW, s.worldH, out->world, out->worldUv);
     toSource(s.hudX, 0.0f, s.hudW, s.hudH, out->hud, out->hudUv);
     out->hudWidthM = s.hudWidthM;
+    out->hudDistanceM = s.hudDistanceM;
+    out->hold = s.active == 2;
     return true;
 }
 }
@@ -4854,6 +4927,11 @@ uint32_t ui_overlay_submit_per_eye(ID3D11DeviceContext* context, IDXGISwapChain*
         haveLast = true;
         if (!(splitOn && g_xr.uiBaked[e]))
             out[count++] = last;
+        else
+        {
+            g_xr.monBaked[e] = last;
+            g_xr.monBakedValid[e] = true;
+        }
     }
 
     /* TEST 378: the two quads share a plane to within a frame of head motion;
@@ -4908,18 +4986,66 @@ uint32_t ui_overlay_submit_per_eye(ID3D11DeviceContext* context, IDXGISwapChain*
         XrPosef hudPose = now;
         if (followDeg > 0.0f)
         {
-            const XrQuaternionf& h = now.orientation;
+            /* TEST 1153: what the HUD glides toward - the head, or (hold mode) where
+               the head looked when it passed ui_recenter_angle. */
+            static XrQuaternionf recentreTo{ 0.0f, 0.0f, 0.0f, 1.0f };
+            static bool recentring = false;
+            /* TEST 1154: "only left and right, no up and down, never tilted" - on the
+               map (hold) the HUD keeps only the heading: no pitch, no roll. */
+            auto level = [](const XrQuaternionf& q) {
+                XrVector3f f = rotate_by(q, XrVector3f{ 0.0f, 0.0f, -1.0f });
+                if (f.x * f.x + f.z * f.z < 0.01f)   /* straight down/up at the table: the crown's heading */
+                    f = rotate_by(q, XrVector3f{ 0.0f, f.y < 0.0f ? 1.0f : -1.0f, 0.0f });
+                return uiq::yaw_facing(XrVector3f{ f.x, 0.0f, f.z }, XrVector3f{ 0.0f, 0.0f, 0.0f });
+            };
             if (!hudHave || gap > 0.25f)
-                hudQ = h;   /* the split just came (back) on: start where the head looks */
+            {
+                hudQ = split.hold ? level(now.orientation) : now.orientation;   /* the split just came (back) on: start where the head looks */
+                recentring = false;
+            }
             hudHave = true;
+            if (split.hold)
+                hudQ = level(hudQ);
+            const XrQuaternionf& h = split.hold && recentring ? recentreTo : now.orientation;
 
             float dot = hudQ.x * h.x + hudQ.y * h.y + hudQ.z * h.z + hudQ.w * h.w;
             const float sign = dot < 0.0f ? -1.0f : 1.0f;
             dot = std::min(1.0f, std::fabs(dot));
             const float angleDeg = 2.0f * std::acos(dot) * 57.29578f;
-            if (angleDeg > followDeg)
+
+            /* TEST 1150: on the campaign map (settlement menus live on this page since
+               TEST 1065) the HUD is a pinned screen: still in the room until the head's
+               heading is past ui_recenter_angle (turned_away, like every pinned screen,
+               TEST 740), then it glides all the way back in front.
+               TEST 1153: "it won't stop following my head until I stay still" - the
+               glide chased the LIVE head and ended only within 1 deg of it, so any
+               small motion kept it going. It now glides to the head as it was when the
+               limit was passed (recentreTo, frozen) and holds again on arrival; the
+               turn check is off during the glide. */
+            float keepDeg = followDeg;
+            if (split.hold)
             {
-                const float t = (1.0f - std::exp(-dt / followS)) * (angleDeg - followDeg) / angleDeg;
+                if (recentring && angleDeg < 1.0f)
+                    recentring = false;
+                if (!recentring)
+                {
+                    XrPosef pin = now;
+                    const XrVector3f f = rotate_by(hudQ, XrVector3f{ 0.0f, 0.0f, -1.0f });
+                    pin.position = { now.position.x + f.x, now.position.y + f.y, now.position.z + f.z };
+                    if (turned_away(now, pin))
+                    {
+                        recentring = true;
+                        recentreTo = level(now.orientation);
+                    }
+                }
+                keepDeg = recentring ? 0.0f : 360.0f;
+            }
+            else
+                recentring = false;
+
+            if (angleDeg > keepDeg)
+            {
+                const float t = (1.0f - std::exp(-dt / followS)) * (angleDeg - keepDeg) / angleDeg;
                 XrQuaternionf q{ hudQ.x + (sign * h.x - hudQ.x) * t, hudQ.y + (sign * h.y - hudQ.y) * t,
                                  hudQ.z + (sign * h.z - hudQ.z) * t, hudQ.w + (sign * h.w - hudQ.w) * t };
                 const float n = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
@@ -4929,7 +5055,8 @@ uint32_t ui_overlay_submit_per_eye(ID3D11DeviceContext* context, IDXGISwapChain*
             hudPose.orientation = hudQ;
         }
 
-        fill_ui_quad(&out[count], chains[fresh], hudPose, ui_overlay_distance(), split.hudWidthM,
+        fill_ui_quad(&out[count], chains[fresh], hudPose,
+                     split.hudDistanceM > 0.0f ? split.hudDistanceM : ui_overlay_distance(), split.hudWidthM,
                      XR_EYE_VISIBILITY_BOTH, split.hud);
 
         g_xr.pointUiValid = true;
@@ -5275,7 +5402,7 @@ uint32_t wrist_submit(ID3D11DeviceContext* context, IDXGISwapChain* swapChain,
            the panel never rolls with the wrist. It trails the hand by
            hand_ui_follow_s, restarting after a gap; an untracked hand leaves it
            where it was while it fades. */
-        const bool floats = mode == 2 || mode == 3 || mode == 5;
+        const bool floats = mode == 2 || mode == 3 || mode == 5 || mode == 6;
         if (floats)
         {
             XrVector3f& at = g_xr.wristFloatAt[h];
@@ -5304,8 +5431,14 @@ uint32_t wrist_submit(ID3D11DeviceContext* context, IDXGISwapChain* swapChain,
            at the palette's own scale so its text matches. */
         ID3D11Texture2D* const src = wrist_source(h);
         float maxScale = zoom * 2.0f;
-        float width = mode == 3 ? map_hand_ui_width() : mode == 5 ? 0.48f : battleWidth;
-        const float pixelAspect = mode == 5 ? 2.0f : 1.0f;
+        float width = mode == 3 || mode == 6 ? map_hand_ui_width() : mode == 5 ? 0.48f : battleWidth;
+        /* TEST 1560: mode 6 is the campaign palette as ONE framed region. The quad
+           takes the frame's shape (texels stretched across, the quad as much
+           taller), so the frame fills it edge to edge. */
+        float pixelAspect = mode == 5 ? 2.0f : 1.0f;
+        if (mode == 6 && n == 1 && rects[0][2] > 1.0f)
+            pixelAspect = clampf(static_cast<float>(kWristTexW) * rects[0][3] /
+                                 (static_cast<float>(kWristTexH) * rects[0][2]), 1.0f, 4.0f);
         bool tipPlaced = false;
         if (mode == 4)
         {
@@ -5425,68 +5558,332 @@ uint32_t wrist_submit(ID3D11DeviceContext* context, IDXGISwapChain* swapChain,
     return count;
 }
 
+/* Monitor View (TEST 1300): which eye the window shows, its shape, zoom and how
+   loosely it follows the head. Read from the cfg once, then set by the panels;
+   the in-headset panel's changes are handed to managed to save (poll). */
+struct MonitorView
+{
+    int   eye = 0;          /* 0 left, 1 right */
+    int   aspect = 0;       /* 0 16:9, 1 square; -1 the window's own (flat screen) */
+    float zoom = 1.0f;      /* 1 = the eye's full width */
+    float smooth = 0.15f;   /* follow time constant, s; 0 = locked to the head */
+    int   screens = 1;      /* TEST 1304: menu screens as in VR (1) or flat (0) */
+};
+std::mutex  g_monLock;
+MonitorView g_mon;
+bool        g_monLoaded = false;
+bool        g_monPanelChanged = false;
+
+MonitorView monitor_clamped(MonitorView v)
+{
+    v.eye = v.eye == 1 ? 1 : 0;
+    v.aspect = v.aspect == 1 ? 1 : 0;
+    v.zoom = std::clamp(v.zoom, 1.0f, 2.5f);
+    v.smooth = 0.0f;   /* TEST 1301: hidden and off - the lagging edges smeared ("edges bad") */
+    v.screens = v.screens != 0 ? 1 : 0;
+    return v;
+}
+
+MonitorView monitor_view()
+{
+    std::lock_guard<std::mutex> guard(g_monLock);
+    if (!g_monLoaded)
+    {
+        g_monLoaded = true;
+        MonitorView v;
+        v.eye = static_cast<int>(config_float("monitor_view_eye", 0.0f));
+        v.aspect = static_cast<int>(config_float("monitor_view_aspect", 0.0f));
+        v.zoom = config_float("monitor_view_zoom", 1.0f);
+        v.smooth = config_float("monitor_view_smooth", 0.15f);
+        v.screens = config_bool("monitor_view_screens", true) ? 1 : 0;
+        g_mon = monitor_clamped(v);
+    }
+    return g_mon;
+}
+
+/* TEST 1303: THE HEADSET'S QUADS, FOR THE WINDOW.
+ *
+ * "Show it like the VR": every quad layer this frame submits - the interface,
+ * the HUD that rides the head, pinned menus, the hand panels, the menu screen,
+ * the VR panel, the laser - is replayed by the window camera from the texture
+ * its swapchain was copied from, placed by xrLocateSpace exactly as the
+ * compositor places it. Collected at the end of the frame; the window reads it.
+ */
+constexpr int kMonQuads = 8;
+struct MonQuadIn
+{
+    XrPosef pose{};
+    float   w = 0.0f, h = 0.0f;
+    float   uv[4] = {};
+    bool    opaque = false;
+    ID3D11Texture2D* tex = nullptr;
+};
+MonQuadIn g_monQuads[kMonQuads];
+int       g_monQuadCount = 0;
+bool      g_monCollected = false;
+bool      g_monNoWorld = false;    /* a menu frame: the headset shows the screen on black */
+XrView    g_monLive[kEyeCount] = {};   /* that frame's head, for the window camera */
+
+/* The texture each of our swapchains is filled from (same size, a straight copy). */
+ID3D11Texture2D* monitor_texture_of(XrSwapchain sc, XrEyeVisibility vis)
+{
+    if (sc == XR_NULL_HANDLE)
+        return nullptr;
+    if (sc == g_xr.uiSwapchain || sc == g_xr.uiSwapchainR)
+    {
+        /* An eye's own world labels have its own copy; the shared image is laid
+           out for the left and right eye on alternate frames. */
+        const int e = vis == XR_EYE_VISIBILITY_LEFT ? 0 : vis == XR_EYE_VISIBILITY_RIGHT ? 1 : -1;
+        if (e >= 0 && g_xr.uiEyeImg[e] != nullptr)
+            return g_xr.uiEyeImg[e];
+        return g_xr.uiKeyed;
+    }
+    for (int i = 0; i < 2; ++i)
+    {
+        if (sc == g_xr.wristSwapchain[i])
+            return g_xr.wristTex[i];
+        if (sc == g_xr.laserSwapchain[i])
+            return g_xr.laserTex[i];
+    }
+    if (sc == g_xr.overlaySwapchain)
+        return bvr::overlay_texture();
+    if (sc == g_xr.flatSwapchain)
+        return g_xr.flatCopy;
+    return nullptr;
+}
+
+void monitor_collect(const XrCompositionLayerBaseHeader* const* layers, uint32_t count,
+                     const XrCompositionLayerQuad* below, XrTime time, bool noWorld,
+                     const XrView views[kEyeCount])
+{
+    g_monQuadCount = 0;
+    g_monCollected = true;
+    g_monNoWorld = noWorld;
+    g_monLive[0] = views[0];
+    g_monLive[1] = views[1];
+    const uint32_t e = static_cast<uint32_t>(monitor_view().eye);
+
+    auto add = [&](const XrCompositionLayerQuad& q) {
+        if (g_monQuadCount >= kMonQuads || !(q.size.width > 0.0f) || !(q.size.height > 0.0f))
+            return;
+        if ((q.eyeVisibility == XR_EYE_VISIBILITY_LEFT && e != 0) ||
+            (q.eyeVisibility == XR_EYE_VISIBILITY_RIGHT && e != 1))
+            return;
+        ID3D11Texture2D* tex = monitor_texture_of(q.subImage.swapchain, q.eyeVisibility);
+        if (tex == nullptr)
+            return;
+
+        MonQuadIn& m = g_monQuads[g_monQuadCount];
+        m.pose = q.pose;
+        if (q.space != g_xr.appSpace)
+        {
+            /* The HUD in view space, a hand panel in grip space: where the
+               compositor will put it, at the same instant. */
+            XrSpaceLocation loc{ XR_TYPE_SPACE_LOCATION };
+            constexpr XrSpaceLocationFlags kValid =
+                XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
+            if (XR_FAILED(xrLocateSpace(q.space, g_xr.appSpace, time, &loc)) ||
+                (loc.locationFlags & kValid) != kValid)
+                return;
+            m.pose = uiq::compose(loc.pose, q.pose);
+        }
+        D3D11_TEXTURE2D_DESC d = {};
+        tex->GetDesc(&d);
+        if (d.Width == 0 || d.Height == 0)
+            return;
+        m.uv[0] = static_cast<float>(q.subImage.imageRect.offset.x) / static_cast<float>(d.Width);
+        m.uv[1] = static_cast<float>(q.subImage.imageRect.offset.y) / static_cast<float>(d.Height);
+        m.uv[2] = static_cast<float>(q.subImage.imageRect.extent.width) / static_cast<float>(d.Width);
+        m.uv[3] = static_cast<float>(q.subImage.imageRect.extent.height) / static_cast<float>(d.Height);
+        m.w = q.size.width;
+        m.h = q.size.height;
+        m.opaque = (q.layerFlags & XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT) == 0;
+        m.tex = tex;
+        ++g_monQuadCount;
+    };
+
+    /* Bottom to top, as the compositor stacks them: what went into the eye
+       images first (the baked labels, the menu screen drawn into the eyes),
+       then the layers in order. */
+    if (!noWorld && g_xr.monBakedValid[e])
+        add(g_xr.monBaked[e]);
+    g_xr.monBakedValid[0] = g_xr.monBakedValid[1] = false;
+    if (below != nullptr)
+        add(*below);
+    for (uint32_t i = 0; i < count; ++i)
+        if (layers[i] != nullptr && layers[i]->type == XR_TYPE_COMPOSITION_LAYER_QUAD)
+            add(*reinterpret_cast<const XrCompositionLayerQuad*>(layers[i]));
+}
+
 /* Builds "the world with the interface on top" into g_xr.uiMirror, at the game
- * window's size. At most once per frame - the key pass is shared, and the
- * compose is cheap enough that a second caller in the same frame simply gets
- * the same picture rebuilt from the same inputs.
+ * window's size.
  *
- * TWO CALLERS, AND THE SECOND ONE IS WHY THIS IS A FUNCTION
- *
- * The window wants it, obviously. So does the FLAT SCREEN, and that took a bug
- * to notice: a conversation is treated as something to read, so it replaces the
- * view with the flat screen, and the flat screen shows the game's own image -
- * which during a mission is the interface on black, because the world went to
- * the eye target and the backbuffer was cleared so the key would work. Correct
- * on both counts and useless together: the player got a dialogue floating on
- * nothing.
- *
- * The composed image is what the flat screen actually wanted all along - the
- * scene behind the interface, at the panel's own resolution.
+ * TWO CALLERS. The window (forMonitor) gets the Monitor View: the eye, shape,
+ * zoom and smoothing the player picked, the world labels where the headset
+ * shows them, and the HUD page flat on top. The FLAT SCREEN behind a read-menu
+ * in a battle gets the left eye at the window's own shape, held still, with the
+ * whole interface on top - the scene behind the menu, at the panel's own
+ * resolution.
  */
 bool build_mirror_image(ID3D11DeviceContext* context, ID3D11Texture2D* backbuffer,
-                        bool preferLiveEye)
+                        bool preferLiveEye, bool forMonitor)
 {
     if (!g_xr.uiReady || g_xr.uiMirror == nullptr)
         return false;
 
+    MonitorView mv;
+    if (forMonitor)
+        mv = monitor_view();
+    else
+    {
+        mv.aspect = -1;
+        mv.smooth = 0.0f;
+    }
+    const uint32_t e = static_cast<uint32_t>(mv.eye);
+
     /* WHICH EYE IMAGE, AND IT DEPENDS ON WHO IS ASKING.
      *
-     * The window mirror wants afrResult: that is the held copy the headset is
-     * actually being shown, so the two agree.
+     * The window wants afrResult: the held copy the headset is actually being
+     * shown, so the two agree, and afrPose/afrFov say how it was rendered.
      *
-     * The flat screen cannot use it. It only runs on frames the stereo path is
-     * skipped, and skipping the stereo path skips the capture that fills
-     * afrResult - so it holds whatever was last captured before the menu
-     * opened. During a conversation that is a frozen picture of wherever the
-     * player was standing when the dialogue began.
-     *
-     * The engine's own eye target is still being drawn into every frame, though
-     * - the retarget and the camera are untouched by any of this - so that is
-     * the live one, and it is what the flat screen should show. */
+     * The flat screen may ask for the live one (flat_screen_live_world): it runs
+     * on frames the stereo path is skipped, and skipping it skips the capture
+     * that fills afrResult. */
+    /* TEST 1303: a menu frame shows no world in the headset - only the screen,
+       from the live head. */
+    const bool flatGame = g_xr.flatGame.load(std::memory_order_acquire);
+    const bool noWorld = !flatGame && forMonitor && g_monCollected && g_monNoWorld;
+
     ID3D11Texture2D* eye = nullptr;
-
-    if (preferLiveEye)
-        eye = eye_texture(0);
-
-    if (eye == nullptr && g_xr.afrHasResult[0])
-        eye = g_xr.afrResult[0];
-
+    if (flatGame)
+        eye = eye_texture(0);   /* live: the stereo path (and its capture) is off */
+    if (noWorld)
+        eye = g_xr.uiKeyed;   /* bound, never read */
+    if (eye == nullptr && preferLiveEye)
+        eye = eye_texture(e);
+    if (eye == nullptr && g_xr.afrHasResult[e])
+        eye = g_xr.afrResult[e];
     /* TEST 533: no held frame (native stereo keeps none) - the live one. */
     if (eye == nullptr)
-        eye = eye_texture(0);
-
+        eye = eye_texture(e);
     if (eye == nullptr)
         return false;
+
+    XrPosef pose = noWorld ? g_monLive[e].pose : g_xr.afrPose[e];
+    const XrFovf fov = noWorld ? g_monLive[e].fov : submitted_fov(g_xr.afrFov[e]);
+    float eyeTan[4] = { std::tan(fov.angleLeft), std::tan(fov.angleRight),
+                        std::tan(fov.angleUp), std::tan(fov.angleDown) };
+    if (flatGame)
+    {
+        /* Head-free: identity pose, and tangents set from the window below. */
+        pose = XrPosef{ { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f } };
+        eyeTan[0] = -1.0f; eyeTan[1] = 1.0f; eyeTan[2] = 1.0f; eyeTan[3] = -1.0f;
+    }
+    if (!(eyeTan[1] > eyeTan[0]) || !(eyeTan[2] > eyeTan[3]) ||
+        uiq::qdot(pose.orientation, pose.orientation) < 0.5f)
+        return false;   /* nothing captured yet */
 
     /* The interface, lifted off the frame it was drawn over. Shared with the
        headset overlay when a menu frame has already done it. */
     if (!key_ui_once(context, backbuffer))
         return false;
 
+    D3D11_TEXTURE2D_DESC md = {};
+    g_xr.uiMirror->GetDesc(&md);
+    const float W = static_cast<float>(md.Width);
+    const float H = static_cast<float>(md.Height);
+    if (W < 1.0f || H < 1.0f)
+        return false;
+
+    MonitorViewParams p = {};
+    if (flatGame)
+    {
+        /* The game drew its window-aspect frustum squashed into the eye texture;
+           tangents in the window's own proportion map the whole texture onto the
+           whole window, which un-squashes it exactly. */
+        eyeTan[0] = -W / H; eyeTan[1] = W / H;
+        mv.aspect = -1;
+        mv.zoom = 1.0f;
+    }
+    const float aspect = mv.aspect == 1 ? 1.0f : mv.aspect == 0 ? 16.0f / 9.0f : W / H;
+    uiq::monitor_frame(eyeTan, W, H, aspect, mv.zoom, p.tan, p.rect);
+    if (!noWorld)
+        std::memcpy(p.eyeTan, eyeTan, sizeof(eyeTan));   /* all 0: no world */
+
+    /* The window camera: the head, followed loosely, never more than 15 degrees
+       behind. Only the window's own call moves it. */
+    XrQuaternionf cam = pose.orientation;
+    if (forMonitor)
+    {
+        static XrQuaternionf camQ{ 0.0f, 0.0f, 0.0f, 1.0f };
+        static bool have = false;
+        static uint32_t haveEye = 0;
+        static auto last = std::chrono::steady_clock::now();
+        const auto now = std::chrono::steady_clock::now();
+        const float dt = std::chrono::duration<float>(now - last).count();
+        last = now;
+        if (!have || haveEye != e || dt > 0.25f)
+            camQ = pose.orientation;   /* first frame, an eye switch, or back from a pause */
+        else
+            camQ = uiq::monitor_follow(camQ, pose.orientation, dt, mv.smooth, 15.0f);
+        have = true;
+        haveEye = e;
+        cam = camQ;
+    }
+
+    /* Window ray -> eye frame, as rows: its columns are the window camera's
+       axes seen from the eye. */
+    const XrQuaternionf rel = uiq::mul(uiq::conj(pose.orientation), cam);
+    const XrVector3f axes[3] = { { 1.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f } };
+    for (int c = 0; c < 3; ++c)
+    {
+        const XrVector3f col = uiq::rotate(rel, axes[c]);
+        p.m[0][c] = col.x;
+        p.m[1][c] = col.y;
+        p.m[2][c] = col.z;
+        const XrVector3f ax = uiq::rotate(cam, axes[c]);
+        p.ax[c][0] = ax.x;
+        p.ax[c][1] = ax.y;
+        p.ax[c][2] = ax.z;
+    }
+    p.eyePos[0] = pose.position.x;
+    p.eyePos[1] = pose.position.y;
+    p.eyePos[2] = pose.position.z;
+
+    /* THE INTERFACE. The window shows the headset's quads where they hang
+       (TEST 1303). The flat screen's own image is the whole interface, flat. */
+    ID3D11Texture2D* quads[kMonQuads] = {};
+    if (forMonitor)
+    {
+        const int n = g_monCollected ? g_monQuadCount : 0;
+        for (int i = 0; i < n; ++i)
+        {
+            const MonQuadIn& in = g_monQuads[i];
+            MonitorQuad& mq = p.quad[i];
+            const XrVector3f qr = uiq::rotate(in.pose.orientation, axes[0]);
+            const XrVector3f qu = uiq::rotate(in.pose.orientation, axes[1]);
+            const XrVector3f qn = uiq::rotate(in.pose.orientation, axes[2]);
+            mq.c[0] = in.pose.position.x; mq.c[1] = in.pose.position.y; mq.c[2] = in.pose.position.z;
+            mq.x[0] = qr.x / in.w; mq.x[1] = qr.y / in.w; mq.x[2] = qr.z / in.w;
+            mq.y[0] = qu.x / in.h; mq.y[1] = qu.y / in.h; mq.y[2] = qu.z / in.h;
+            mq.n[0] = qn.x; mq.n[1] = qn.y; mq.n[2] = qn.z;
+            mq.n[3] = in.opaque ? 2.0f : 1.0f;
+            std::memcpy(mq.uv, in.uv, sizeof(mq.uv));
+            quads[i] = in.tex;
+        }
+        g_monCollected = false;
+    }
+    else
+    {
+        p.uiDst[2] = W;
+        p.uiDst[3] = H;
+        p.uiUv[2] = p.uiUv[3] = 1.0f;
+    }
+
     /* Composed into our own texture rather than written straight into a
        swapchain image: those will not take a UAV any more than they will take
        an SRV. */
-    return ui_mirror_compose(engine_device(), context, eye, g_xr.uiKeyed, g_xr.uiMirror);
+    return ui_mirror_compose(engine_device(), context, eye, g_xr.uiKeyed, quads, g_xr.uiMirror, p);
 }
 
 /* 1 (default) rebuilds the game window from the headset's own image. 0 leaves
@@ -5520,8 +5917,16 @@ void mirror_to_monitor(ID3D11DeviceContext* context, IDXGISwapChain* swapChain)
     /* The eye the headset is actually being shown. Under AFR both eyes are held
        textures, and eye 0 is as good a choice as eye 1 - a monitor has no
        stereo to preserve. */
-    ID3D11Texture2D* eye = g_xr.afrResult[0];
-    if (eye == nullptr || !g_xr.afrHasResult[0])
+    /* TEST 1304: a menu frame as in VR (the screen on black), or - with VR
+       screens off - flat across the window over the held battle, as the flat
+       screen shows it. */
+    const MonitorView mv = monitor_view();
+    const uint32_t e = static_cast<uint32_t>(mv.eye);
+    const bool flatGame = g_xr.flatGame.load(std::memory_order_acquire);
+    const bool menuFrame = g_monCollected && g_monNoWorld;
+    const bool asVr = !flatGame && (!menuFrame || mv.screens != 0);
+    if (!flatGame && !(menuFrame && asVr) &&
+        (g_xr.afrResult[e] == nullptr || !g_xr.afrHasResult[e]))
         return;
 
     ID3D11Texture2D* backbuffer = nullptr;
@@ -5554,7 +5959,9 @@ void mirror_to_monitor(ID3D11DeviceContext* context, IDXGISwapChain* swapChain)
      * different buffer each time, and the clear has to know which one. */
     arm_backbuffer_clear(backbuffer);
 
-    if (!build_mirror_image(context, backbuffer, /* preferLiveEye */ false))
+    if (!asVr)
+        g_monCollected = false;   /* consumed: the flat image has no quads */
+    if (!build_mirror_image(context, backbuffer, /* preferLiveEye */ false, /* forMonitor */ asVr))
         return;
 
     context->CopyResource(backbuffer, g_xr.uiMirror);
@@ -5820,6 +6227,11 @@ bool ensure_afr_results(ID3D11Device* device, const D3D11_TEXTURE2D_DESC& modelD
 
     D3D11_TEXTURE2D_DESC desc = modelDesc;
     desc.Usage = D3D11_USAGE_DEFAULT;
+    if (quad_half() && g_xr.swapchains[0].width != 0)
+    {
+        desc.Width = g_xr.swapchains[0].width;      /* TEST 1264: the headset's size */
+        desc.Height = g_xr.swapchains[0].height;
+    }
 
     /* RENDER_TARGET as well as SHADER_RESOURCE.
      *
@@ -6071,7 +6483,10 @@ void afr_capture(ID3D11DeviceContext* context, ID3D11Texture2D* source,
      *
        Falls straight through to the ordinary copy when the duplicate is not
        ready, so a failure here is the behaviour this arrived with. */
-    context->CopyResource(g_xr.afrStage[eye], source);
+    if (quad_half())
+        bvr::quad_stretch(engine_device(), context, source, g_xr.afrStage[eye]);   /* TEST 1264 */
+    else
+        context->CopyResource(g_xr.afrStage[eye], source);
 
     /* THE OTHER EYE, FROM THE DUPLICATED DRAWS, IN THE SAME ENGINE FRAME.
      *
@@ -6115,6 +6530,12 @@ void afr_capture(ID3D11DeviceContext* context, ID3D11Texture2D* source,
        Checked after the draw-duplication path above so the two can never both
        claim the stage, and skipped silently until the first frame has reached
        the composite. */
+    /* TEST 1370: three renders - the other eye's outer was not rendered this
+       frame; it is the engine eye's image, warped with its depth. */
+    if (!g_xr.secondEyeStaged && bvr::stereo_active() && g_xr.afrStage[other] != nullptr && quad_half() &&
+        bvr::quad_warp(engine_device(), context, source, g_xr.afrStage[other]))
+        g_xr.secondEyeStaged = true;
+
     if (!g_xr.secondEyeStaged && bvr::stereo_active() && g_xr.afrStage[other] != nullptr)
     {
         /* TEST 164 NEVER GOT HERE. This block sat INSIDE the braces of the
@@ -6128,7 +6549,10 @@ void afr_capture(ID3D11DeviceContext* context, ID3D11Texture2D* source,
         ID3D11Texture2D* eye1 = bvr::stereo_twin_texture(source);
         if (eye1 != nullptr)
         {
-            context->CopyResource(g_xr.afrStage[other], eye1);
+            if (quad_half())
+                bvr::quad_stretch(engine_device(), context, eye1, g_xr.afrStage[other]);   /* TEST 1264 */
+            else
+                context->CopyResource(g_xr.afrStage[other], eye1);
             eye1->Release();
             g_xr.secondEyeStaged = true;
 
@@ -6141,6 +6565,14 @@ void afr_capture(ID3D11DeviceContext* context, ID3D11Texture2D* source,
                          "duplicated pipeline, complete with lighting and post.");
             }
         }
+    }
+
+    /* QUAD VIEWS 2.2 (TEST 1263): each eye's focus view into its box - view 2 is
+       the engine's eye, view 3 the other. */
+    if (g_xr.secondEyeStaged && bvr::stereo_active() && bvr::stereo_quad_on())
+    {
+        bvr::quad_compose(engine_device(), context, source, g_xr.afrStage[eye], 2);
+        bvr::quad_compose(engine_device(), context, source, g_xr.afrStage[other], 3);
     }
 
     /* Once per capture, never per submitted frame - the copy above has just
@@ -7043,6 +7475,7 @@ void release_afr_results()
        impossible for every caller this function ever grows. */
     bvr::image_latch_release();
     bvr::vr_sharpen_release();
+    bvr::quad_compose_release();
 
     for (uint32_t eye = 0; eye < kEyeCount; ++eye)
     {
@@ -7130,8 +7563,7 @@ bool copy_from(ID3D11DeviceContext* context, EyeSwapchain& sc,
     {
         g_xr.copyChecked = true;
         g_xr.copyUsable =
-            srcDesc.Width == dstDesc.Width &&
-            srcDesc.Height == dstDesc.Height &&
+            ((srcDesc.Width == dstDesc.Width && srcDesc.Height == dstDesc.Height) || quad_half()) &&
             srcDesc.SampleDesc.Count == dstDesc.SampleDesc.Count &&
             same_format_family(srcDesc.Format, dstDesc.Format);
 
@@ -7156,7 +7588,10 @@ bool copy_from(ID3D11DeviceContext* context, EyeSwapchain& sc,
     if (!g_xr.copyUsable)
         return false;
 
-    context->CopyResource(dest, source);
+    if (srcDesc.Width != dstDesc.Width || srcDesc.Height != dstDesc.Height)
+        bvr::quad_stretch(engine_device(), context, source, dest);   /* TEST 1264 */
+    else
+        context->CopyResource(dest, source);
     return true;
 }
 
@@ -7883,6 +8318,7 @@ bool rescale_let_go(float scale)
     }
 
     apply_render_scale(scale);
+    quad_scale_take();   /* TEST 1266 */
 
     BVR_INFO("Rescale: let go of the old eye pair and sized the new one at %ux%u. "
              "The swapchains are UNTOUCHED until managed reports it has the textures, "
@@ -8044,6 +8480,7 @@ void render_frame(ID3D11DeviceContext* context, IDXGISwapChain* swapChain)
     /* Drawn before anything is acquired, so the panel texture is finished by the
        time the quad layer wants to copy it. Returns immediately when hidden. */
     bvr::overlay_render(engine_device(), context);
+    bvr::stereo_trail_step("VR panel draw (ImGui)");   /* TEST 1500 */
 
     XrCompositionLayerProjectionView projViews[kEyeCount] = {};
     /* Function scope, not loop scope: these are chained off projViews[].next and
@@ -8054,6 +8491,7 @@ void render_frame(ID3D11DeviceContext* context, IDXGISwapChain* swapChain)
     XrCompositionLayerQuad quadLayer{ XR_TYPE_COMPOSITION_LAYER_QUAD };
     XrCompositionLayerQuad flatLayer{ XR_TYPE_COMPOSITION_LAYER_QUAD };
     XrCompositionLayerProjection flatProj{ XR_TYPE_COMPOSITION_LAYER_PROJECTION };
+    bool flatProjected = false;   /* TEST 1303: the window still wants flatLayer */
     XrCompositionLayerProjectionView flatProjViews[kEyeCount] = {};
     XrCompositionLayerQuad uiLayer{ XR_TYPE_COMPOSITION_LAYER_QUAD };
     XrCompositionLayerQuad uiEyeLayers[kEyeCount + 1] = {};   /* + the split's HUD (TEST 590) */
@@ -8116,11 +8554,13 @@ void render_frame(ID3D11DeviceContext* context, IDXGISwapChain* swapChain)
             D3D11_TEXTURE2D_DESC dd = {};
             if (ID3D11Texture2D* depth = eye_depth_texture())
                 depth->GetDesc(&dd);
+            uint32_t ow = g_xr.swapchains[0].width, oh = g_xr.swapchains[0].height;
+            if (quad_half())
+                xr_recommended_size(&ow, &oh);      /* TEST 1264: the engine's eye is half */
             bvr::stereo_set_eye_fov(nasal,
                                     static_cast<float>(g_xr.swapchains[0].width) /
                                     static_cast<float>(g_xr.swapchains[0].height),
-                                    dd.Width, dd.Height,
-                                    g_xr.swapchains[0].width, g_xr.swapchains[0].height);
+                                    dd.Width, dd.Height, ow, oh);
         }
 
         /* DID THE LAST FRAME MAKE ITS DISPLAY PERIOD? (TEST 175)
@@ -8212,12 +8652,16 @@ void render_frame(ID3D11DeviceContext* context, IDXGISwapChain* swapChain)
                 /* TEST 535: inside the eye images when it can be. */
                 if (posesValid &&
                     flat_projection_submit(context, views, flatLayer, flatProj, flatProjViews))
+                {
                     layers[layerCount++] =
                         reinterpret_cast<const XrCompositionLayerBaseHeader*>(&flatProj);
+                    flatProjected = true;
+                }
                 else
                     layers[layerCount++] =
                         reinterpret_cast<const XrCompositionLayerBaseHeader*>(&flatLayer);
             }
+            bvr::stereo_trail_step("flat screen copy (menus/map)");   /* TEST 1500 */
 
             /* The settings panel reaches the menus too. It pins itself off the
                located views, so it needs them to be valid - but a panel that
@@ -8237,6 +8681,7 @@ void render_frame(ID3D11DeviceContext* context, IDXGISwapChain* swapChain)
                     layers[layerCount++] =
                         reinterpret_cast<const XrCompositionLayerBaseHeader*>(&laserLayers[i]);
             }
+            bvr::stereo_trail_step("menu panel quad + laser");   /* TEST 1500 */
         }
         else if (posesValid)
         {
@@ -8423,6 +8868,7 @@ void render_frame(ID3D11DeviceContext* context, IDXGISwapChain* swapChain)
                     }
                 }
             }
+            bvr::stereo_trail_step("eye capture (AFR/DR/quad stage)");   /* TEST 1500 */
 
             /* Look for the depth buffer bound with the eye target on the NEXT
                frame. Armed here rather than at startup so the detour costs an
@@ -8439,7 +8885,10 @@ void render_frame(ID3D11DeviceContext* context, IDXGISwapChain* swapChain)
                format, so it runs here rather than at session creation and
                succeeds on the first frame that has one. */
             if (g_depthExtEnabled && !g_depthLayerReady)
+            {
                 ensure_depth_swapchains(engine_device());
+                bvr::stereo_trail_step("depth swapchain creation");   /* TEST 1500 */
+            }
 
             /* Controllers, at the same display time the eyes were located for -
                so a hand pose and the view it will be judged against belong to
@@ -8588,6 +9037,7 @@ void render_frame(ID3D11DeviceContext* context, IDXGISwapChain* swapChain)
                                 g_xr.afrPose[eye].orientation,
                                 nowViews[eye].pose.orientation,
                                 submitted_fov(g_xr.afrFov[eye]));
+                            bvr::stereo_trail_step(eye == 0 ? "eye 0 image latch" : "eye 1 image latch");   /* TEST 1500 */
                         }
 
                         /* The VR panel's sharpening, on the finished image - the
@@ -8599,9 +9049,11 @@ void render_frame(ID3D11DeviceContext* context, IDXGISwapChain* swapChain)
                                                          toSubmit, sc.sharpenUavs[imageIndex]);
                         if (eye == 0)
                             ngx_dump_final(context, toSubmit);   /* TEST 805 */
+                        bvr::stereo_trail_step(eye == 0 ? "eye 0 sharpen" : "eye 1 sharpen");   /* TEST 1500 */
 
                         filled = toSubmit == sc.images[imageIndex].texture ||
                                  copy_from(context, sc, imageIndex, toSubmit);
+                        bvr::stereo_trail_step(eye == 0 ? "eye 0 copy to swapchain" : "eye 1 copy to swapchain");
                     }
 
                     /* LAST RESORT: THE OTHER EYE, RATHER THAN A FLAT COLOUR.
@@ -8640,6 +9092,8 @@ void render_frame(ID3D11DeviceContext* context, IDXGISwapChain* swapChain)
                 else
                 {
                     filled = copy_eye(context, sc, imageIndex, eye);
+                    bvr::stereo_trail_step(eye == 0 ? "eye 0 copy/quad compose to swapchain"
+                                                    : "eye 1 copy/quad compose to swapchain");   /* TEST 1500 */
                 }
 
                 if (!filled)
@@ -8729,6 +9183,7 @@ void render_frame(ID3D11DeviceContext* context, IDXGISwapChain* swapChain)
                             BVR_WARN("World labels into the eyes (TEST 635): the pass would not run; the labels "
                                      "go back to a quad of their own.");
                         }
+                        bvr::stereo_trail_step(eye == 0 ? "eye 0 world labels bake" : "eye 1 world labels bake");
                     }
                 }
 
@@ -8767,6 +9222,8 @@ void render_frame(ID3D11DeviceContext* context, IDXGISwapChain* swapChain)
                 {
                     submit_depth(context, eye, g_xr.afrDepthResult[eye],
                                  projViews[eye], depthInfos[eye]);
+                    bvr::stereo_trail_step(eye == 0 ? "eye 0 depth layer (depth_upscale)"
+                                                    : "eye 1 depth layer (depth_upscale)");   /* TEST 1500 */
                 }
                 if (eye == 0)
                     log_submitted_fov(projViews[eye].fov, views[0].fov, views[1].fov);
@@ -8845,6 +9302,7 @@ void render_frame(ID3D11DeviceContext* context, IDXGISwapChain* swapChain)
                 layers[layerCount++] =
                     reinterpret_cast<const XrCompositionLayerBaseHeader*>(&uiLayer);
             }
+            bvr::stereo_trail_step("game UI overlay (key + quad)");   /* TEST 1500 */
 
             /* TEST 377: the wrist HUDs, cropped from the interface just keyed. */
             if (posesValid)
@@ -8853,11 +9311,13 @@ void render_frame(ID3D11DeviceContext* context, IDXGISwapChain* swapChain)
                 for (uint32_t i = 0; i < w; ++i)
                     layers[layerCount++] =
                         reinterpret_cast<const XrCompositionLayerBaseHeader*>(&wristLayers[i]);
+                bvr::stereo_trail_step("wrist HUD panels");   /* TEST 1500 */
             }
 
             if (submit_overlay(context, views, &quadLayer))
                 layers[layerCount++] =
                     reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quadLayer);
+            bvr::stereo_trail_step("VR panel quad copy");   /* TEST 1500 */
 
             /* TEST 378: the laser, last, over whatever it points at. */
             {
@@ -8865,10 +9325,8 @@ void render_frame(ID3D11DeviceContext* context, IDXGISwapChain* swapChain)
                 for (uint32_t i = 0; i < l; ++i)
                     layers[layerCount++] =
                         reinterpret_cast<const XrCompositionLayerBaseHeader*>(&laserLayers[i]);
+                bvr::stereo_trail_step("laser");   /* TEST 1500 */
             }
-
-            /* TEST 591: everything that reads the interface has read it. */
-            ui_ss_frame(context, swapChain);
 
             if (!g_xr.loggedFirstFrame)
             {
@@ -8881,6 +9339,13 @@ void render_frame(ID3D11DeviceContext* context, IDXGISwapChain* swapChain)
             BVR_WARN("Views not yet trackable (flags 0x%llX); submitting an empty frame.",
                      static_cast<unsigned long long>(viewState.viewStateFlags));
         }
+
+        /* TEST 1303: what the headset shows this frame, for the window. */
+        if (posesValid && g_xr.inMission.load(std::memory_order_acquire))
+            monitor_collect(layers, layerCount, flatProjected ? &flatLayer : nullptr,
+                            frameState.predictedDisplayTime,
+                            !g_xr.missionActive.load(std::memory_order_acquire), views);
+        bvr::stereo_trail_step("monitor view collect");   /* TEST 1500 */
     }
 
     /* xrEndFrame must be called for EVERY xrBeginFrame, including frames with no
@@ -8893,6 +9358,7 @@ void render_frame(ID3D11DeviceContext* context, IDXGISwapChain* swapChain)
     if (g_xr.inMission.load(std::memory_order_acquire))
     {
         mirror_to_monitor(context, swapChain);
+        bvr::stereo_trail_step("monitor mirror");   /* TEST 1500 */
     }
     else
     {
@@ -9024,7 +9490,13 @@ void render_frame(ID3D11DeviceContext* context, IDXGISwapChain* swapChain)
     endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
     endInfo.layerCount = layerCount;
     endInfo.layers = layerCount > 0 ? layers : nullptr;
+    bvr::stereo_trail_step("everything before xrEndFrame");   /* TEST 1500 */
     check(xrEndFrame(g_xr.session, &endInfo), "xrEndFrame");
+    bvr::stereo_trail_step("xrEndFrame (runtime copies)");   /* TEST 1500 */
+
+    /* UI bookkeeping can switch sources; defer it until submitted layers no longer need their swapchains. */
+    ui_ss_frame(context, swapChain);
+    bvr::stereo_trail_step("UI source switch");   /* TEST 1500 */
 
     ++g_xr.frameCount;
 
@@ -9150,7 +9622,7 @@ int32_t xr_create_instance()
        the whole mod down over an optimisation. */
     const bool wantDepth = g_depthExtAvailable && depth_layer_allowed();
 
-    const char* extensions[3] = { XR_KHR_D3D11_ENABLE_EXTENSION_NAME, nullptr, nullptr };
+    const char* extensions[5] = { XR_KHR_D3D11_ENABLE_EXTENSION_NAME, nullptr, nullptr, nullptr, nullptr };
     uint32_t extensionCount = 1;
 
     if (wantDepth)
@@ -9161,6 +9633,10 @@ int32_t xr_create_instance()
     g_gazeExtEnabled = g_gazeExtAvailable && config_bool("eye_gaze", true);
     if (g_gazeExtEnabled)
         extensions[extensionCount++] = XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME;
+    if (g_timeExtAvailable)
+        extensions[extensionCount++] = XR_KHR_WIN32_CONVERT_PERFORMANCE_COUNTER_TIME_EXTENSION_NAME;
+    if (g_frameExtAvailable)
+        extensions[extensionCount++] = "XR_VALVE_frame_controller_interaction";
 
     XrInstanceCreateInfo info{ XR_TYPE_INSTANCE_CREATE_INFO };
     info.enabledExtensionCount = extensionCount;
@@ -9201,6 +9677,7 @@ int32_t xr_create_instance()
     if (XR_SUCCEEDED(xrGetInstanceProperties(g_xr.instance, &instProps)))
     {
         BVR_INFO("Runtime: %s", instProps.runtimeName);
+        bvr::d3d_note_runtime(instProps.runtimeName);   /* TEST 1282 */
 
         const float crop = config_float("fov_crop_to_runtime", -1.0f);
         g_cropToRuntimeFov = crop < -0.5f ? strstr(instProps.runtimeName, "Oculus") != nullptr
@@ -9327,6 +9804,12 @@ bool xr_recommended_size(uint32_t* width, uint32_t* height)
 
     *width = g_xr.viewConfigs[0].recommendedImageRectWidth;
     *height = g_xr.viewConfigs[0].recommendedImageRectHeight;
+    if (quad_half())
+    {
+        /* TEST 1264/1265: the engine renders quad_scale of the eye */
+        *width = static_cast<uint32_t>(*width * quad_scale()) & ~3u;
+        *height = static_cast<uint32_t>(*height * quad_scale()) & ~3u;
+    }
     return *width > 0 && *height > 0;
 }
 
@@ -9598,6 +10081,68 @@ void xr_set_fov_true_vertical(bool on)
     g_fovTrueVertical.store(on ? 1 : 0, std::memory_order_relaxed);
 }
 
+void xr_set_quad_scale(float scale)
+{
+    if (scale > 0.0f)
+        g_quadScaleWant.store(clamp_quad_scale(scale), std::memory_order_relaxed);
+}
+
+bool xr_quad_running() { return quad_half(); }
+
+void xr_get_monitor_view(int32_t* eye, int32_t* aspect, float* zoom, float* smooth, int32_t* screens)
+{
+    const MonitorView v = monitor_view();
+    if (screens) *screens = v.screens;
+    if (eye) *eye = v.eye;
+    if (aspect) *aspect = v.aspect;
+    if (zoom) *zoom = v.zoom;
+    if (smooth) *smooth = v.smooth;
+}
+
+void xr_set_monitor_view(int32_t eye, int32_t aspect, float zoom, float smooth, int32_t screens,
+                         bool fromPanel)
+{
+    monitor_view();   /* the cfg read first, so it cannot later overwrite this */
+    MonitorView v;
+    v.eye = eye;
+    v.aspect = aspect;
+    v.zoom = zoom;
+    v.smooth = smooth;
+    v.screens = screens;
+    std::lock_guard<std::mutex> guard(g_monLock);
+    g_mon = monitor_clamped(v);
+    if (fromPanel)
+        g_monPanelChanged = true;
+}
+
+bool xr_poll_monitor_view(int32_t* eye, int32_t* aspect, float* zoom, float* smooth, int32_t* screens)
+{
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> guard(g_monLock);
+        changed = g_monPanelChanged;
+        g_monPanelChanged = false;
+    }
+    xr_get_monitor_view(eye, aspect, zoom, smooth, screens);
+    return changed;
+}
+
+/* TEST 1290: the outer views' size as a fraction of the eye (1 = full size). */
+bool  xr_depth_layer_ready() { return g_depthLayerReady; }   /* TEST 1502 */
+float xr_quad_outer_scale() { return quad_half() ? quad_scale() : 1.0f; }
+
+bool xr_set_quad_on(bool on)
+{
+    /* No session yet: the eyes are sized when it starts - apply now. */
+    if (g_xr.session == XR_NULL_HANDLE)
+    {
+        bvr::stereo_set_quad_mode(on ? 2 : 0);
+        return false;
+    }
+    g_quadOnWant.store(on ? 1 : 0, std::memory_order_relaxed);
+    return true;   /* the caller asks for the rebuild (ResolutionApply) */
+}
+
 void xr_set_fov_crop(float left, float right, float up, float down, bool outerOnly)
 {
     g_fovCropOuter.store(outerOnly ? 1 : 0, std::memory_order_relaxed);
@@ -9647,6 +10192,16 @@ int32_t xr_set_ui_geometry(float width, float distance)
 int32_t xr_set_ui_source(int32_t fromTarget)
 {
     g_uiFromTarget.store(fromTarget != 0, std::memory_order_release);
+    return BVR_OK;
+}
+
+int32_t xr_set_flat_game(int32_t active)
+{
+    const bool wanted = active != 0;
+    if (g_xr.flatGame.exchange(wanted, std::memory_order_acq_rel) != wanted)
+        BVR_INFO(wanted ? "VR off: the game's own camera, shown flat on the monitor and on a "
+                          "screen in the headset."
+                        : "VR on again.");
     return BVR_OK;
 }
 
@@ -9705,7 +10260,7 @@ int32_t xr_set_wrist_regions(const BvrWristRegions* regions)
     return BVR_OK;
 }
 
-static_assert(sizeof(BvrUiSplit) == 36, "BvrUiSplit must match the managed struct (TEST 590)");
+static_assert(sizeof(BvrUiSplit) == 40, "BvrUiSplit must match the managed struct (TEST 590, 1156)");
 
 int32_t xr_set_ui_split(const BvrUiSplit* split)
 {
@@ -9748,9 +10303,9 @@ int32_t xr_set_wrist_pose(int32_t hand, int32_t valid, float px, float py, float
        2 floating above the controller (TEST 523; the pose is ignored), 3 the
        same at the campaign palette's size (TEST 527), 4 on top of the other
        hand's panel - the palette's tooltip (TEST 532), 5 the portrait deployment
-       palette above a hand. */
+       palette above a hand, 6 the campaign palette as one framed panel (TEST 1560). */
     std::lock_guard<std::mutex> guard(g_xr.wristLock);
-    g_xr.wristPoseMode[hand] = valid >= 1 && valid <= 5 ? valid : 0;
+    g_xr.wristPoseMode[hand] = valid >= 1 && valid <= 6 ? valid : 0;
     g_xr.wristPose[hand].position = { px, py, pz };
     g_xr.wristPose[hand].orientation = { qx, qy, qz, qw };
     return BVR_OK;
@@ -9994,6 +10549,11 @@ int32_t xr_set_depth_reproject(int32_t mode, float focalPx, float baseline,
 int32_t xr_session_state()
 {
     return static_cast<int32_t>(g_xr.sessionState);
+}
+
+int32_t xr_reference_space_changes()
+{
+    return g_refSpaceChanges.load(std::memory_order_relaxed);
 }
 
 bool xr_instance_ready()

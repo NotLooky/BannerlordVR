@@ -32,6 +32,9 @@ void stereo_perf_tick_begin(ID3D11DeviceContext* ctx);
 void stereo_perf_tick_end(ID3D11DeviceContext* ctx);
 void stereo_perf_present_returned();
 
+/* TEST 1390: unwinds thread tid (suspended briefly); frames[0] = its instruction pointer. */
+int stereo_perf_unwind_thread(DWORD tid, uintptr_t* frames, int max);
+
 /* Around a Map. Returns 0 and times nothing unless native stereo is running and
    the map reads GPU data back. */
 int64_t stereo_perf_map_begin(D3D11_MAP type);
@@ -52,6 +55,11 @@ void stereo_perf_pass(ID3D11DeviceContext* ctx, ID3D11Resource* out, int kind, i
 /* Every ~5 s from stereo_frame_boundary, with the stereo code's own numbers. */
 void stereo_perf_report(double decideMsPerFrame, double issueMsPerFrame, uint64_t frames,
                         uint64_t twinBytes);
+
+/* TEST 1501: VRAM use/budget sampled every 250 ms from Present (render thread);
+   describe reads the cached numbers only, safe from the crash handler. */
+void stereo_perf_vram_sample();
+void stereo_perf_vram_describe(char* out, size_t n);
 
 } // namespace bvr
 

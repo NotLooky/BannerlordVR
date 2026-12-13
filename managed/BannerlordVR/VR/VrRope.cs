@@ -37,7 +37,7 @@ namespace BannerlordVR.VR
     /// </summary>
     internal static class VrRope
     {
-        private static readonly bool On = VrConfig.Bool("rein", true);
+        internal static readonly bool On = VrConfig.Bool("rein", true);     // TEST 1447: 0 = vanilla reins, untouched
         private static readonly bool Probe = VrConfig.Bool("rein_probe", true);
         private static readonly bool HideVanilla = VrConfig.Bool("rein_hide_vanilla", true);
         private static readonly bool CollideBody = VrConfig.Bool("rein_collide_body", true);
@@ -75,7 +75,7 @@ namespace BannerlordVR.VR
 
         /// <summary>One end of a collider: up to three bones, each with the point
         /// in its own frame and a weight (normalised).</summary>
-        private struct Skin
+        internal struct Skin
         {
             public int Count;
             public sbyte B0, B1, B2;
@@ -85,7 +85,7 @@ namespace BannerlordVR.VR
 
         /// <summary>A tapered capsule (a sphere when its ends meet) riding bones;
         /// radii in the horse's own (unscaled) units.</summary>
-        private struct Collider
+        internal struct Collider
         {
             public Skin A;
             public Skin B;
@@ -104,6 +104,7 @@ namespace BannerlordVR.VR
         private static readonly Vec3[] _returnFrom = new Vec3[Sides];
         private static readonly GameEntity[] _seg = new GameEntity[Sides * DrawLinks];
         private static readonly List<Collider> _colliders = new List<Collider>();
+        private static readonly Dictionary<sbyte, MatrixFrame> _colliderBones = new Dictionary<sbyte, MatrixFrame>();
         private static readonly Vec3[] _capA = new Vec3[MaxColliders];
         private static readonly Vec3[] _capB = new Vec3[MaxColliders];
         private static readonly float[] _capRA = new float[MaxColliders];
@@ -117,6 +118,15 @@ namespace BannerlordVR.VR
         /// rein system got them (ReinsClothPatch), by the visuals' pointer.</summary>
         private static readonly Dictionary<UIntPtr, (Mission Mission, MetaMesh Rein, MetaMesh Rope)> _vanilla =
             new Dictionary<UIntPtr, (Mission, MetaMesh, MetaMesh)>();
+
+        /// <summary>TEST 910: the 66 drawn pieces are built this many a tick and kept
+        /// across dismounts - building them all in one tick was the mount hitch.</summary>
+        private static readonly int BuildPerTick = Math.Max(1, VrConfig.Int("rein_build_per_tick", 6));
+        private static string _look;
+        private static string _lookHarness;
+        private static bool _built;
+        private static int _buildTicks;
+        private static long _buildTime, _buildWorst;
 
         private static Mission _mission;
         private static Agent _mount;
@@ -161,7 +171,7 @@ namespace BannerlordVR.VR
             if (skeleton == null || entity == null || bone < 0 || bone >= skeleton.GetBoneCount())
                 return false;
 
-            world = entity.GetGlobalFrame().TransformToParent(skeleton.GetBoneEntitialFrameWithIndex(bone));
+            world = entity.GetGlobalFrame().TransformToParent(skeleton.SafeGetBoneEntitialFrameWithIndex(bone));
             return true;
         }
 
@@ -181,6 +191,9 @@ namespace BannerlordVR.VR
 
             return distance <= Reach;
         }
+
+        /// <summary>The tutorial's glow: the drawn rope pieces (entries may be null).</summary>
+        internal static GameEntity[] Segments => _seg;
 
         internal static void Hold() => _held = true;
 
@@ -222,6 +235,7 @@ namespace BannerlordVR.VR
                 float dt = Math.Min(0.05f, Math.Max(0f, now - _lastTime));
                 _lastTime = now;
 
+                BuildPieces(mission.Scene);
                 Simulate(dt);
                 Draw();
                 CheckHidden();
@@ -312,11 +326,12 @@ namespace BannerlordVR.VR
         private static int Colliders(MatrixFrame frame, float scale)
         {
             int n = 0;
+            _colliderBones.Clear();
             foreach (Collider c in _colliders)
             {
                 if (n >= MaxColliders)
                     break;
-                if (!Place(c.A, out Vec3 a) || !Place(c.B, out Vec3 b))
+                if (!Place(_mount, c.A, _colliderBones, out Vec3 a) || !Place(_mount, c.B, _colliderBones, out Vec3 b))
                     continue;
 
                 Vec3 la = frame.TransformToLocal(a), lb = frame.TransformToLocal(b);
@@ -351,7 +366,7 @@ namespace BannerlordVR.VR
         private static bool Near(Vec3 local) => local.LengthSquared < 25f && !float.IsNaN(local.LengthSquared);
 
         /// <summary>A skinned point in the world: its bones' blend.</summary>
-        private static bool Place(Skin s, out Vec3 world)
+        internal static bool Place(Agent agent, Skin s, Dictionary<sbyte, MatrixFrame> frames, out Vec3 world)
         {
             world = Vec3.Zero;
             if (s.Count == 0)
@@ -360,8 +375,12 @@ namespace BannerlordVR.VR
             for (int k = 0; k < s.Count; k++)
             {
                 sbyte bone = k == 0 ? s.B0 : k == 1 ? s.B1 : s.B2;
-                if (!BoneWorld(_mount, bone, out MatrixFrame f))
-                    return false;
+                if (!frames.TryGetValue(bone, out MatrixFrame f))
+                {
+                    if (!BoneWorld(agent, bone, out f))
+                        return false;
+                    frames[bone] = f;
+                }
                 Vec3 local = k == 0 ? s.L0 : k == 1 ? s.L1 : s.L2;
                 float w = k == 0 ? s.W0 : k == 1 ? s.W1 : s.W2;
                 world += f.TransformToParent(local) * w;
@@ -489,6 +508,7 @@ namespace BannerlordVR.VR
 
         private static void Attach(Agent mount, Scene scene)
         {
+            long started = Stopwatch.GetTimestamp();
             _mount = mount;
             _held = false;
             _return = 1f;
@@ -523,17 +543,22 @@ namespace BannerlordVR.VR
                 }
             }
 
-            string look = Look(mount);
-
-            for (int i = 0; i < _seg.Length; i++)
-                if (_seg[i] == null)
-                    _seg[i] = _ropeAxis >= 0 ? CreateRopePiece(scene) : CreateStrap(scene);
-
-            if (HideVanilla)
+            long shaped = Stopwatch.GetTimestamp();
+            string harness = mount.SpawnEquipment[EquipmentIndex.HorseHarness].Item?.StringId ?? string.Empty;
+            if (_look == null || harness != _lookHarness)
             {
-                HideReins(mount);
-                _checkHideAt = Stopwatch.GetTimestamp() + Stopwatch.Frequency;
+                // TEST 910: another rein look - the kept pieces are of the old one.
+                DropPieces();
+                _look = Look(mount);
+                _lookHarness = harness;
             }
+            string look = _look;
+
+            // TEST 910: the pieces come from BuildPieces, a few a tick; the vanilla
+            // reins are hidden once ours are all there.
+            _built = false;
+            _buildTicks = 0;
+            _buildTime = _buildWorst = 0;
 
             if (Probe && !_probed)
             {
@@ -543,8 +568,69 @@ namespace BannerlordVR.VR
 
             VrLog.Info("TEST 471f reins: on '" + mount.Name + "', joined at rest on the withers " + V(join) + ", 2 x "
                        + F(_restLen[0] * (N - 1)) + " m at rest / " + F(_segLen[0] * (N - 1)) + " m held, scale "
-                       + F(scale) + "; colliders: " + bodies + "; look: " + look + "; hidden " + _hiddenMeta.Count
-                       + " vanilla metamesh(es), " + _hiddenMesh.Count + " mesh(es).");
+                       + F(scale) + "; colliders: " + bodies + "; look: " + look + "; TEST 910: attach "
+                       + Ms(Stopwatch.GetTimestamp() - started) + " ms (bodies " + Ms(shaped - started) + " ms).");
+        }
+
+        private static string Ms(long ticks) =>
+            (ticks * 1000.0 / Stopwatch.Frequency).ToString("F1", System.Globalization.CultureInfo.InvariantCulture);
+
+        /// <summary>TEST 910: up to rein_build_per_tick missing pieces this tick;
+        /// once all are there, the vanilla reins go.</summary>
+        private static void BuildPieces(Scene scene)
+        {
+            if (_built)
+                return;
+
+            long started = Stopwatch.GetTimestamp();
+            int made = 0, missing = 0;
+            for (int i = 0; i < _seg.Length; i++)
+            {
+                if (_seg[i] != null)
+                    continue;
+                if (made < BuildPerTick)
+                {
+                    _seg[i] = _ropeAxis >= 0 ? CreateRopePiece(scene) : CreateStrap(scene);
+                    made++;
+                }
+                else
+                    missing++;
+            }
+
+            long took = Stopwatch.GetTimestamp() - started;
+            if (made > 0)
+            {
+                _buildTicks++;
+                _buildTime += took;
+                _buildWorst = Math.Max(_buildWorst, took);
+            }
+            if (missing > 0)
+                return;
+
+            _built = true;
+            if (HideVanilla)
+            {
+                HideReins(_mount);
+                _checkHideAt = Stopwatch.GetTimestamp() + Stopwatch.Frequency;
+            }
+
+            if (_buildTicks > 0)
+                VrLog.Info("TEST 910 reins: " + _seg.Length + " pieces built over " + _buildTicks + " tick(s), "
+                           + Ms(_buildTime) + " ms in all, worst " + Ms(_buildWorst) + " ms a tick (rein_build_per_tick "
+                           + BuildPerTick + "); hidden " + _hiddenMeta.Count + " vanilla metamesh(es), "
+                           + _hiddenMesh.Count + " mesh(es).");
+        }
+
+        /// <summary>TEST 910: the kept pieces of an old look, gone.</summary>
+        private static void DropPieces()
+        {
+            bool live = ReferenceEquals(_mission, Mission.Current);
+            for (int i = 0; i < _seg.Length; i++)
+            {
+                if (live)
+                    _seg[i]?.Remove(0);
+                _seg[i] = null;
+            }
         }
 
         /// <summary>The colliders: vanilla's rein body from cloth_bodies.xml; the
@@ -560,7 +646,7 @@ namespace BannerlordVR.VR
             var text = new StringBuilder();
 
             if (CollideBody && !string.IsNullOrEmpty(m.ReinCollisionBody))
-                text.Append(LoadBody(m.ReinCollisionBody, skeleton));
+                text.Append(LoadBody(m.ReinCollisionBody, skeleton, _colliders));
 
             if (CollideBones)
             {
@@ -602,7 +688,7 @@ namespace BannerlordVR.VR
         /// their bones' rest frames, weights normalised - so the ends follow the
         /// neck and head as vanilla's do.
         /// </summary>
-        private static string LoadBody(string name, Skeleton skeleton)
+        internal static string LoadBody(string name, Skeleton skeleton, List<Collider> colliders)
         {
             string path = System.IO.Path.Combine(BasePath.Name, "Modules", "Native", "ModuleData", "cloth_bodies.xml");
             if (!System.IO.File.Exists(path))
@@ -626,7 +712,7 @@ namespace BannerlordVR.VR
             sbyte count = skeleton.GetBoneCount();
             for (sbyte i = 0; i < count && i >= 0; i++)
             {
-                string boneName = skeleton.GetBoneName(i);
+                string boneName = skeleton.SafeGetBoneName(i);
                 if (boneName != null)
                     bones[boneName] = i;
             }
@@ -654,7 +740,7 @@ namespace BannerlordVR.VR
                     continue;
                 }
 
-                _colliders.Add(new Collider { A = a, B = b, RA = ra, RB = rb,
+                colliders.Add(new Collider { A = a, B = b, RA = ra, RB = rb,
                                               From = cap.Attributes?["name"]?.Value ?? "capsule" });
                 added++;
             }
@@ -672,7 +758,7 @@ namespace BannerlordVR.VR
         /// frames without bone mapping; its local rest frames chained to the root;
         /// last, the pose the horse is in now.
         /// </summary>
-        private static MatrixFrame[] RestFrames(Skeleton skeleton, string model, out string source)
+        internal static MatrixFrame[] RestFrames(Skeleton skeleton, string model, out string source)
         {
             sbyte count = skeleton.GetBoneCount();
             var frames = new MatrixFrame[count];
@@ -684,7 +770,7 @@ namespace BannerlordVR.VR
                 {
                     fresh.ForceUpdateBoneFrames();
                     for (sbyte i = 0; i < count; i++)
-                        frames[i] = fresh.GetBoneEntitialFrameWithIndex(i);
+                        frames[i] = fresh.SafeGetBoneEntitialFrameWithIndex(i);
                     if (AllSane(frames))
                     {
                         source = "a fresh '" + model + "'";
@@ -698,7 +784,7 @@ namespace BannerlordVR.VR
             }
 
             for (sbyte i = 0; i < count; i++)
-                frames[i] = skeleton.GetBoneEntitialRestFrame(i, false);
+                frames[i] = skeleton.SafeGetBoneEntitialRestFrame(i, false);
             if (AllSane(frames))
             {
                 source = "the agent's rest frames (unmapped)";
@@ -718,7 +804,7 @@ namespace BannerlordVR.VR
             }
 
             for (sbyte i = 0; i < count; i++)
-                frames[i] = skeleton.GetBoneEntitialFrameWithIndex(i);
+                frames[i] = skeleton.SafeGetBoneEntitialFrameWithIndex(i);
             source = "the pose at mounting (no sane rest frames)";
             return frames;
         }
@@ -850,7 +936,7 @@ namespace BannerlordVR.VR
         {
             for (int i = 0; i < rope.MeshCount; i++)
             {
-                Mesh meshAtIndex = rope.GetMeshAtIndex(i);
+                Mesh meshAtIndex = rope.SafeGetMeshAtIndex(i);
                 if (meshAtIndex == null || (meshAtIndex.Name ?? string.Empty).Contains(".lod"))
                 {
                     continue;
@@ -1026,7 +1112,7 @@ namespace BannerlordVR.VR
         /// <summary>A flat strap from y = 0 to 1, x across (width 1), z through
         /// (thickness 1), in plain leather; both windings, so it shows whichever
         /// way the material culls. Hidden until placed.</summary>
-        private static GameEntity CreateStrap(Scene scene)
+        internal static GameEntity CreateStrap(Scene scene)
         {
             Material material = Material.GetDefaultMaterial().CreateCopy();
             material.SetTexture(Material.MBTextureType.DiffuseMap, Texture.GetFromResource("plain_white"));
@@ -1060,6 +1146,20 @@ namespace BannerlordVR.VR
             return entity;
         }
 
+        /// <summary>VR off (VrFlatMode): the rope hidden, the horse's own reins back.
+        /// Tick attaches again when VR is back.</summary>
+        internal static void Release()
+        {
+            try
+            {
+                Detach();
+            }
+            catch (Exception ex)
+            {
+                VrLog.Error("VR off: could not give the horse its reins back.", ex);
+            }
+        }
+
         private static void Detach()
         {
             if (_mount == null)
@@ -1067,15 +1167,14 @@ namespace BannerlordVR.VR
 
             if (ReferenceEquals(_mission, Mission.Current))
             {
+                // TEST 910: kept, hidden, for the next mount - not rebuilt each time.
                 for (int i = 0; i < _seg.Length; i++)
-                {
-                    _seg[i]?.Remove(0);
-                    _seg[i] = null;
-                }
+                    _seg[i]?.SetVisibilityExcludeParents(false);
                 foreach (var hidden in _hiddenMeta)
                     hidden.Key.SetVisibilityMask(hidden.Value);
                 foreach (var hidden in _hiddenMesh)
                     hidden.Key.SetVisibilityMask(hidden.Value);
+                SetHeadGear((VisibilityMaskFlags)0);    // TEST 1449: the native piece is back
             }
 
             _hiddenMeta.Clear();
@@ -1091,6 +1190,8 @@ namespace BannerlordVR.VR
         private static void Forget(Mission mission)
         {
             _mission = mission;
+            _headGear = null;           // TEST 1449: went with the old mission's horse
+            _headGearOn = UIntPtr.Zero;
             for (int i = 0; i < _seg.Length; i++)
                 _seg[i] = null;
             _hiddenMeta.Clear();
@@ -1122,8 +1223,11 @@ namespace BannerlordVR.VR
 
             if (_vanilla.TryGetValue(visuals.Pointer, out var given))
             {
-                Hide(given.Rein, true);
+                // TEST 1446: "my horse's head armour is missing" - the harness's
+                // reins_mesh is its HEAD gear (bridle, chamfron); only the rope is ours.
+                LogHeadGear(given.Rein);
                 Hide(given.Rope, true);
+                ShowHeadGear(visuals, given.Rein);
             }
 
             Skeleton skeleton = visuals.GetSkeleton();
@@ -1134,9 +1238,17 @@ namespace BannerlordVR.VR
                     Hide(skeleton.GetComponentAtIndex(GameEntity.ComponentType.MetaMesh, i) as MetaMesh, false);
 
                 int cloths = skeleton.GetComponentCount(GameEntity.ComponentType.ClothSimulator);
+                var line = new StringBuilder("TEST 1447: the horse's cloth pieces (" + cloths + "):");
                 for (int i = 0; i < cloths; i++)
-                    Hide((skeleton.GetComponentAtIndex(GameEntity.ComponentType.ClothSimulator, i)
-                          as ClothSimulatorComponent)?.GetFirstMetaMesh(), false);
+                {
+                    MetaMesh cloth = (skeleton.GetComponentAtIndex(GameEntity.ComponentType.ClothSimulator, i)
+                                      as ClothSimulatorComponent)?.GetFirstMetaMesh();
+                    line.Append(" '").Append(cloth?.GetName() ?? "?").Append("' mask ")
+                        .Append(cloth != null ? (int)cloth.GetVisibilityMask() : -1)
+                        .Append(" meshes ").Append(cloth?.MeshCount ?? 0).Append(';');
+                    Hide(cloth, false);
+                }
+                VrLog.Info(line.ToString());
             }
 
             GameEntity entity = visuals.GetEntity();
@@ -1147,13 +1259,169 @@ namespace BannerlordVR.VR
             }
         }
 
+        // TEST 1449: "visible on the ground, hidden on the horse". The native rein
+        // system draws the rope AND the head gear's lod0 as one piece - any mask on the
+        // rope hides both (1446-1448). While ridden, a lod0-only copy of the head gear
+        // is drawn on the horse instead (the way vanilla adds the harness, skinned to
+        // its skeleton); hidden again when the native piece comes back.
+        private static MetaMesh _headGear;
+        private static UIntPtr _headGearOn;
+        private static VisibilityMaskFlags _headGearMask;
+
+        private static void ShowHeadGear(MBAgentVisuals visuals, MetaMesh rein)
+        {
+            string name = rein?.GetName();
+            if (string.IsNullOrEmpty(name))
+                return;
+            if (_headGear == null || _headGearOn != visuals.Pointer)
+            {
+                MetaMesh lod0 = MetaMesh.GetCopy(name, false, true);
+                if (lod0 == null)
+                    return;
+                lod0.ClearMeshesForOtherLods(0);
+                MetaMesh copy = StripStrap(lod0, name) ?? lod0;
+                visuals.AddMultiMesh(copy, (BodyMeshTypes)(-1));
+                _headGear = copy;
+                _headGearOn = visuals.Pointer;
+                _headGearMask = copy.GetVisibilityMask();
+                VrLog.Info("TEST 1449: head gear '" + name + "' drawn on the ridden horse from its own lod0 copy ("
+                           + copy.MeshCount + " mesh(es)); the native rein piece that carried it is hidden with the rope.");
+            }
+            SetHeadGear(_headGearMask);
+        }
+
+        // TEST 1450: "vanilla rein still visible". The head gear's lod0 is ONE mesh with
+        // the resting rein strap baked in (bit -> neck -> withers). Faces cannot be
+        // dropped (TEST 1220), so every vertex more than rein_head_gear_keep_m behind
+        // the front of the gear (model +y is the horse's forward) folds onto one point
+        // inside the head's back - the strap collapses, the head gear stays.
+        private static readonly float HeadGearKeepM = VrConfig.Float("rein_head_gear_keep_m", 0.65f);
+
+        private static MetaMesh StripStrap(MetaMesh lod0, string name)
+        {
+            if (HeadGearKeepM <= 0f)
+                return null;
+            MetaMesh result = MetaMesh.CreateMetaMesh(name + "_vr_head");
+            var log = new StringBuilder("TEST 1450: head gear '" + name + "' strap cut at " + HeadGearKeepM.ToString("F2", CultureInfo.InvariantCulture) + " m:");
+            for (int k = 0; k < lod0.MeshCount; k++)
+            {
+                Mesh source = lod0.SafeGetMeshAtIndex(k);
+                Material material = source?.GetMaterial();
+                if (material == null)
+                    return null;
+                Mesh mesh = Mesh.CreateMeshWithMaterial(material);
+                ManagedMeshEditOperations ops = ManagedMeshEditOperations.Create(mesh);
+                try
+                {
+                    ops.AddSkinnedMeshWithColor(source, MatrixFrame.Identity, new Vec3(1f, 1f, 1f));
+                    int count = VrDrawnBow.VertexCount(ops);
+                    if (count <= 0)
+                        return null;
+                    var pos = new Vec3[count];
+                    float maxY = float.MinValue, minY = float.MaxValue;
+                    for (int v = 0; v < count; v++)
+                    {
+                        pos[v] = ops.GetPositionOfVertex(v);
+                        maxY = Math.Max(maxY, pos[v].y);
+                        minY = Math.Min(minY, pos[v].y);
+                    }
+                    float cutY = maxY - HeadGearKeepM;
+                    // TEST 1451: "needs more cutting" - a plane left the strap from the bit
+                    // back to the cut, ending in a fin. Now by PIECE: triangles joined into
+                    // islands (vertices at the same spot welded, so UV seams do not split
+                    // one), and every island reaching behind the cut - the strap runs to
+                    // the withers - folds whole into one of its own points: no stub, no fin.
+                    int[] face = VrDrawnBow.FaceVertices(ops, count);
+                    if (face == null)
+                        return null;
+                    var root = new int[count];
+                    for (int v = 0; v < count; v++)
+                        root[v] = v;
+                    var at = new Dictionary<long, int>();
+                    for (int v = 0; v < count; v++)
+                    {
+                        long key = ((long)Math.Round(pos[v].x * 1000f) & 0xFFFFF) << 40
+                                   | ((long)Math.Round(pos[v].y * 1000f) & 0xFFFFF) << 20
+                                   | ((long)Math.Round(pos[v].z * 1000f) & 0xFFFFF);
+                        if (at.TryGetValue(key, out int same))
+                            root[VrDrawnBow.Root(root, v)] = VrDrawnBow.Root(root, same);
+                        else
+                            at[key] = v;
+                    }
+                    for (int f = 0; f < face.Length; f += 3)
+                    {
+                        int a = VrDrawnBow.Root(root, face[f]);
+                        root[VrDrawnBow.Root(root, face[f + 1])] = a;
+                        root[VrDrawnBow.Root(root, face[f + 2])] = a;
+                    }
+                    var behind = new HashSet<int>();
+                    var islands = new HashSet<int>();
+                    for (int v = 0; v < count; v++)
+                    {
+                        int r = VrDrawnBow.Root(root, v);
+                        islands.Add(r);
+                        if (pos[v].y < cutY)
+                            behind.Add(r);
+                    }
+                    int cut = 0;
+                    for (int v = 0; v < count; v++)
+                    {
+                        int r = VrDrawnBow.Root(root, v);
+                        if (behind.Contains(r))
+                        {
+                            ops.SetPositionOfVertex(v, pos[r]);
+                            cut++;
+                        }
+                    }
+                    log.Append(string.Format(CultureInfo.InvariantCulture, " {0} of {1} piece(s) reach behind y {2:F2};",
+                        behind.Count, islands.Count, cutY));
+                    ops.FinalizeEditing();
+                    mesh.RecomputeBoundingBox();
+                    result.AddMesh(mesh);
+                    log.Append(string.Format(CultureInfo.InvariantCulture, " '{0}' {1} of {2} vertices (y {3:F2}..{4:F2});",
+                        source.Name, cut, count, minY, maxY));
+                }
+                finally
+                {
+                    VrHandMesh.Release(ops);
+                }
+            }
+            VrLog.Info(log.ToString());
+            return result;
+        }
+
+        private static void SetHeadGear(VisibilityMaskFlags mask)
+        {
+            if (_headGear == null)
+                return;
+            _headGear.SetVisibilityMask(mask);
+            for (int k = 0; k < _headGear.MeshCount; k++)
+                _headGear.SafeGetMeshAtIndex(k)?.SetVisibilityMask(mask);
+        }
+
+        private static string _headGearLogged;
+
+        /// <summary>TEST 1446: once per head-gear metamesh, the meshes it keeps showing.</summary>
+        private static void LogHeadGear(MetaMesh meta)
+        {
+            string name = meta?.GetName();
+            if (name == null || name == _headGearLogged)
+                return;
+            _headGearLogged = name;
+            var line = new StringBuilder("TEST 1446: head gear '" + name + "' stays visible (it is not the rope):");
+            for (int k = 0; k < meta.MeshCount; k++)
+                line.Append(" '").Append(meta.SafeGetMeshAtIndex(k)?.Name ?? "?").Append('\'');
+            VrLog.Info(line.ToString());
+        }
+
         private static void Hide(MetaMesh meta, bool known)
         {
             if (meta == null)
                 return;
 
             string name = meta.GetName();
-            if (!known && (name == null || name.IndexOf("rein", StringComparison.OrdinalIgnoreCase) < 0))
+            // TEST 1446: only the rope - "*_rein" (no "rope") is the head gear.
+            if (!known && (name == null || name.IndexOf("rein_rope", StringComparison.OrdinalIgnoreCase) < 0))
                 return;
 
             foreach (var hidden in _hiddenMeta)
@@ -1163,10 +1431,13 @@ namespace BannerlordVR.VR
             }
 
             _hiddenMeta.Add(new KeyValuePair<MetaMesh, VisibilityMaskFlags>(meta, meta.GetVisibilityMask()));
-            meta.SetVisibilityMask((VisibilityMaskFlags)0);
+            // TEST 1448: the rope's MESHES only. The native rein system draws the rope
+            // and the harness head gear (reins_mesh lod0) as one piece, and a 0 mask on
+            // the rope's metamesh took the head armour with it ("head armour visible
+            // with rein_hide_vanilla = 0").
             for (int k = 0; k < meta.MeshCount; k++)
             {
-                Mesh mesh = meta.GetMeshAtIndex(k);
+                Mesh mesh = meta.SafeGetMeshAtIndex(k);
                 if (mesh == null)
                     continue;
                 _hiddenMesh.Add(new KeyValuePair<Mesh, VisibilityMaskFlags>(mesh, mesh.VisibilityMask));
@@ -1245,7 +1516,7 @@ namespace BannerlordVR.VR
         /// <summary>A link's broad side lies along the neck's surface: across is
         /// level (the link x up), the thin side faces out. A hair longer, so the
         /// links overlap at the bends instead of showing gaps.</summary>
-        private static void Axes(Vec3 dir, out Vec3 across, out Vec3 through)
+        internal static void Axes(Vec3 dir, out Vec3 across, out Vec3 through)
         {
             across = Vec3.CrossProduct(dir, new Vec3(0f, 0f, 1f));
             if (across.Normalize() < 1e-3f)

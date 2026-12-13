@@ -59,17 +59,7 @@ namespace BannerlordVR.VR
         /// elbow 0 to wrist 1. Pronation builds up linearly from the elbow, so this
         /// is the share of the wrist's roll the helper carries. 0 when absent.</summary>
         public float ForeTwistFrac;
-
-        /// <summary>TEST 450. Each bone's own length/girth ratio along its axis, from
-        /// the first live frame (VrArmIk.AxisRatio): VrArmIk.Stretch keeps the rig's
-        /// build and multiplies only the player's arm length onto it.</summary>
-        public float UpperRatio;
-        public float ForeRatio;
-
-        /// <summary>TEST 456. Each bone's own scale along its axis on the first live
-        /// frame (1 for an unscaled rig): VrArmIk.ScaleTo sets it to this x ArmScale.</summary>
-        public float UpperAlong;
-        public float ForeAlong;
+        public float UpperTwistFrac;
 
         public float Reach { get { return UpperLen + ForeLen; } }
     }
@@ -258,9 +248,9 @@ namespace BannerlordVR.VR
             // Describe() prints the mapped numbers too, so a wrong choice here shows
             // up as an implausible length on the first run rather than as a subtly
             // short arm nobody can explain.
-            MatrixFrame restUpper = skeleton.GetBoneEntitialRestFrame(c.Upper, false);
-            MatrixFrame restFore  = skeleton.GetBoneEntitialRestFrame(c.Fore,  false);
-            MatrixFrame restHand  = skeleton.GetBoneEntitialRestFrame(c.Hand,  false);
+            MatrixFrame restUpper = skeleton.SafeGetBoneEntitialRestFrame(c.Upper, false);
+            MatrixFrame restFore  = skeleton.SafeGetBoneEntitialRestFrame(c.Fore,  false);
+            MatrixFrame restHand  = skeleton.SafeGetBoneEntitialRestFrame(c.Hand,  false);
 
             Vec3 shoulder = restUpper.origin;
             Vec3 elbow    = restFore.origin;
@@ -280,9 +270,9 @@ namespace BannerlordVR.VR
             // is correct by construction whatever the agent's scale turns out to be.
             // Read before anything has been written this frame, so it cannot feed on
             // our own output.
-            Vec3 liveShoulder = skeleton.GetBoneEntitialFrameWithIndex(c.Upper).origin;
-            Vec3 liveElbow    = skeleton.GetBoneEntitialFrameWithIndex(c.Fore).origin;
-            Vec3 liveWrist    = skeleton.GetBoneEntitialFrameWithIndex(c.Hand).origin;
+            Vec3 liveShoulder = skeleton.SafeGetBoneEntitialFrameWithIndex(c.Upper).origin;
+            Vec3 liveElbow    = skeleton.SafeGetBoneEntitialFrameWithIndex(c.Fore).origin;
+            Vec3 liveWrist    = skeleton.SafeGetBoneEntitialFrameWithIndex(c.Hand).origin;
 
             c.UpperLen = (liveElbow - liveShoulder).Length;
             c.ForeLen  = (liveWrist - liveElbow).Length;
@@ -301,8 +291,13 @@ namespace BannerlordVR.VR
 
             if (c.ForeTwist >= 0 && c.ForeTwist < count && c.ForeLen > 1e-4f)
             {
-                Vec3 liveTwist = skeleton.GetBoneEntitialFrameWithIndex(c.ForeTwist).origin;
+                Vec3 liveTwist = skeleton.SafeGetBoneEntitialFrameWithIndex(c.ForeTwist).origin;
                 c.ForeTwistFrac = Math.Min(1f, (liveTwist - liveElbow).Length / c.ForeLen);
+            }
+            if (c.UpperTwist >= 0 && c.UpperTwist < count && c.UpperLen > 1e-4f)
+            {
+                Vec3 liveTwist = skeleton.SafeGetBoneEntitialFrameWithIndex(c.UpperTwist).origin;
+                c.UpperTwistFrac = Math.Min(1f, (liveTwist - liveShoulder).Length / c.UpperLen);
             }
 
             // WRIST TO GRIP, FROM THE RIG RATHER THAN BY EYE.
@@ -318,8 +313,8 @@ namespace BannerlordVR.VR
             // any scale, and either hand.
             if (c.Item >= 0 && c.Item < count)
             {
-                MatrixFrame liveHand = skeleton.GetBoneEntitialFrameWithIndex(c.Hand);
-                MatrixFrame liveItem = skeleton.GetBoneEntitialFrameWithIndex(c.Item);
+                MatrixFrame liveHand = skeleton.SafeGetBoneEntitialFrameWithIndex(c.Hand);
+                MatrixFrame liveItem = skeleton.SafeGetBoneEntitialFrameWithIndex(c.Item);
 
                 Vec3 local = liveHand.TransformToLocalNonOrthogonal(liveItem).origin;
 
@@ -338,12 +333,6 @@ namespace BannerlordVR.VR
 
                 c.UpperAxis = ru.TransformToLocal((elbow - shoulder).NormalizedCopy());
                 c.ForeAxis  = rf.TransformToLocal((wrist - elbow).NormalizedCopy());
-
-                // TEST 450: the live bones' own ratio, read before any write.
-                c.UpperRatio = VrArmIk.AxisRatio(skeleton.GetBoneEntitialFrameWithIndex(c.Upper).rotation, c.UpperAxis);
-                c.ForeRatio  = VrArmIk.AxisRatio(skeleton.GetBoneEntitialFrameWithIndex(c.Fore).rotation, c.ForeAxis);
-                c.UpperAlong = skeleton.GetBoneEntitialFrameWithIndex(c.Upper).rotation.TransformToParent(c.UpperAxis).Length;
-                c.ForeAlong  = skeleton.GetBoneEntitialFrameWithIndex(c.Fore).rotation.TransformToParent(c.ForeAxis).Length;
             }
 
             // A human upper arm and forearm are each roughly 0.20 to 0.45 m, and an
@@ -443,9 +432,9 @@ namespace BannerlordVR.VR
             float upMapped = 0f, foreMapped = 0f;
             try
             {
-                Vec3 s = skeleton.GetBoneEntitialRestFrame(c.Upper, true).origin;
-                Vec3 e = skeleton.GetBoneEntitialRestFrame(c.Fore, true).origin;
-                Vec3 w = skeleton.GetBoneEntitialRestFrame(c.Hand, true).origin;
+                Vec3 s = skeleton.SafeGetBoneEntitialRestFrame(c.Upper, true).origin;
+                Vec3 e = skeleton.SafeGetBoneEntitialRestFrame(c.Fore, true).origin;
+                Vec3 w = skeleton.SafeGetBoneEntitialRestFrame(c.Hand, true).origin;
                 upMapped = (e - s).Length;
                 foreMapped = (w - e).Length;
             }
@@ -481,11 +470,9 @@ namespace BannerlordVR.VR
             VrLog.Info(string.Format(
                 "Arm chain, {0}: bone axis toward the elbow, in the upper arm's own frame, is "
                 + "({1:F3}, {2:F3}, {3:F3}); toward the wrist, in the forearm's frame, "
-                + "({4:F3}, {5:F3}, {6:F3}). TEST 450: length/girth {7:F3} / {8:F3} (1 = uniform), "
-                + "arm length x{9:F2}; TEST 456: own scale along {10:F3} / {11:F3}.",
+                + "({4:F3}, {5:F3}, {6:F3}); arm length x{7:F2} (joint positions, unit bone rotations).",
                 side, c.UpperAxis.x, c.UpperAxis.y, c.UpperAxis.z,
-                c.ForeAxis.x, c.ForeAxis.y, c.ForeAxis.z, c.UpperRatio, c.ForeRatio, VrArmIk.ArmScale,
-                c.UpperAlong, c.ForeAlong));
+                c.ForeAxis.x, c.ForeAxis.y, c.ForeAxis.z, VrArmIk.ArmScale));
 
             // Handedness, confirmed rather than assumed. VrArmBend takes the
             // character's right to be +X in entitial space, so the RIGHT shoulder
@@ -495,7 +482,7 @@ namespace BannerlordVR.VR
             // splay inward - which looks like a solver bug and is not one.
             try
             {
-                Vec3 sh = skeleton.GetBoneEntitialRestFrame(c.Upper, false).origin;
+                Vec3 sh = skeleton.SafeGetBoneEntitialRestFrame(c.Upper, false).origin;
                 VrLog.Info(string.Format(
                     "Arm chain, {0}: shoulder rest position ({1:F3}, {2:F3}, {3:F3}). Expect "
                     + "x to be {4} on this side, z to be the tallest component, and y near "
@@ -513,7 +500,7 @@ namespace BannerlordVR.VR
             sb.Append(role).Append("=[").Append(bone).Append("] ");
 
             if (bone >= 0 && bone < skeleton.GetBoneCount())
-                sb.Append(skeleton.GetBoneName(bone) ?? "?");
+                sb.Append(skeleton.SafeGetBoneName(bone) ?? "?");
             else
                 sb.Append("MISSING");
 

@@ -28,7 +28,9 @@ namespace BannerlordVR.VR
     ///
     /// Which hand: the one Bannerlord holds the item in. The off controller
     /// takes shields (and bows, which are carried on the off wrist); the main
-    /// controller takes everything else. The wrong hand gets a short buzz.
+    /// controller takes everything else. With both hands empty, the hand that
+    /// reaches is right and the two trade sides (VrHandSlots.Take); otherwise
+    /// the wrong hand gets a short buzz.
     ///
     /// Ticks BEFORE VrWeaponHands, so the same frame's Drive copies the new slot
     /// entity and takes the engine's meshes off before it is ever drawn in the
@@ -48,9 +50,9 @@ namespace BannerlordVR.VR
     internal static class VrGrab
     {
         private static readonly bool HoldConfig = VrConfig.Bool("grip_hold", true);
-        private static bool HoldOn => VrGrip.Toggle || HoldConfig;
+        internal static bool HoldOn => VrGrip.Toggle || HoldConfig;
         private static readonly bool PickupOn = VrConfig.Bool("grab_pickup", true);
-        private static readonly float ReachM = VrConfig.Float("grab_reach_m", 0.35f);
+        private static readonly float ReachM = VrConfig.Float("grab_reach_m", 0.65f);
         private static readonly bool Probe = VrConfig.Bool("grab_probe", true);
 
         private const float Down = 0.7f;
@@ -69,15 +71,15 @@ namespace BannerlordVR.VR
         private static Mission _mission;
         private static long _logAt;
 
-        /// <summary>TEST 370c: the two-hander the main hand let go of while the
-        /// off hand still held its shaft - kept until both have let go.</summary>
-        private static EquipmentIndex _mainLetGo = EquipmentIndex.None;
         private static bool _broken;
         private static bool _loggedOn;
 
         /// <summary>Whether this controller's grip belongs to a grab this press,
         /// so the game must not also see it (VrHolster.TriggerKeyAllowed).</summary>
         internal static bool Latched(bool left) => _latched[left ? 0 : 1];
+
+        /// <summary>TEST 897: this controller's grip is down (as last read).</summary>
+        internal static bool GripDown(VrHand hand) => _down[(int)hand];
 
         internal static void Tick()
         {
@@ -123,7 +125,7 @@ namespace BannerlordVR.VR
                 VrThrow.Feed(agent, VrHand.Right, input.Right);
                 Hand(agent, VrHand.Left, input.Left);
                 Hand(agent, VrHand.Right, input.Right);
-                BothLetGo(agent, VrHandSlots.MainController == VrHand.Left ? input.Left : input.Right);
+                Style(agent);
             }
             catch (Exception ex)
             {
@@ -131,29 +133,6 @@ namespace BannerlordVR.VR
                 Clear();
                 VrLog.Error("TEST 332/370: picking up and holding failed; they are off for this session.", ex);
             }
-        }
-
-        /// <summary>TEST 370c: the two-hander the main hand let go of is dropped
-        /// once the off hand lets go of its shaft too.</summary>
-        private static void BothLetGo(Agent agent, BvrHandState mainState)
-        {
-            if (_mainLetGo == EquipmentIndex.None)
-                return;
-
-            // Changed, or the main grip is back on it (even one seen untracked).
-            if (agent.GetPrimaryWieldedItemIndex() != _mainLetGo || _down[(int)VrHandSlots.MainController])
-            {
-                _mainLetGo = EquipmentIndex.None;
-                return;
-            }
-
-            if (VrTwoHand.Gripping != null)
-                return;
-
-            EquipmentIndex slot = _mainLetGo;
-            _mainLetGo = EquipmentIndex.None;
-            Let(agent, VrHandSlots.MainController, VrWeaponHands.HandPoint(VrHandSlots.MainController, mainState),
-                slot, null);
         }
 
         /// <summary>TEST 370: the grip's state, with nothing done about it.</summary>
@@ -188,7 +167,8 @@ namespace BannerlordVR.VR
             // TEST 512d: a hand on a siege machine, the ladder, the tiller or the
             // rope holds too - both grips there opened the VR panel.
             bool left = hand == VrHand.Left;
-            if (VrSiege.Holds(left) || VrLadder.Holds(hand) || VrHelm.Holds(left) || VrRein.HeldBy == hand)
+            if (VrSiege.Holds(left) || VrLadder.Holds(hand) || VrHelm.Holds(left) || VrRein.HeldBy == hand
+                || VrNet.Holds(hand) || VrShipRope.Holds(hand))
                 return true;
 
             if (!HoldOn || _broken)
@@ -224,7 +204,27 @@ namespace BannerlordVR.VR
             string id = agent.Equipment[slot].Item?.StringId;
 
             bool home = VrHolsterView.Near(at, s => s == slot, out _);
-            bool threw = !home && VrThrow.Release(agent, hand, slot, role, seen);
+
+            // TEST 1125: an item the engine drops instead of sheathing (a torch:
+            // DropOnWeaponChange) is the real thing thrown - from where the hand
+            // showed it, at the hand's speed - not a copy flying home while the
+            // engine drops the real one at the animation's hand.
+            MissionWeapon letGo = agent.Equipment[slot];
+            bool engineDrops = !Heavy(letGo) && letGo.Item != null
+                               && letGo.Item.ItemFlags.HasAnyFlag(ItemFlags.DropOnWeaponChange | ItemFlags.DropOnAnyAction);
+            if (engineDrops)
+            {
+                MatrixFrame? from = null;
+                if (VrSkinnedWeapon.TryMeshWorld(role, out MatrixFrame mesh, out _))
+                {
+                    mesh.rotation.Orthonormalize();
+                    from = mesh;
+                }
+                VrPhysicalCombat.TryMotion((int)role, out _, out _, out _, out Vec3 spin, out _);
+                Patches.DropPatch.PendThrow(from, home ? Vec3.Zero : VrThrow.LetGoVelocity(hand), spin);
+            }
+
+            bool threw = !home && !engineDrops && VrThrow.Release(agent, hand, slot, role, seen);
 
             // TEST 474: a rock or pot let go without a throw falls where it is -
             // and can be taken off the ground again (Usable).
@@ -274,6 +274,10 @@ namespace BannerlordVR.VR
             if (!pressed)
                 _latched[i] = false;
 
+            // TEST 1543: a hand holding an arrow pulled out of the body holds only it.
+            if (Physics.StuckMissiles.OwnFollow(agent, hand, state, pressed, Carried(agent, hand) == EquipmentIndex.None))
+                return;
+
             // TEST 475: the off hand under the rock lets go of nothing but it.
             if (released && VrWeight.SupportHand == hand)
             {
@@ -292,16 +296,13 @@ namespace BannerlordVR.VR
             {
                 EquipmentIndex held = Carried(agent, hand);
 
-                // TEST 370c: a two-hander is let go only when BOTH hands are off
-                // it - the main grip let go to re-take or slide the grip (304g)
-                // while the off hand holds the shaft keeps it.
+                // A weapon held in both hands is let go only when BOTH are off it:
+                // the main hand letting go hands it to the off hand, which holds on
+                // as the main hand (370c kept it in the main hand instead).
                 if (held != EquipmentIndex.None && hand == VrHandSlots.MainController
                     && VrTwoHand.Gripping == VrHandSlots.OffController && held == agent.GetPrimaryWieldedItemIndex())
                 {
-                    _mainLetGo = held;
-                    if (Probe)
-                        VrLog.Info("TEST 370c: the main hand let go of '" + agent.Equipment[held].Item?.StringId
-                                   + "' but the off hand holds its shaft - kept until both let go.");
+                    VrHandSlots.HandOff();
                 }
                 else if (held != EquipmentIndex.None)
                 {
@@ -314,25 +315,30 @@ namespace BannerlordVR.VR
             if (!edge)
                 return;
 
-            // TEST 370c: the main hand coming back to the two-hander it let go of
-            // (its slide, if the off hand holds) - never a pickup or a holster.
-            if (hand == VrHandSlots.MainController && _mainLetGo != EquipmentIndex.None)
-            {
-                _mainLetGo = EquipmentIndex.None;
-                _latched[i] = true;
-                return;
-            }
-
             // Every other owner of this press goes first: a holster in reach (its
             // zone is last tick's), the two-hand grip, the bow's string, the
             // crossbow's loading hand.
             if (VrHolster.InZone(hand) || VrBow.StringController == hand || VrCrossbow.Claims(hand))
                 return;
-            if (hand == VrHandSlots.OffController && VrTwoHand.TwoHandable(agent, agent.GetPrimaryWieldedItemIndex()))
-                return;
-
             Mission mission = Mission.Current;
             Vec3 at = VrWeaponHands.HandPoint(hand, state);
+
+            // TEST 1543: an empty hand on an arrow stuck in you (or your shield) pulls it out.
+            if (Carried(agent, hand) == EquipmentIndex.None && Physics.StuckMissiles.OwnPull(agent, hand, state))
+            {
+                _latched[i] = true;
+                return;
+            }
+
+            // TEST 1035: the reins in reach beat the weapon's shaft - with any melee
+            // weapon two-handable (TEST 874), the off hand never got to take them.
+            if (hand == VrHandSlots.OffController && VrTwoHand.TwoHandable(agent, agent.GetPrimaryWieldedItemIndex()))
+            {
+                if (Carried(agent, hand) == EquipmentIndex.None && VrTwoHand.Gripping == null
+                    && VrRein.TryGrab(agent, hand, state, at))
+                    _latched[i] = true;
+                return;
+            }
 
             // TEST 475: the off hand under the carried rock steadies it.
             if (hand == VrHandSlots.OffController && VrWeight.Carrying
@@ -358,14 +364,20 @@ namespace BannerlordVR.VR
             // TEST 515: on a ballista or mangonel, the machine - no Use key.
             if (Carried(agent, hand) == EquipmentIndex.None
                 && (VrRein.TryMount(agent, hand, at) || VrRein.TryGrab(agent, hand, state, at)
-                    || VrLadder.TryGrab(agent, hand, at) || VrSiege.TryUse(agent, hand, at)))
+                    || VrLadder.TryGrab(agent, hand, at) || VrSiege.TryUse(agent, hand, at)
+                    || VrShipRope.TryHook(agent, hand, at)))
             {
                 _latched[i] = true;
                 return;
             }
 
             if (!PickupOn || !mission.IsMainAgentItemInteractionEnabled || agent.IsInWater() || agent.IsUsingGameObject)
+            {
+                // TEST 897: nothing to take - the grip holds the hand on what it presses.
+                if (Carried(agent, hand) == EquipmentIndex.None && VrWorldCollide.TryStick(hand))
+                    _latched[i] = true;
                 return;
+            }
 
             SpawnedItemEntity item = Nearest(agent, mission.Scene, at, 1f, out float distance);
 
@@ -378,12 +390,19 @@ namespace BannerlordVR.VR
                     return;
                 }
 
+                // TEST 897: nothing to take - the grip holds the hand on what it presses.
+                if (Carried(agent, hand) == EquipmentIndex.None && VrWorldCollide.TryStick(hand))
+                {
+                    _latched[i] = true;
+                    return;
+                }
+
                 Miss(hand, at, item, distance);
                 return;
             }
 
             HandRole role = RoleFor(item.WeaponCopy.Item);
-            VrHand wanted = role == HandRole.Main ? VrHandSlots.MainController : VrHandSlots.OffController;
+            VrHand wanted = VrHandSlots.Take(agent, role, hand);
             if (wanted != hand)
             {
                 VrLog.Info("TEST 332: '" + item.WeaponCopy.Item?.StringId + "' is held in the " + role
@@ -402,6 +421,234 @@ namespace BannerlordVR.VR
             }
 
             PickUp(agent, item, role, hand, distance);
+        }
+
+        private static readonly bool StyleOn = VrConfig.Bool("grip_style_usage", true);
+        private static string _styleWas;
+
+        // TEST 1502: a quick click of the physical index trigger flips the weapon that
+        // hand holds; held past grip_flip_tap_ms it is the trigger's normal key, late.
+        private static readonly bool FlipTapOn = VrConfig.Bool("grip_flip_tap", true);
+        private static readonly float FlipAfterStuckS = VrConfig.Float("grip_flip_after_stuck_s", 1.5f);
+        private static readonly long TapTicks = (long)(Stopwatch.Frequency * VrConfig.Float("grip_flip_tap_ms", 250f) / 1000f);
+        private static readonly long[] _tapAt = new long[2];   // 0: no click pending
+        private static readonly bool[] _tapDown = new bool[2], _tapFull = new bool[2];
+        private const float TapDown = 0.08f, TapUp = 0.03f;   // TEST 1505: any travel the game could see
+
+        /// <summary>TEST 1502: the throwing weapon (slot + item) held in its melee
+        /// usage - a throwing item's flip, which never turns it in the hand.</summary>
+        private static string _meleeKey;
+
+        /// <summary>
+        /// TEST 1502, from VrGamepad per hand per frame: true while this trigger press
+        /// may still be a click on a held weapon, so the game must not see it yet. A
+        /// release inside the window flips; a press past it goes to the game.
+        /// </summary>
+        internal static bool FlipTap(bool left, BvrHandState h)
+        {
+            // TEST 1505: the window opens on the first travel - the game takes a half
+            // press (gamepad_grip/gamepad_trigger 0.5, the analog trigger from 0.01), and
+            // a fast half press opened the order menu. Only a press that reached Down
+            // (a full click) flips.
+            int i = left ? 0 : 1;
+            float v = NativeMethods.PhysicalTrigger(h);
+            bool down = v >= (_tapDown[i] ? TapUp : TapDown);
+            bool edge = down && !_tapDown[i];
+            _tapDown[i] = down;
+            long now = Stopwatch.GetTimestamp();
+            if (edge)
+                _tapFull[i] = false;
+            _tapFull[i] |= v >= Down;
+
+            try
+            {
+                // TEST 1503: every quick click in a fight is held back, with or without a
+                // weapon - an empty left hand's fast click opened the order menu.
+                if (edge)
+                    _tapAt[i] = FlipTapOn && !_broken && h.IsActive != 0 && TapGate(left ? VrHand.Left : VrHand.Right) ? now : 0;
+                if (_tapAt[i] == 0)
+                    return false;
+
+                if (down)
+                {
+                    if (now - _tapAt[i] < TapTicks)
+                        return true;
+                    _tapAt[i] = 0;   // a hold: the game has it from now on
+                    return false;
+                }
+
+                _tapAt[i] = 0;
+                if (_tapFull[i] && Flippable(left ? VrHand.Left : VrHand.Right))
+                    Flip(Mission.Current.MainAgent, left ? VrHand.Left : VrHand.Right, h);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _tapAt[i] = 0;
+                VrLog.Error("TEST 1502: the trigger flip failed.", ex);
+                return false;
+            }
+        }
+
+        /// <summary>TEST 1502: what this controller's flip would turn - the slot and the
+        /// role holding it (the off hand on a two-hand grip flips the main weapon).</summary>
+        private static EquipmentIndex FlipSlot(Agent agent, VrHand hand, out HandRole role)
+        {
+            role = HandRole.Main;
+            if (VrTwoHand.Gripping == hand)
+                return agent.GetPrimaryWieldedItemIndex();
+            EquipmentIndex slot = Carried(agent, hand);
+            if (slot != EquipmentIndex.None && slot != agent.GetPrimaryWieldedItemIndex())
+                role = HandRole.Off;
+            return slot;
+        }
+
+        /// <summary>TEST 1503: in a fight, on foot or mounted, with the trigger nobody
+        /// else's (no menu, order menu, laser, helm, crossbow, siege machine, bowstring).</summary>
+        private static bool TapGate(VrHand hand)
+        {
+            Agent agent = Mission.Current?.MainAgent;
+            return VrHolster.Ready(agent) && !VrWeaponHands.Paused() && !VrMissionPhase.Deploying
+                   && !VrMissionPhase.OrderMenuOpen && !VrMissionPhase.UiMenuOpen && !VrMenu.Open && !VrLaser.Active
+                   && !VrHelm.Piloting && !VrCrossbow.Active && !VrSiege.TriggerOwned(hand == VrHand.Left)
+                   && VrBow.StringController != hand;
+        }
+
+        private static bool Flippable(VrHand hand)
+        {
+            Agent agent = Mission.Current?.MainAgent;
+            if (!TapGate(hand))
+                return false;
+            EquipmentIndex slot = FlipSlot(agent, hand, out HandRole role);
+            // TEST 1550: a weapon stuck in the ground (or just pulled out) is not
+            // flipped - the hand turned to pull a reversed plant out brushed the
+            // index trigger, and the click flipped it to the plain grip.
+            if (VrWorldCollide.StuckWithin(role, FlipAfterStuckS))
+                return false;
+            return slot != EquipmentIndex.None && FlipKind(agent.Equipment[slot]) != 0;
+        }
+
+        /// <summary>TEST 1502: 0 not flipped (shields, bows, crossbows, rocks); 1 turned
+        /// in the hand (a reversed grip, TEST 1500); 2 a throwing weapon with no
+        /// backwards usage - only its usage changes, thrown to melee, since its
+        /// melee hold already looks right (an axe).</summary>
+        internal static int FlipKind(MissionWeapon w)
+        {
+            if (w.IsEmpty || w.Item?.Weapons == null || Heavy(w))
+                return 0;
+            ItemObject.ItemTypeEnum t = w.Item.ItemType;
+            if (t == ItemObject.ItemTypeEnum.Shield || t == ItemObject.ItemTypeEnum.Bow || t == ItemObject.ItemTypeEnum.Crossbow)
+                return 0;
+            bool melee = false, back = false;
+            foreach (WeaponComponentData u in w.Item.Weapons)
+            {
+                melee |= u != null && u.IsMeleeWeapon;
+                back |= u != null && u.WeaponFlags.HasAnyFlag(WeaponFlags.HeldBackwards);
+            }
+            if (!melee)
+                return 0;
+            return VrThrow.ThrownUsage(w) >= 0 && !back ? 2 : 1;
+        }
+
+        /// <summary>TEST 1502: a throwing weapon taken reversed (TEST 1500) goes melee instead.</summary>
+        internal static void SetMelee(Agent agent, EquipmentIndex slot)
+        {
+            _meleeKey = slot + agent.Equipment[slot].Item?.StringId;
+        }
+
+        private static void Flip(Agent agent, VrHand hand, BvrHandState h)
+        {
+            EquipmentIndex slot = FlipSlot(agent, hand, out HandRole role);
+            if (slot == EquipmentIndex.None)
+                return;
+            MissionWeapon w = agent.Equipment[slot];
+            int kind = FlipKind(w);
+            string key = slot + w.Item?.StringId;
+            bool now;
+            if (kind == 2 && role == HandRole.Main)
+            {
+                now = _meleeKey != key;
+                _meleeKey = now ? key : null;
+            }
+            else if (kind != 1 || !VrSkinnedWeapon.ToggleReversed(role, out now))
+                return;
+
+            bool thrown = VrThrow.ThrownUsage(w) >= 0;
+            VrCombatSound.Play(Mission.Current, "event:/mission/combat/equip/"
+                               + (thrown ? "throwing_switch_usage" : "spear_switch_usage"),
+                               VrWeaponHands.HandPoint(hand, h), agent.Index, -1);
+            NativeMethods.bvr_trigger_haptic((int)hand, 0.35f, 0.04f);
+            VrLog.Info("TEST 1502: " + hand + " trigger click - '" + w.Item?.StringId + "' "
+                       + (kind == 2 ? (now ? "to its melee usage (not turned)" : "back to its thrown usage")
+                                    : (now ? "flipped to a reversed grip" : "flipped back to the plain grip")) + ".");
+        }
+
+        /// <summary>
+        /// TEST 1501: how the hands hold the main weapon picks its vanilla usage, as
+        /// if the alternative-usage key were pressed - reversed (TEST 1500) takes a
+        /// HeldBackwards usage (the dagger's stab grip), both hands on it a
+        /// NotUsableWithOneHand one, one hand the one-handed one. Only weapons that
+        /// have such a usage change; the VR body is not touched (no switch action is
+        /// played - the usage is set directly, as VrThrow does). Acts only when the
+        /// hold changes, so the vanilla key still works in between.
+        /// </summary>
+        private static void Style(Agent agent)
+        {
+            EquipmentIndex slot = agent.GetPrimaryWieldedItemIndex();
+            MissionWeapon w = slot == EquipmentIndex.None ? MissionWeapon.Invalid : agent.Equipment[slot];
+            string key = w.IsEmpty ? null : slot + w.Item?.StringId;
+            if (key != _meleeKey)
+                _meleeKey = null;   // TEST 1502: let go, thrown or put away - the next one starts thrown
+            if (!StyleOn || w.IsEmpty || w.Item?.Weapons == null || w.Item.Weapons.Count < 2
+                || w.CurrentUsageItem == null || FlipKind(w) == 0)
+            {
+                _styleWas = null;
+                return;
+            }
+
+            bool back = VrSkinnedWeapon.Reversed(HandRole.Main);
+            bool two = VrTwoHand.Gripping != null;
+            // TEST 1502: a throwing weapon is thrown-usage unless flipped to melee.
+            int thrownUsage = VrThrow.ThrownUsage(w);
+            bool melee = thrownUsage < 0 || back || _meleeKey == key;
+            string now = key + back + two + melee;
+            if (now == _styleWas)
+                return;
+
+            int want = melee ? StyleUsage(w, back, two) : thrownUsage;
+            if (want != w.CurrentUsageIndex)
+            {
+                agent.SetUsageIndexOfWeaponInSlotAsClient(slot, want);
+                if (agent.Equipment[slot].CurrentUsageIndex != want)
+                    return;   // refused now (mid-action): tried again next tick
+                VrLog.Info("TEST 1501: '" + w.Item.StringId + "' held " + (back ? "reversed" : melee ? "plain" : "to throw") + " in "
+                           + (two ? "both hands" : "one hand") + " - usage " + w.CurrentUsageIndex + " -> " + want
+                           + " (" + agent.Equipment[slot].CurrentUsageItem?.WeaponDescriptionId + ").");
+            }
+            _styleWas = now;
+        }
+
+        /// <summary>TEST 1501, pure: the melee usage that best matches the hold -
+        /// backwards first, then one/two hands; a tie keeps the current usage.</summary>
+        internal static int StyleUsage(MissionWeapon w, bool back, bool two)
+        {
+            int best = w.CurrentUsageIndex;
+            int bestScore = -1;
+            for (int k = 0; k < w.Item.Weapons.Count; k++)
+            {
+                WeaponComponentData u = w.Item.Weapons[k];
+                if (u == null || !u.IsMeleeWeapon)
+                    continue;
+                int score = (u.WeaponFlags.HasAnyFlag(WeaponFlags.HeldBackwards) == back ? 4 : 0)
+                            + (u.WeaponFlags.HasAnyFlag(WeaponFlags.NotUsableWithOneHand) == two ? 2 : 0)
+                            + (k == w.CurrentUsageIndex ? 1 : 0);
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    best = k;
+                }
+            }
+            return best;
         }
 
         /// <summary>TEST 474: a siege rock or fire pot - WeaponClass.Boulder, the
@@ -457,7 +704,7 @@ namespace BannerlordVR.VR
                 return true;
             }
 
-            VrHand wanted = RoleFor(given) == HandRole.Main ? VrHandSlots.MainController : VrHandSlots.OffController;
+            VrHand wanted = VrHandSlots.Take(agent, RoleFor(given), hand);
             if (wanted != hand)
             {
                 VrLog.Info("TEST 474 pile: '" + given.StringId + "' is taken with the " + wanted + " hand.");
@@ -575,12 +822,38 @@ namespace BannerlordVR.VR
                 : agent.GetOffhandWieldedItemIndex();
             bool inHand = now != EquipmentIndex.None && agent.Equipment[now].Item == taken;
             if (inHand)
+            {
                 VrSkinnedWeapon.Glide(role, visual);
+                VrSkinnedWeapon.GrabbedAt(role, visual);   // TEST 1500: reversed if the hand took it so
+            }
 
             NativeMethods.bvr_trigger_haptic((int)hand, 0.6f, 0.06f);
             VrLog.Info("TEST 332 pickup: " + hand + " took '" + taken?.StringId + "' from " + F(distance)
                        + " m, slot " + (slot == EquipmentIndex.None ? "auto" : slot.ToString()) + " (" + why + "); "
                        + (inHand ? "in the " + role + " hand, gliding in." : "not wielded (ammo or a slot change)."));
+        }
+
+        /// <summary>TEST 1611: the bow's string hand on an arrow lying on the ground or
+        /// stuck in an object (a ground item to the engine): vanilla's pickup puts it
+        /// in the quiver. One box query on the press - nothing per frame.</summary>
+        internal static bool PickArrow(Agent agent, VrHand hand, Vec3 at, float reach, out string note)
+        {
+            note = "";
+            Mission mission = Mission.Current;
+            if (_broken || mission?.Scene == null || !mission.IsMainAgentItemInteractionEnabled)
+                return false;
+            SpawnedItemEntity item = Nearest(agent, mission.Scene, at, reach, out float distance);
+            if (item == null || distance > reach)
+                return false;
+            if (item.WeaponCopy.Item?.Type != ItemObject.ItemTypeEnum.Arrows)
+            {
+                note = "the nearest ground item is '" + item.WeaponCopy.Item?.StringId + "', not an arrow";
+                return false;
+            }
+            note = "took '" + item.WeaponCopy.Item.StringId + "' " + (item.IsStuckMissile() ? "stuck in the world" : "off the ground")
+                   + " at " + F(distance) + " m";
+            PickUp(agent, item, HandRole.Main, hand, distance);
+            return true;
         }
 
         /// <summary>The nearest pickable weapon to `at` within `radius`, by the
@@ -673,6 +946,10 @@ namespace BannerlordVR.VR
             if (item == null)
                 return HandRole.Main;
             if (item.ItemType == ItemObject.ItemTypeEnum.Shield)
+                return HandRole.Off;
+            // TEST 1125: the engine wields these in the off hand (a torch) - taken as
+            // main, the controller that gripped it lost it to the other at once.
+            if (item.ItemFlags.HasAnyFlag(ItemFlags.ForceAttachOffHandPrimaryItemBone))
                 return HandRole.Off;
             if (VrHandSlots.BowInOffHand
                 && (item.ItemType == ItemObject.ItemTypeEnum.Bow || item.ItemType == ItemObject.ItemTypeEnum.Crossbow))

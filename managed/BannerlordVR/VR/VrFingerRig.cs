@@ -768,6 +768,236 @@ namespace BannerlordVR.VR
             }
         }
 
+        /// <summary>
+        /// TEST 870: the digit's three rigid moves (Posed with one bone's weight each)
+        /// in BIND space - rest-axes Posed conjugated by the hand's rest frame, slide
+        /// (rest axes) folded in - as three row-major 3x4s into dst from offset on.
+        /// The GPU blends them by the bone weights: bind (1 - sum w) + sum w_k T_k bind,
+        /// which is exactly a copy's rest.origin + rest x (Apply(local, w) + slide sum w).
+        /// </summary>
+        public static void BindJoints(Fit fit, int digit, Vec3 angles, Vec3 turn, Vec3 slide, MatrixFrame rest,
+                                      float[] dst, int offset)
+        {
+            var posed = new Posed(fit, digit, angles, turn);
+            for (int k = 0; k < 3; k++)
+            {
+                var w = new Vec3(k == 0 ? 1f : 0f, k == 1 ? 1f : 0f, k == 2 ? 1f : 0f);
+                Vec3 F(Vec3 b) => rest.origin + rest.rotation.TransformToParent(
+                    posed.Apply(rest.rotation.TransformToLocal(b - rest.origin), w) + slide);
+                Vec3 o = F(Vec3.Zero);
+                Vec3 x = F(new Vec3(1f, 0f, 0f)) - o, y = F(new Vec3(0f, 1f, 0f)) - o, z = F(new Vec3(0f, 0f, 1f)) - o;
+                int f = offset + k * 12;
+                dst[f] = x.x; dst[f + 1] = y.x; dst[f + 2] = z.x; dst[f + 3] = o.x;
+                dst[f + 4] = x.y; dst[f + 5] = y.y; dst[f + 6] = z.y; dst[f + 7] = o.y;
+                dst[f + 8] = x.z; dst[f + 9] = y.z; dst[f + 10] = z.z; dst[f + 11] = o.z;
+            }
+        }
+
+        /// <summary>TEST 872: a digit's three joint angles (radians) at curl c in
+        /// [-1, 1] - 0 .. 1 relaxed to fist as Angles, below 0 on toward backDeg (a
+        /// finger pressed flat bends back a little).</summary>
+        public static Vec3 CurlAngles(Vec3 relaxDeg, Vec3 fistDeg, Vec3 backDeg, float c)
+        {
+            if (c >= 0f)
+                return Angles(relaxDeg, fistDeg, c);
+
+            const float rad = (float)(Math.PI / 180.0);
+            c = Math.Max(-1f, c);
+            return (relaxDeg + (relaxDeg - backDeg) * c) * rad;
+        }
+
+        /// <summary>TEST 872: a digit's tip in the hand's rest axes (a mitten's block ends at MittenTip).</summary>
+        public static Vec3 Tip(Fit fit, int digit) =>
+            fit.Mitten && digit == 2 ? fit.MittenTip : fit.Joint[digit, 0] + fit.Dir[digit] * fit.Length[digit];
+
+        /// <summary>The thumb lifts away from the palm instead of reversing its
+        /// opposition axis like a long finger. Other digits keep their spread.</summary>
+        public static Vec3 ContactTurn(Fit fit, int digit, float restFrac, float fistFrac, float curl)
+        {
+            if (digit != 0)
+                return fit.Normal * Spread(fit, digit, restFrac, fistFrac, curl);
+            if (curl >= 0f)
+                return Vec3.Zero;
+
+            Vec3 axis = Vec3.CrossProduct(fit.Normal, fit.Dir[0]);
+            if (axis.Normalize() < 0.1f)
+                return Vec3.Zero;
+            return axis * (Math.Min(1f, -curl) * (float)(Math.PI / 6.0));
+        }
+
+        /// <summary>
+        /// TEST 872 ("stop and conform"): the curl nearest `target` at which no
+        /// moving point of the digit - its two upper joints, the middle of each bone
+        /// and its tip, each a ball of radius r - lies inside any of the surfaces
+        /// around the hand (planes n.p = o, n out of the surface, world space);
+        /// `hand` carries the rest axes into the world. A finger closing onto a
+        /// surface stops on it; one already in it takes the nearer clear bend,
+        /// upward toward -1 or downward toward 1, according to the contact angle.
+        /// Neither direction clear: the pose with the least penetration.
+        /// TEST 878: a free finger with a surface below it curls on down onto it
+        /// (up to `drape` of a curl further) - it lies on what the hand rests on.
+        /// </summary>
+        public static float Conform(Fit fit, int digit, Vec3 relaxDeg, Vec3 fistDeg, Vec3 backDeg, float restFrac,
+                                    float fistFrac, MatrixFrame hand, Vec3[] n, float[] o, int count, float r, float target,
+                                    float drape = 0f)
+        {
+            int bend = 0;
+            return Conform(fit, digit, relaxDeg, fistDeg, backDeg, restFrac, fistFrac, hand, n, o, count, r, target,
+                           drape, ref bend);
+        }
+
+        /// <summary>
+        /// TEST 921 ("bend like a real object"): as above, but a finger already in a
+        /// surface bends the way the surface PUSHES it - back when it presses on the
+        /// pad side, curled when it presses on the back of the finger - and keeps
+        /// bending that way for as long as the contact lasts. `bend` carries that
+        /// way between frames (-1 back, 1 curled, 0 not touching / decide now). The
+        /// nearest clear bend alone flipped a finger held back by the blade into a
+        /// fist once the blade came close enough that curling was nearer.
+        /// </summary>
+        public static float Conform(Fit fit, int digit, Vec3 relaxDeg, Vec3 fistDeg, Vec3 backDeg, float restFrac,
+                                    float fistFrac, MatrixFrame hand, Vec3[] n, float[] o, int count, float r, float target,
+                                    float drape, ref int bend)
+        {
+            if (count <= 0)
+            {
+                bend = 0;
+                return target;
+            }
+
+            float Clearance(float c)
+            {
+                Vec3 turn = ContactTurn(fit, digit, restFrac, fistFrac, c);
+                var posed = new Posed(fit, digit, CurlAngles(relaxDeg, fistDeg, backDeg, c), turn);
+                Vec3 j0 = fit.Joint[digit, 0], j1 = fit.Joint[digit, 1], j2 = fit.Joint[digit, 2], tip = Tip(fit, digit);
+                float clearance = float.PositiveInfinity;
+                for (int k = 0; k < 5; k++)
+                {
+                    Vec3 local = k == 0 ? posed.Apply((j0 + j1) * 0.5f, new Vec3(1f, 0f, 0f))
+                               : k == 1 ? posed.Apply(j1, new Vec3(1f, 0f, 0f))
+                               : k == 2 ? posed.Apply((j1 + j2) * 0.5f, new Vec3(0f, 1f, 0f))
+                               : k == 3 ? posed.Apply(j2, new Vec3(0f, 1f, 0f))
+                               : posed.Apply(tip, new Vec3(0f, 0f, 1f));
+                    Vec3 w = hand.TransformToParent(local);
+                    for (int i = 0; i < count; i++)
+                    {
+                        clearance = Math.Min(clearance, Vec3.DotProduct(w, n[i]) - o[i]);
+                    }
+                }
+
+                return clearance;
+            }
+
+            bool Blocked(float c) => Clearance(c) < r;
+
+            float lo, hi;
+            if (!Blocked(target))
+            {
+                bend = 0;
+                float end = Math.Min(1f, target + drape);
+                if (drape <= 0f || end <= target)
+                    return target;
+
+                lo = hi = target;
+                // shortcut: eight arc samples find the first contact; refine if grazing contacts are missed.
+                for (int step = 1; step <= 8; step++)
+                {
+                    hi = target + (end - target) * step / 8f;
+                    if (Blocked(hi))
+                        break;
+                    lo = hi;
+                }
+
+                if (lo == hi)
+                    return target;
+
+                for (int it = 0; it < 7; it++)
+                {
+                    float mid = (lo + hi) * 0.5f;
+                    if (Blocked(mid))
+                        hi = mid;
+                    else
+                        lo = mid;
+                }
+
+                return lo;
+            }
+
+            float atTarget = Clearance(target);
+
+            // The first contact frame: the way the surface pushes - whichever way of
+            // bending takes the finger out of it. Kept until the contact ends.
+            if (bend == 0)
+            {
+                const float Probe = 0.05f;
+                float more = Clearance(Math.Min(1f, target + Probe)), less = Clearance(Math.Max(-1f, target - Probe));
+                bend = target >= 1f ? -1 : target <= -1f ? 1 : more > less + 1e-5f ? 1 : less > more + 1e-5f ? -1 : 0;
+            }
+
+            // Out of the surface that way, or else as far out as that way gets
+            // (still that way - never a flip to the other side).
+            float Escape(float end, out float least, out float leastGap)
+            {
+                least = target;
+                leastGap = atTarget;
+                float blocked = target;
+                // shortcut: sample each bend direction eight times; refine if grazing contacts are missed.
+                for (int step = 1; step <= 8; step++)
+                {
+                    float clear = target + (end - target) * step / 8f;
+                    float gap = Clearance(clear);
+                    if (gap > leastGap)
+                    {
+                        least = clear;
+                        leastGap = gap;
+                    }
+
+                    if (gap < r)
+                    {
+                        blocked = clear;
+                        continue;
+                    }
+
+                    for (int it = 0; it < 7; it++)
+                    {
+                        float mid = (blocked + clear) * 0.5f;
+                        if (Blocked(mid))
+                            blocked = mid;
+                        else
+                            clear = mid;
+                    }
+
+                    return clear;
+                }
+
+                return float.NaN;
+            }
+
+            if (bend != 0)
+            {
+                float way = Escape(bend, out float least, out float _);
+                return float.IsNaN(way) ? least : way;
+            }
+
+            // No push either way (the surface does not care how the finger bends):
+            // the nearer clear bend, and that way from now on.
+            float up = Escape(-1f, out float upLeast, out float upGap), down = Escape(1f, out float downLeast, out float downGap);
+            if (float.IsNaN(up) && float.IsNaN(down))
+            {
+                bend = upGap > downGap ? -1 : 1;
+                return upGap > downGap ? upLeast : downLeast;
+            }
+
+            bend = float.IsNaN(down) || (!float.IsNaN(up) && target - up <= down - target) ? -1 : 1;
+            return bend < 0 ? up : down;
+        }
+
+        /// <summary>TEST 870: point b through the 3x4 at dst[f].</summary>
+        public static Vec3 Through(float[] m, int f, Vec3 b) =>
+            new Vec3(m[f] * b.x + m[f + 1] * b.y + m[f + 2] * b.z + m[f + 3],
+                     m[f + 4] * b.x + m[f + 5] * b.y + m[f + 6] * b.z + m[f + 7],
+                     m[f + 8] * b.x + m[f + 9] * b.y + m[f + 10] * b.z + m[f + 11]);
+
         /// <summary>TEST 488: how far a finger turns toward the middle finger at
         /// curl c - restFrac of its modelled splay taken back when open, fistFrac
         /// in a fist. Radians; 0 for the thumb and the middle finger.</summary>

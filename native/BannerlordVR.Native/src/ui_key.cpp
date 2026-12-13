@@ -28,7 +28,7 @@ struct CsGuard
     ID3D11DeviceContext* c;
     ID3D11ComputeShader* cs = nullptr;
     ID3D11Buffer* cb = nullptr;
-    ID3D11ShaderResourceView* srv[2] = {};
+    ID3D11ShaderResourceView* srv[10] = {};   /* 10: the monitor view (TEST 1300/1303) */
     ID3D11UnorderedAccessView* uav = nullptr;
     ID3D11SamplerState* smp = nullptr;
 
@@ -36,7 +36,7 @@ struct CsGuard
     {
         c->CSGetShader(&cs, nullptr, nullptr);
         c->CSGetConstantBuffers(0, 1, &cb);
-        c->CSGetShaderResources(0, 2, srv);
+        c->CSGetShaderResources(0, 10, srv);
         c->CSGetUnorderedAccessViews(0, 1, &uav);
         c->CSGetSamplers(0, 1, &smp);
     }
@@ -44,15 +44,15 @@ struct CsGuard
     ~CsGuard()
     {
         ID3D11UnorderedAccessView* noUav = nullptr;
-        ID3D11ShaderResourceView* noSrv[2] = {};
+        ID3D11ShaderResourceView* noSrv[10] = {};
         const UINT keep = static_cast<UINT>(-1);
         c->CSSetUnorderedAccessViews(0, 1, &noUav, &keep);
-        c->CSSetShaderResources(0, 2, noSrv);
+        c->CSSetShaderResources(0, 10, noSrv);
 
         c->CSSetShader(cs, nullptr, 0);
         c->CSSetConstantBuffers(0, 1, &cb);
         c->CSSetSamplers(0, 1, &smp);
-        c->CSSetShaderResources(0, 2, srv);
+        c->CSSetShaderResources(0, 10, srv);
         c->CSSetUnorderedAccessViews(0, 1, &uav, &keep);
 
         if (cs) cs->Release();
@@ -140,57 +140,137 @@ void main(uint3 tid : SV_DispatchThreadID)
 )HLSL";
 
 /* ---------------------------------------------------------------------------
- * The mirror.
+ * The monitor view (TEST 1300).
  *
- * Scales the eye image to the monitor with its aspect preserved and puts the
- * keyed interface on top. Nearest-sample rather than filtered: the eye target
- * is far larger than the monitor in both axes, so this is a downscale, and a
- * point sample of a downscale is sharp where a bilinear one would be soft. It
- * does alias on thin geometry, which is a fair trade for a mirror nobody is
- * wearing.
+ * The window is a camera of its own: every window pixel casts a ray through
+ * the window camera (its own orientation - the head, smoothed - and its own
+ * tangents: 16:9 or square, zoomed), turned into the eye image's frame and
+ * sampled there. The difference between the two orientations is a pure
+ * rotation, so this is exact for anything at any depth - the smoothing costs
+ * one dispatch at the window's size and nothing in the headset.
+ *
+ * Four bilinear taps per pixel: the eye has more pixels per degree than the
+ * window, more so vertically (its pixels are not square), so one tap aliases.
+ *
+ * The interface goes on top in two parts. The world labels (the split's world
+ * page) are hit where the ray meets their quad in the room, exactly where the
+ * headset shows them; the HUD page (or, with no split, the whole interface) is
+ * flat in the window.
  * ------------------------------------------------------------------------- */
 const char* kMirrorShader = R"HLSL(
 Texture2D<float4>   Eye : register(t0);
 Texture2D<float4>   Ui  : register(t1);
+// TEST 1303: the headset's quads, bottom to top - interface, HUD, hand panels,
+// menu screen, the VR panel, the laser.
+Texture2D<float4>   Q0 : register(t2);
+Texture2D<float4>   Q1 : register(t3);
+Texture2D<float4>   Q2 : register(t4);
+Texture2D<float4>   Q3 : register(t5);
+Texture2D<float4>   Q4 : register(t6);
+Texture2D<float4>   Q5 : register(t7);
+Texture2D<float4>   Q6 : register(t8);
+Texture2D<float4>   Q7 : register(t9);
 RWTexture2D<float4> Dst : register(u0);
+SamplerState        Lin : register(s0);
 
 cbuffer Params : register(b0)
 {
-    float2 DstSize;
-    float2 EyeSize;
-    float2 Scale;    // destination uv -> eye uv
-    float2 Offset;   // the letterbox shift
-    float2 UiSize;   // the interface's own pixels, which are no longer the monitor's
+    float4 Size;            // window w, h
+    float4 Rect;            // the picture in the window, px x y w h
+    float4 Tan;             // window camera tangents l r u d
+    float4 EyeTan;          // eye image tangents l r u d
+    float4 M0, M1, M2;      // window ray -> eye frame, rows
+    float4 AxX, AxY, AxZ;   // window camera axes in the room
+    float4 EyePos;
+    float4 Quads[40];       // 8 x (centre, right/width, up/height, normal - w 1 drawn, sub-rect)
+    float4 UiDst;           // the flat interface in the window, px (w 0 = none)
+    float4 UiUv;            // its sub-rect u0 v0 du dv
 };
+
+float3 Ray(float2 pix)
+{
+    float2 r = (pix - Rect.xy) / Rect.zw;
+    return float3(lerp(Tan.x, Tan.y, r.x), lerp(Tan.z, Tan.w, r.y), -1.0);
+}
+
+float3 EyeAt(float2 pix)
+{
+    if (EyeTan.y <= EyeTan.x)
+        return float3(0, 0, 0);   // a menu frame: no world, as in the headset
+    float3 v = Ray(pix);
+    float3 e = float3(dot(M0.xyz, v), dot(M1.xyz, v), dot(M2.xyz, v));
+    if (e.z > -1e-4)
+        return float3(0, 0, 0);
+    float2 t = e.xy / -e.z;
+    float2 uv = float2((t.x - EyeTan.x) / (EyeTan.y - EyeTan.x),
+                       (t.y - EyeTan.z) / (EyeTan.w - EyeTan.z));
+    return Eye.SampleLevel(Lin, uv, 0).rgb;   // clamped: a lagging edge smears, never goes black
+}
+
+// Quad i over c, where the ray d from the eye meets it (premultiplied, as the
+// compositor takes a quad).
+float3 OverQuad(uint i, Texture2D<float4> t, float3 d, float3 c)
+{
+    float4 QC = Quads[i * 5], QX = Quads[i * 5 + 1], QY = Quads[i * 5 + 2], QN = Quads[i * 5 + 3];
+    float4 Uv = Quads[i * 5 + 4];
+    if (QN.w < 0.5)
+        return c;
+    float den = dot(d, QN.xyz);
+    if (abs(den) < 1e-6)
+        return c;
+    float t0 = dot(QC.xyz - EyePos.xyz, QN.xyz) / den;
+    float3 p = EyePos.xyz + d * t0 - QC.xyz;
+    float2 q = float2(dot(p, QX.xyz) + 0.5, 0.5 - dot(p, QY.xyz));
+    if (t0 <= 0 || any(q < 0.0) || any(q > 1.0))
+        return c;
+    float4 u = t.SampleLevel(Lin, Uv.xy + q * Uv.zw, 0);
+    if (QN.w > 1.5)
+        u.a = 1.0;   // submitted without the alpha-blend bit: opaque
+    return c * (1.0 - u.a) + u.rgb;
+}
 
 [numthreads(8, 8, 1)]
 void main(uint3 tid : SV_DispatchThreadID)
 {
-    if (tid.x >= (uint)DstSize.x || tid.y >= (uint)DstSize.y)
+    if (tid.x >= (uint)Size.x || tid.y >= (uint)Size.y)
         return;
 
-    float2 uv = (float2(tid.xy) + 0.5) / DstSize;
-    float2 euv = uv * Scale + Offset;
-
-    // Outside the fitted rectangle is the letterbox, and it is black rather
-    // than a clamped edge pixel smeared down the side of the screen.
+    float2 pix = float2(tid.xy) + 0.5;
     float3 c = float3(0, 0, 0);
+    float2 r = (pix - Rect.xy) / Rect.zw;
 
-    if (euv.x >= 0.0 && euv.x <= 1.0 && euv.y >= 0.0 && euv.y <= 1.0)
+    if (all(r >= 0.0) && all(r <= 1.0))
     {
-        int2 ep = int2(euv * EyeSize);
-        ep = clamp(ep, int2(0, 0), int2(EyeSize) - int2(1, 1));
-        c = Eye.Load(int3(ep, 0)).rgb;
+        c = 0.25 * (EyeAt(pix + float2(-0.25, -0.25)) + EyeAt(pix + float2(0.25, -0.25)) +
+                    EyeAt(pix + float2(-0.25, 0.25)) + EyeAt(pix + float2(0.25, 0.25)));
+
     }
 
-    // TEST 299: the interface is no longer necessarily the monitor's size. When
-    // it is drawn into our own dense target it covers the same rectangle in far
-    // more pixels, so the monitor samples it by ratio rather than one to one.
-    // UiSize == DstSize gives back exactly the old Load.
-    int2 up = int2((float2(tid.xy) + 0.5) * (UiSize / DstSize));
-    up = clamp(up, int2(0, 0), int2(UiSize) - int2(1, 1));
-    float4 u = Ui.Load(int3(up, 0));
-    c = lerp(c, u.rgb, u.a);
+    // The flat screen's own image (not the window): the whole interface, flat.
+    if (UiDst.z > 0.0)
+    {
+        float2 s = (pix - UiDst.xy) / UiDst.zw;
+        if (all(s >= 0.0) && all(s <= 1.0))
+        {
+            float4 u = Ui.SampleLevel(Lin, UiUv.xy + s * UiUv.zw, 0);
+            c = c * (1.0 - u.a) + u.rgb;
+        }
+    }
+
+    // TEST 1303: every quad the headset shows, where the ray meets it.
+    if (all(r >= 0.0) && all(r <= 1.0))
+    {
+        float3 v = Ray(pix);
+        float3 d = v.x * AxX.xyz + v.y * AxY.xyz + v.z * AxZ.xyz;
+        c = OverQuad(0, Q0, d, c);
+        c = OverQuad(1, Q1, d, c);
+        c = OverQuad(2, Q2, d, c);
+        c = OverQuad(3, Q3, d, c);
+        c = OverQuad(4, Q4, d, c);
+        c = OverQuad(5, Q5, d, c);
+        c = OverQuad(6, Q6, d, c);
+        c = OverQuad(7, Q7, d, c);
+    }
 
     Dst[tid.xy] = float4(c, 1.0);
 }
@@ -317,7 +397,8 @@ void main(uint3 tid : SV_DispatchThreadID)
     if (lit < Threshold)
         bin = c.a < 0.5 ? 0 : 1;
     else if (lit >= Threshold + Softness)
-        bin = c.a >= 0.5 ? 2 : 3;
+        bin = c.a > 0.02 ? 2 : 3;   /* TEST 1570: any coverage - a see-through widget (the palette
+                                       at hand_ui_backdrop_alpha 0.2) is real alpha, not missing alpha */
     else
         return;
     Counts.InterlockedAdd(bin * 4, 1);
@@ -326,13 +407,10 @@ void main(uint3 tid : SV_DispatchThreadID)
 
 struct MirrorParams
 {
-    float dstSize[2];
-    float eyeSize[2];
-    float scale[2];
-    float offset[2];
-    float uiSize[2];
-    float pad[2];
+    float size[4];
+    MonitorViewParams v;
 };
+static_assert(sizeof(MirrorParams) % 16 == 0, "cbuffer size");
 
 ID3D11ComputeShader*       g_shader = nullptr;
 ID3D11Buffer*              g_cb = nullptr;
@@ -771,6 +849,18 @@ ID3D11ComputeShader*       g_mirrorShader = nullptr;
 ID3D11Buffer*              g_mirrorCb = nullptr;
 ID3D11ShaderResourceView*  g_mirrorEyeSrv = nullptr;
 ID3D11ShaderResourceView*  g_mirrorUiSrv = nullptr;
+/* TEST 1303: views of the quads' textures, kept while they are in use - the
+   layer order changes from frame to frame, so they are cached by texture, not
+   by slot. Each holds its texture; one unused for a while is let go. */
+struct QuadView
+{
+    ID3D11Texture2D*          tex = nullptr;
+    ID3D11ShaderResourceView* srv = nullptr;
+    uint64_t                  used = 0;
+};
+QuadView g_quadViews[16];
+uint64_t g_quadFrame = 0;
+ID3D11SamplerState*        g_mirrorSampler = nullptr;
 ID3D11UnorderedAccessView* g_mirrorUav = nullptr;
 
 ID3D11Texture2D* g_mirrorEyeFor = nullptr;
@@ -834,6 +924,17 @@ bool ensure_mirror_shader(ID3D11Device* device)
         return false;
     }
 
+    D3D11_SAMPLER_DESC sd = {};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    if (FAILED(device->CreateSamplerState(&sd, &g_mirrorSampler)))
+    {
+        g_mirrorFailed = true;
+        BVR_ERR("Monitor mirror: could not create the sampler.");
+        return false;
+    }
+
     return true;
 }
 
@@ -870,6 +971,59 @@ bool ensure_view(ID3D11Device* device, ID3D11Texture2D* tex,
 
     viewFor = tex;
     return true;
+}
+
+/* A view of a quad's texture, or null - never fatal: a texture that cannot be
+   sampled is simply not drawn. */
+ID3D11ShaderResourceView* quad_view(ID3D11Device* device, ID3D11Texture2D* tex)
+{
+    QuadView* slot = nullptr;
+    for (QuadView& v : g_quadViews)
+    {
+        if (v.tex == tex && v.srv != nullptr)
+        {
+            v.used = g_quadFrame;
+            return v.srv;
+        }
+        if (slot == nullptr || (slot->srv != nullptr && (v.srv == nullptr || v.used < slot->used)))
+            slot = &v;
+    }
+
+    if (slot->srv != nullptr)
+        slot->srv->Release();
+    *slot = QuadView{};
+
+    D3D11_TEXTURE2D_DESC d = {};
+    tex->GetDesc(&d);
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+    sd.Format = non_srgb(d.Format);
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D.MipLevels = 1;
+    if (FAILED(device->CreateShaderResourceView(tex, &sd, &slot->srv)))
+    {
+        static bool told = false;
+        if (!told)
+        {
+            told = true;
+            BVR_WARN("Monitor View (TEST 1303): a headset layer (format %d) cannot be sampled; "
+                     "it is left off the window.", static_cast<int>(d.Format));
+        }
+        slot->srv = nullptr;
+        return nullptr;
+    }
+    slot->tex = tex;
+    slot->used = g_quadFrame;
+    return slot->srv;
+}
+
+void quad_views_trim()
+{
+    for (QuadView& v : g_quadViews)
+        if (v.srv != nullptr && g_quadFrame - v.used > 300)
+        {
+            v.srv->Release();
+            v = QuadView{};
+        }
 }
 
 bool ensure_mirror_uav(ID3D11Device* device, ID3D11Texture2D* dst)
@@ -1230,8 +1384,8 @@ bool ui_key_apply(ID3D11Device* device, ID3D11DeviceContext* context,
 }
 
 bool ui_mirror_compose(ID3D11Device* device, ID3D11DeviceContext* context,
-                       ID3D11Texture2D* eye, ID3D11Texture2D* ui,
-                       ID3D11Texture2D* dst)
+                       ID3D11Texture2D* eye, ID3D11Texture2D* ui, ID3D11Texture2D* const quads[8],
+                       ID3D11Texture2D* dst, const MonitorViewParams& v)
 {
     if (device == nullptr || context == nullptr ||
         eye == nullptr || ui == nullptr || dst == nullptr)
@@ -1248,51 +1402,26 @@ bool ui_mirror_compose(ID3D11Device* device, ID3D11DeviceContext* context,
         return false;
     }
 
-    D3D11_TEXTURE2D_DESC ed = {};
     D3D11_TEXTURE2D_DESC dd = {};
-    D3D11_TEXTURE2D_DESC ud = {};
-    eye->GetDesc(&ed);
     dst->GetDesc(&dd);
-    ui->GetDesc(&ud);
-
-    if (ed.Width == 0 || ed.Height == 0 || dd.Width == 0 || dd.Height == 0 ||
-        ud.Width == 0 || ud.Height == 0)
+    if (dd.Width == 0 || dd.Height == 0)
         return false;
 
-    /* Fit, not fill. Whichever axis is relatively tighter decides the scale,
-       and the other gets bars - so nothing is cut off and nothing is stretched. */
-    const float dstAspect = static_cast<float>(dd.Width) / static_cast<float>(dd.Height);
-    const float eyeAspect = static_cast<float>(ed.Width) / static_cast<float>(ed.Height);
-
-    float sx = 1.0f;
-    float sy = 1.0f;
-
-    if (dstAspect > eyeAspect)
-    {
-        /* Monitor is wider than the eye: bars left and right. Sampling has to
-           reach ACROSS more of the destination per unit of source, so the
-           destination-to-source scale on x grows. */
-        sx = dstAspect / eyeAspect;
-    }
-    else
-    {
-        sy = eyeAspect / dstAspect;
-    }
-
     MirrorParams p = {};
-    p.dstSize[0] = static_cast<float>(dd.Width);
-    p.dstSize[1] = static_cast<float>(dd.Height);
-    p.eyeSize[0] = static_cast<float>(ed.Width);
-    p.eyeSize[1] = static_cast<float>(ed.Height);
-    p.scale[0] = sx;
-    p.scale[1] = sy;
+    p.size[0] = static_cast<float>(dd.Width);
+    p.size[1] = static_cast<float>(dd.Height);
+    p.v = v;
 
-    /* Centre the fitted rectangle: half the overshoot goes to each side. */
-    p.offset[0] = (1.0f - sx) * 0.5f;
-    p.offset[1] = (1.0f - sy) * 0.5f;
-
-    p.uiSize[0] = static_cast<float>(ud.Width);
-    p.uiSize[1] = static_cast<float>(ud.Height);
+    ++g_quadFrame;
+    ID3D11ShaderResourceView* srvs[10] = { g_mirrorEyeSrv, g_mirrorUiSrv };
+    for (int i = 0; i < 8; ++i)
+    {
+        ID3D11ShaderResourceView* q = quads[i] != nullptr ? quad_view(device, quads[i]) : nullptr;
+        srvs[2 + i] = q != nullptr ? q : g_mirrorUiSrv;
+        if (q == nullptr)
+            p.v.quad[i].n[3] = 0.0f;   /* bound to the interface, never read */
+    }
+    quad_views_trim();
 
     D3D11_MAPPED_SUBRESOURCE m = {};
     if (FAILED(context->Map(g_mirrorCb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
@@ -1300,14 +1429,14 @@ bool ui_mirror_compose(ID3D11Device* device, ID3D11DeviceContext* context,
     std::memcpy(m.pData, &p, sizeof(p));
     context->Unmap(g_mirrorCb, 0);
 
-    ID3D11ShaderResourceView* srvs[2] = { g_mirrorEyeSrv, g_mirrorUiSrv };
 
     {
         CsGuard guard(context);
         context->CSSetShader(g_mirrorShader, nullptr, 0);
-        context->CSSetShaderResources(0, 2, srvs);
+        context->CSSetShaderResources(0, 10, srvs);
         context->CSSetUnorderedAccessViews(0, 1, &g_mirrorUav, nullptr);
         context->CSSetConstantBuffers(0, 1, &g_mirrorCb);
+        context->CSSetSamplers(0, 1, &g_mirrorSampler);
 
         context->Dispatch((dd.Width + 7) / 8, (dd.Height + 7) / 8, 1);
     }
@@ -1315,11 +1444,11 @@ bool ui_mirror_compose(ID3D11Device* device, ID3D11DeviceContext* context,
     if (!g_mirrorLogged)
     {
         g_mirrorLogged = true;
-        BVR_INFO("Monitor mirror: showing the headset's own eye (%ux%u) fitted to the "
-                 "window (%ux%u) with the interface composited on top. The window was "
-                 "showing the interface over a stale frame, because AFR renders the "
-                 "world into the eye target instead of the swapchain.",
-                 ed.Width, ed.Height, dd.Width, dd.Height);
+        D3D11_TEXTURE2D_DESC ed = {};
+        eye->GetDesc(&ed);
+        BVR_INFO("Monitor View (TEST 1300): the headset's eye (%ux%u) through the window's own "
+                 "camera into %ux%u (picture %.0fx%.0f at %.0f,%.0f), interface on top.",
+                 ed.Width, ed.Height, dd.Width, dd.Height, v.rect[2], v.rect[3], v.rect[0], v.rect[1]);
     }
 
     return true;
@@ -1608,6 +1737,13 @@ void ui_key_release()
 
     if (g_mirrorUav != nullptr)    { g_mirrorUav->Release();    g_mirrorUav = nullptr; }
     if (g_mirrorUiSrv != nullptr)  { g_mirrorUiSrv->Release();  g_mirrorUiSrv = nullptr; }
+    for (QuadView& v : g_quadViews)
+    {
+        if (v.srv != nullptr)
+            v.srv->Release();
+        v = QuadView{};
+    }
+    if (g_mirrorSampler != nullptr) { g_mirrorSampler->Release(); g_mirrorSampler = nullptr; }
     if (g_mirrorEyeSrv != nullptr) { g_mirrorEyeSrv->Release(); g_mirrorEyeSrv = nullptr; }
     if (g_mirrorCb != nullptr)     { g_mirrorCb->Release();     g_mirrorCb = nullptr; }
     if (g_mirrorShader != nullptr) { g_mirrorShader->Release(); g_mirrorShader = nullptr; }

@@ -1,4 +1,5 @@
 #include "bvr_physics_api.h"
+#include "engine_build.h"
 #include <windows.h>
 #include <cstdint>
 #include <cstring>
@@ -10,6 +11,7 @@ Release release_body = nullptr;
 DWORD owner_thread = 0;
 uintptr_t module_base = 0;
 size_t module_bytes = 0;
+const bvr_physics::EngineBuild* build = nullptr;
 
 bool readable(const void* pointer, size_t bytes)
 {
@@ -29,8 +31,8 @@ template<class T> T read(const void* object, size_t offset)
 }
 }
 
-// Called only after the managed layer verifies the complete loaded module's
-// on-disk SHA-256. The prefix additionally refuses a hook at the selected entry.
+// The engine's code is found by pattern (engine_build.h), not trusted by build
+// hash; the prefix additionally refuses a call into anything else.
 int32_t BVR_CALL bvr_ragdoll_prepare(void)
 {
     release_body = nullptr;
@@ -38,7 +40,9 @@ int32_t BVR_CALL bvr_ragdoll_prepare(void)
     module_base = 0; module_bytes = 0;
     HMODULE module = GetModuleHandleW(L"TaleWorlds.Native.dll");
     if (!module) return BVR_NOT_INITIALIZED;
-    auto entry = reinterpret_cast<const uint8_t*>(module) + 0x5d33f0;
+    build = &bvr_physics::engine_build(reinterpret_cast<const uint8_t*>(module));
+    if (build->missing & (bvr_physics::MissRelease | bvr_physics::MissMissionList)) return BVR_GRAPHICS_MISMATCH;
+    auto entry = reinterpret_cast<const uint8_t*>(module) + build->release;
     const uint8_t prefix[] = {
         0x48,0x89,0x5c,0x24,0x08,0x57,0x48,0x83,0xec,0x20,0x4c,0x8b,0x82,0x10,0x08,0x00,
         0x00,0x48,0x8b,0xda,0x48,0x8b,0xf9,0x4d,0x85,0xc0,0x74,0x5e,0x41,0x0f,0xb7,0x40,
@@ -57,6 +61,18 @@ int32_t BVR_CALL bvr_ragdoll_prepare(void)
     module_bytes = nt->OptionalHeader.SizeOfImage;
     release_body = reinterpret_cast<Release>(const_cast<uint8_t*>(entry));
     owner_thread = GetCurrentThreadId();
+    return BVR_OK;
+}
+
+int32_t BVR_CALL bvr_engine_layout(uint32_t* missing, uint64_t* clock_table, int32_t* timer_start,
+    int32_t* timer_clock, int32_t* timer_duration, int32_t* filed)
+{
+    if (!missing || !clock_table || !timer_start || !timer_clock || !timer_duration || !filed) return BVR_SESSION_NOT_READY;
+    HMODULE module = GetModuleHandleW(L"TaleWorlds.Native.dll");
+    if (!module) return BVR_NOT_INITIALIZED;
+    const bvr_physics::EngineBuild& b = bvr_physics::engine_build(reinterpret_cast<const uint8_t*>(module));
+    *missing = b.missing; *clock_table = b.clockTable;
+    *timer_start = b.timerStart; *timer_clock = b.timerClock; *timer_duration = b.timerDuration; *filed = b.filed;
     return BVR_OK;
 }
 
@@ -104,7 +120,7 @@ static int32_t ragdoll_bodies(uintptr_t mission, uintptr_t agent, uintptr_t skel
     if (bone_count < 1 || bone_count > 127 || read<uint16_t>(skeleton, 0x40) != 3) return -28;
     // Exact getter identified through the live vtable and REA: reads PhysX
     // getMass under the engine scene lock, without applying any force.
-    const uintptr_t mass_entry = module_base + 0x11ade0;
+    const uintptr_t mass_entry = module_base + build->mass;
     const uint8_t prefix[] = {0x40,0x57,0x41,0x56,0x41,0x57,0x48,0x83,0xec,0x40,0x48,0xc7,
         0x44,0x24,0x20,0xfe,0xff,0xff,0xff,0x48,0x89,0x5c,0x24,0x60};
     if (!readable(reinterpret_cast<void*>(mass_entry), sizeof(prefix)) ||
@@ -134,7 +150,7 @@ static int32_t ragdoll_bodies(uintptr_t mission, uintptr_t agent, uintptr_t skel
         if (count >= 64) return -31;
         void* table = read<void*>(body, 0);
         if (!readable(table, 0x1a0) || read<uintptr_t>(table, 0x198) != mass_entry ||
-            read<uintptr_t>(table, 0x190) != module_base + 0x11acc0) return -33;
+            read<uintptr_t>(table, 0x190) != module_base + build->force) return -33;
         const float mass = get_mass(body);
         if (!std::isfinite(mass) || mass <= 0 || mass > 500) return -34;
         if (bone_mass) bone_mass[bone] = mass;
@@ -158,7 +174,7 @@ int32_t BVR_CALL bvr_ragdoll_add_torques(uintptr_t mission, uintptr_t agent, uin
     if (validation != BVR_OK) return validation;
     const auto skeleton = reinterpret_cast<void*>(skeleton_value);
     if (bone_count < 1 || bone_count > 127 || read<uint16_t>(skeleton, 0x40) != 3) return -28;
-    const uintptr_t torque_entry = module_base + 0x11aa90;
+    const uintptr_t torque_entry = module_base + build->torque;
     const uint8_t prefix[] = {0x57,0x48,0x83,0xec,0x50,0x48,0xc7,0x44,0x24,0x20,0xfe,0xff,0xff,0xff};
     // push rdi is 0x40 0x57 (REX) at the entry.
     if (!readable(reinterpret_cast<void*>(torque_entry), sizeof(prefix) + 1) ||
@@ -187,8 +203,8 @@ int32_t BVR_CALL bvr_ragdoll_add_torques(uintptr_t mission, uintptr_t agent, uin
         seen[count++] = body;
         void* table = read<void*>(body, 0);
         if (!readable(table, 0x1a0) || read<uintptr_t>(table, 0x178) != torque_entry ||
-            read<uintptr_t>(table, 0x190) != module_base + 0x11acc0 ||
-            read<uintptr_t>(table, 0x198) != module_base + 0x11ade0) return -33;
+            read<uintptr_t>(table, 0x190) != module_base + build->force ||
+            read<uintptr_t>(table, 0x198) != module_base + build->mass) return -33;
         // The engine method dereferences the PhysX actor at +0x40 and only
         // accepts a rigid dynamic (concrete type 5); check before calling.
         void* actor = read<void*>(body, 0x40);
@@ -243,8 +259,8 @@ int32_t BVR_CALL bvr_ragdoll_validate(uintptr_t mission_value, uintptr_t agent_v
     if (!readable(skeleton, 0x180)) return -21;
     // Validate the actual two mission fields read by the helper. Requiring the
     // entire 18 MB mission to share one VirtualQuery region rejects valid heaps.
-    if (!mission_value || mission_value + 0x11849f0 < mission_value ||
-        !readable(reinterpret_cast<void*>(mission_value + 0x11849e0), 16)) return -22;
+    if (!mission_value || mission_value + build->missionRagdolls + 16 < mission_value ||
+        !readable(reinterpret_cast<void*>(mission_value + build->missionRagdolls), 16)) return -22;
     // The recovered helper is only admitted for the live agent, mission and
     // skeleton whose identities were checked by managed ownership immediately
     // before this call. Never change AgentState or health to reach corpse code.
@@ -256,8 +272,8 @@ int32_t BVR_CALL bvr_ragdoll_validate(uintptr_t mission_value, uintptr_t agent_v
     // Applying the entity offset to the skeleton again compares unrelated data.
     if (!body || body != skeleton)
         return -25;
-    const uintptr_t begin = read<uintptr_t>(mission, 0x11849e0);
-    const uintptr_t end = read<uintptr_t>(mission, 0x11849e8);
+    const uintptr_t begin = read<uintptr_t>(mission, build->missionRagdolls);
+    const uintptr_t end = read<uintptr_t>(mission, build->missionRagdolls + 8);
     if (end < begin || (end - begin) % sizeof(uintptr_t) || (end - begin) / sizeof(uintptr_t) > 16384 ||
         (end != begin && !readable(reinterpret_cast<void*>(begin), end - begin)))
         return -27;

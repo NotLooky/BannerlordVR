@@ -113,6 +113,10 @@ namespace BannerlordVR.Patches
                     return;
                 }
 
+                // Paused: no UpdateCamera or AfterMissionTick this frame, so the
+                // head view and the hands are driven from here instead.
+                VrPausedFrame.Run(__instance);
+
                 // Phase 4 does not need the game's view at all.
                 //
                 // In Phase 3 this was the only way to see anything: the engine's

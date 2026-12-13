@@ -109,6 +109,10 @@ BVR_API int32_t BVR_CALL bvr_get_recommended_size(uint32_t* width, uint32_t* hei
    Must be called every frame or the runtime will consider us unresponsive. */
 BVR_API int32_t BVR_CALL bvr_poll_events(int32_t* outSessionState);
 
+/* How many times the runtime moved the reference space (its own recentre
+   button) this session; managed recentres when it changes. */
+BVR_API int32_t BVR_CALL bvr_reference_space_changes(void);
+
 /* --- per-frame (Phases 3 & 4) ------------------------------------------- */
 
 /* Most recent poses published by the render thread's xrWaitFrame/xrLocateViews.
@@ -264,6 +268,28 @@ BVR_API int32_t BVR_CALL bvr_set_native_stereo(int32_t active);
    the campaign map. Native stereo's IPD sanity bounds are metres and scale by it. */
 BVR_API int32_t BVR_CALL bvr_set_stereo_world_scale(float unitsPerMetre);
 
+/* TEST 1266: quad views live sizes. box = sharp box (fraction of each eye axis),
+   applied next frame; scale = outer resolution, applied at the next eye rebuild.
+   0 leaves either alone. BVR_OK only when quad views is running this launch. */
+BVR_API int32_t BVR_CALL bvr_set_quad(float box, float scale);
+/* TEST 1280: where the sharp box sits. follow = follow the eye gaze when the
+   runtime has one; inward = + toward the nose in both eyes, down = + down (NDC
+   of the half-axis, -0.5..0.5). Next frame. BVR_OK only while quad views runs. */
+/* TEST 1284: quad views on/off without a restart. BVR_OK = taken at the next
+   eye rebuild, which the caller requests (ResolutionApply); otherwise no session
+   is running and it applied at once. */
+BVR_API int32_t BVR_CALL bvr_set_quad_on(int32_t on);
+BVR_API int32_t BVR_CALL bvr_set_quad_place(int32_t follow, float inward, float down);
+/* TEST 1300: Monitor View, live. eye 0 left / 1 right; aspect 0 16:9 / 1 square;
+   zoom 1..2.5; smooth = how loosely the window follows the head, s (0 = locked;
+   forced 0 since TEST 1301); screens = menu screens as in VR 1 / flat 0 (TEST 1304).
+   poll returns 1 (and the values) when the in-headset panel changed them since
+   the last poll, for managed to save; 0 otherwise. */
+BVR_API int32_t BVR_CALL bvr_set_monitor_view(int32_t eye, int32_t aspect, float zoom, float smooth,
+                                              int32_t screens);
+BVR_API int32_t BVR_CALL bvr_poll_monitor_view(int32_t* eye, int32_t* aspect, float* zoom, float* smooth,
+                                               int32_t* screens);
+
 /* Whether a VR mission is rendering. 0 puts the headset on the flat screen -
    the game's own image on a quad - which is what the main menu, the campaign
    map, and every non-mission screen need. */
@@ -271,6 +297,10 @@ BVR_API int32_t BVR_CALL bvr_set_mission_active(int32_t active);
 
 /* Composite the game interface over the world instead of replacing it. */
 BVR_API int32_t BVR_CALL bvr_set_ui_overlay(int32_t active);
+
+/* VR off (VR Settings): show eye texture 0 - the game's own camera - stretched
+   to the window on the monitor and on the headset screen. */
+BVR_API int32_t BVR_CALL bvr_set_flat_game(int32_t active);
 
 /* ui_per_eye: this frame's interface was laid out for `eye`, projected from
    this head pose (stage space, OpenXR axes). The next UI capture goes to that
@@ -300,13 +330,18 @@ BVR_API int32_t BVR_CALL bvr_set_wrist_regions(const BvrWristRegions* regions);
    hung where it was laid out; the HUD page at hudX,0 is hudW x hudH, shown
    head-locked at the freshest pose, hudWidthM wide at the same distance. The
    rest of the image holds the hands' widgets and is shown on no head quad.
-   active 0 = one full-window image, as before. 36 bytes. */
+   active 0 = one full-window image, as before; 2 = as 1, but the HUD holds
+   still until the head turns past ui_recenter_angle (campaign map, TEST 1150).
+   40 bytes (hudDistanceM, TEST 1156). */
 typedef struct BvrUiSplit {
     int32_t active;
     float   screenWidth, screenHeight;
     float   worldW, worldH;
     float   hudX, hudW, hudH;
     float   hudWidthM;
+    /* TEST 1156: > 0 hangs the HUD at this distance instead of the world panel's
+       (the campaign map: menus at the pinned panel's own size, like 0.2.7). */
+    float   hudDistanceM;
 } BvrUiSplit;
 
 BVR_API int32_t BVR_CALL bvr_set_ui_split(const BvrUiSplit* split);
@@ -545,7 +580,7 @@ typedef struct BvrOverlayState
     float worldScale;
     float renderScale;
 
-    /* 0 = alternate-frame, 1 = native stereo, 2 = depth reprojection. */
+    /* 0 = alternate-frame, 1 = native stereo, 2 = alternate-frame warping. */
     int32_t stereoMode;
 
     /* Push-only. A mode has been asked for but the scene has not restarted yet,
@@ -844,7 +879,7 @@ typedef struct BvrOverlayState
     int32_t fovTrueVertical;
 
     /* --- TEST 750: the Calibration tool tab ---------------------------------
-       toolMode (0 weapon, 1 hand grip) and toolHand (0 main, 1 off) are the
+       toolMode (0 weapon, 1 hand grip, 2 hand while holding - TEST 960) and toolHand (0 main, 1 off) are the
        panel's, echoed back. toolLive is push-only: 1 holding it now, 0 dropped
        (the sliders grey, the saves stay), -1 nothing to edit. toolValue is
        x, y, z metres then yaw, pitch, roll degrees, two-way. toolCommand is a
@@ -892,11 +927,55 @@ typedef struct BvrOverlayState
        12 L, 13 M, -1 DLSS's own. Managed saves `dlss_preset`. Appended LAST. */
     int32_t dlssPreset;
     int32_t gripToggle;
+    int32_t chestFollowsHead; /* two-way; managed saves chest_follow_head */
+    float headForwardMounted; /* two-way; managed saves head_offset_mounted_forward_m */
+    int32_t dynamicArmLength; /* two-way; managed saves arm_length_dynamic */
+    int32_t improvedArmIk; /* two-way; managed saves arm_ik_improved */
+    int32_t originalWeight; /* two-way; managed saves weight_original */
+    int32_t mountedCameraLimited; /* two-way; managed saves mounted_camera_limit_enabled */
+    int32_t worldCollision; /* TEST 853: two-way; managed saves `world` (0 = hands, weapons, shields pass through the world) */
 
     /* --- Enemy physics (docs/enemy-physics.md) -------------------------------
        Two-way. -1 from managed hides the box (enemy_physics = 0 in the cfg),
        else 0 off / 1 on; managed saves `enemy_physics_active`. Appended LAST. */
     int32_t enemyPhysics;
+    /* Two-way, -1 hides it: a swing's kill (and always a rider's) plays the
+       vanilla death, no ragdoll. Managed saves enemy_physics_swing_vanilla_death. */
+    int32_t enemySwingVanillaDeath;
+    /* TEST 1005: two-way; the right thumbrest touched is the middle mouse
+       button. Managed saves middle_thumbrest. */
+    int32_t middleThumbrest;
+    /* Two-way: the main hand when no hand chose, 0 right / 1 left. Managed
+       saves left_handed. */
+    int32_t leftHanded;
+    int32_t battleChat;  /* two-way; managed saves battle_chat */
+    int32_t solidLongShafts;  /* TEST 1038: two-way; managed saves handle_body_two_handed */
+    int32_t catchKeepsSpot;  /* TEST 1052: two-way; managed saves catch_keep_spot */
+
+    /* --- TEST 1070: the Holsters tab ----------------------------------------
+       holsterClassic: two-way, the holster MODE - TEST 1108: 0 ours, 1 classic
+       (v0.2.7), 2 the game's own spots (managed saves holster_mode / holster_classic); TEST 1135: bit 0x100 = two-handed swords on the shoulders (holster_twohanded_sword_shoulder). holsterSlot: the panel's weapon slot 0..3, echoed back.
+       holsterZone (0 automatic, 1/2 left/right shoulder, 3/4 left/right hip, 5
+       the game's own spot), holsterLive (1 adjustable, 0 not placed yet, -1
+       nothing), holsterValue (right, forward, up metres; yaw, pitch, roll
+       degrees) and the two texts: push-only. holsterCommand: poll-only
+       (BVR_HOLSTER_CMD_*). Appended LAST. */
+    int32_t holsterClassic;
+    int32_t holsterSlot;
+    int32_t holsterZone;
+    int32_t holsterLive;
+    int32_t holsterCommand;
+    float holsterValue[6];
+    char holsterLabel[128];
+    char holsterStatus[128];
+
+    /* TEST 1090: the Cape slot's item (shoulder pads, capes, scarves) drawn
+       shadow-only. Two-way; managed saves hide_shoulders. Appended LAST. */
+    int32_t hideShoulders;
+
+    /* TEST 1145: crafted weapons held at LOD 0 (their far LODs drew bright green).
+       Two-way; managed saves far_weapon_lod0. Appended LAST. */
+    int32_t farWeaponLod0;
 
 } BvrOverlayState;
 
@@ -914,6 +993,20 @@ enum
     BVR_TOOL_CMD_SHEATHE = 11
 };
 
+/* TEST 1070: holsterCommand values. SAME VALUES as BvrHolsterCommand in NativeBridge.cs. */
+enum
+{
+    BVR_HOLSTER_CMD_NONE = 0,
+    BVR_HOLSTER_CMD_ADJUST = 1,
+    BVR_HOLSTER_CMD_SAVE_ITEM = 2,
+    BVR_HOLSTER_CMD_SAVE_CLASS = 3,
+    BVR_HOLSTER_CMD_ZERO = 4,
+    BVR_HOLSTER_CMD_REVERT = 5,
+    BVR_HOLSTER_CMD_MIRROR = 6,     /* TEST 1080: this spot's pose onto the other side's */
+    BVR_HOLSTER_CMD_PLACE = 7,      /* TEST 1080: place by hand, after a countdown */
+    BVR_HOLSTER_CMD_ZONE_0 = 10     /* 10..15: the spot, holsterZone order */
+};
+
 /* Mouse-wheel notches for the panel, from the game thread (the render thread
    has no message pump to read the wheel from). Accumulated until the panel's
    next frame. */
@@ -929,6 +1022,14 @@ BVR_API int32_t BVR_CALL bvr_overlay_push(const BvrOverlayState* state);
    error. */
 BVR_API int32_t BVR_CALL bvr_overlay_poll(BvrOverlayState* outState);
 
+/* The Calibration tool's "Any item" dropdown: UTF-8 "category<TAB>name" lines,
+   and the list index the player picked since the last call (-1 none). */
+BVR_API int32_t BVR_CALL bvr_overlay_set_items(const uint8_t* utf8, int32_t len);
+BVR_API int32_t BVR_CALL bvr_overlay_take_item(void);
+/* Next (1) / previous (-1) item of the shown category; 0 when the Calibration
+   tool tab or its list is not up. */
+BVR_API int32_t BVR_CALL bvr_overlay_step_item(int32_t dir);
+
 /* --- input (Phase 6) ---------------------------------------------------- */
 BVR_API int32_t BVR_CALL bvr_get_input_state(BvrInputState* outState);
 
@@ -936,6 +1037,27 @@ BVR_API int32_t BVR_CALL bvr_get_input_state(BvrInputState* outState);
  * on the game thread for this moment plus leadFrames display periods. Every
  * bvr_get_input_state after it (for up to 100 ms) returns that sample. */
 BVR_API int32_t BVR_CALL bvr_latch_input(float leadFrames);
+
+/* TEST 827: how far past now each hand's pose is predicted at most, in ms
+ * (below 0 = the full display prediction), left then right. Set every mission
+ * tick - a hand holding a weapon and a bare hand have their own caps; after
+ * 0.25 s without a call both go back to the full prediction. */
+BVR_API int32_t BVR_CALL bvr_set_hand_predict(float leftMs, float rightMs);
+
+/* TEST 870: finger joints on the GPU (finger_skin.h). A hand mesh's rig - 8 floats
+ * a vertex: bind xyz, joint (piece*10+side*5+digit, -1 none), bone weights xyz, 0 - and
+ * three marker vertices (indices, then their nudged bind positions, 9 floats)
+ * that tell our copy from the same mesh on anyone else. vertexCount 0 clears
+ * the piece (0..7). */
+BVR_API int32_t BVR_CALL bvr_finger_gpu_set_piece(int32_t index, int32_t vertexCount, const float* rig,
+                                                  const int32_t* markIdx, const float* mark);
+BVR_API int32_t BVR_CALL bvr_finger_gpu_clear(void);
+/* 240 joints (piece 0-7, left digits 0-4 then right, 3 joints each) x 12 floats, row-major
+ * 3x4 in bind space; every frame, stale after 0.5 s. */
+BVR_API int32_t BVR_CALL bvr_finger_gpu_pose(const float* joints);
+/* Groups that re-skinned each piece so far (cumulative, read a frame or more
+ * late) into perPiece[0..n); returns the skinning dispatches seen. */
+BVR_API int32_t BVR_CALL bvr_finger_gpu_hits(int32_t* perPiece, int32_t n);
 
 /* TEST 482: the controllers' touch sensors, for the finger hands - the left
  * hand in bits 0-7 and the right in 8-15, each a BVR_TOUCH_* set. A sensor the
@@ -947,6 +1069,11 @@ BVR_API int32_t BVR_CALL bvr_latch_input(float leadFrames);
 #define BVR_TOUCH_THUMB_BOUND    0x8u
 #define BVR_TOUCH_THUMBREST      0x10u  /* the thumb rests on the thumbrest itself (Touch only) */
 BVR_API uint32_t BVR_CALL bvr_get_finger_touch(void);
+
+/* The OpenXR interaction profile bound to a hand (0 left, 1 right) into buf,
+ * e.g. "/interaction_profiles/valve/frame_controller_valve" on a Steam Frame;
+ * "" before one is bound. Returns the length written. For the button icons. */
+BVR_API int32_t BVR_CALL bvr_input_profile(int32_t hand, char* buf, int32_t size);
 
 /* A pulse on one controller: 0 = left, 1 = right, amplitude 0..1, duration in
    seconds. Returns BVR_OK when the runtime took it and BVR_SESSION_NOT_READY

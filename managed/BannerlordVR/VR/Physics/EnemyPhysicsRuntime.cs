@@ -50,7 +50,7 @@ namespace BannerlordVR.VR.Physics
         public static void ForgetMission()
         {
             _refusals.Clear(); ShieldHitAt.Clear();
-            BladeClash.ForgetMission(); CorpseKeeper.ForgetMission(); ReleaseWatch.ForgetMission(); SeveredProp.ForgetMission();
+            BladeClash.ForgetMission(); CorpseKeeper.ForgetMission(); VanillaDeaths.Clear(); Riders.Clear(); ReleaseWatch.ForgetMission(); SeveredProp.ForgetMission();
             ShieldBlock.ForgetMission(); StuckMissiles.ForgetMission(); KillPushes.Clear(); ThrownBlade.ForgetMission(); WoundFlow.ForgetMission(); DismemberFx.ForgetMission();
             LivingRagdollMissionLogic.ForgetMission(); CorpseVisuals.Forget(); WoundDecal.ForgetMission(); Choke.ForgetMission();
         }
@@ -97,17 +97,32 @@ namespace BannerlordVR.VR.Physics
         private static readonly System.Collections.Generic.List<KillPush> KillPushes = new System.Collections.Generic.List<KillPush>();
         public const float KillPushGain = 25, KillPushWait = 1;
         public const int KillPushSteps = 4;
+        // Deaths left to the game: its death animation plays, no ragdoll is
+        // forced, pushed or kept physical. A rider's always (the owner: a kill
+        // in the saddle falls as the game has it), a swing's with
+        // enemy_physics_swing_vanilla_death. Riders are noted while alive:
+        // the kill may take the mount away first.
+        private static readonly System.Collections.Generic.HashSet<Agent> VanillaDeaths = new System.Collections.Generic.HashSet<Agent>();
+        private static readonly System.Collections.Generic.HashSet<Agent> Riders = new System.Collections.Generic.HashSet<Agent>();
+        private static bool VanillaDeath(Agent agent) =>
+            agent != null && (VanillaDeaths.Contains(agent) || Riders.Contains(agent) || agent.MountAgent != null);
+        // Called after a swing's blow: a kill by it dies the vanilla way.
+        public static void SwingKill(Agent agent)
+        {
+            if (EnemyPhysicsSettings.SwingVanillaDeath && agent != null && !agent.IsActive()) VanillaDeaths.Add(agent);
+        }
+
         // A body the player's blow (in hand or thrown) just killed: ragdoll at
         // once, and the blow's push given to it.
         public static void Killed(Agent agent, sbyte bone, Vec3 velocity)
         {
-            if (agent == null || Mission.Current == null) return;
+            if (agent == null || Mission.Current == null || VanillaDeath(agent)) return;
             CorpseKeeper.RagdollNow(agent);
             QueueKillPush(agent, bone, velocity, Mission.Current.CurrentTime);
         }
         private static void QueueKillPush(Agent agent, sbyte bone, Vec3 velocity, float now)
         {
-            if (agent == null || bone < 0 || !InteractionMath.IsFinite(velocity) || velocity.Length < 1) return;
+            if (agent == null || bone < 0 || !InteractionMath.IsFinite(velocity) || velocity.Length < 1 || VanillaDeath(agent)) return;
             KillPushes.Add(new KillPush { Agent = agent, Bone = bone, Force = InteractionMath.ClampMagnitude(velocity * KillPushGain, EnemyPhysicsSettings.MaxForce),
                 Until = now + KillPushWait, Left = KillPushSteps, Step = -1 });
             if (EnemyPhysicsSettings.Trace)
@@ -178,7 +193,17 @@ namespace BannerlordVR.VR.Physics
         // holding the weapon is thrown back with the impact (TryPush Parry).
         public static void Parried(Agent agent, Vec3 impact)
         {
-            if (_living == null || agent == null) return;
+            if (agent == null) return;
+            // TEST 1550: the physics box off - the swing still stops on the
+            // blade and recoils (animation only, no arm stagger).
+            if (_living == null)
+            {
+                Mission mission = Mission.Current;
+                if (mission != null && impact.Length > LivingRagdollMissionLogic.RecoilMinWeaponSpeed && ParryRecoil.Start(agent, mission.CurrentTime))
+                    PhysicsLog.Info(string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                        "PARRY agent={0} (physics off) {1} stopped on the blade, impact {2:F1} m/s", agent.Index, agent.GetCurrentAction(1).GetName(), impact.Length));
+                return;
+            }
             EnemyBody body = null;
             foreach (EnemyBody candidate in Bodies) if (candidate?.Agent == agent) { body = candidate; break; }
             if (body == null || body.IsCorpse || !_living.Parry(body, impact.Length)) return;
@@ -209,6 +234,14 @@ namespace BannerlordVR.VR.Physics
             _living = null;
             _bleeding = null;
             HandlingCombat = false; ActiveBodies = 0;
+        }
+
+        // The panel's box off: everything held is let go, as for a pause.
+        public static void LetGo(Mission mission)
+        {
+            try { if (!mission.MissionEnded) StuckMissiles.Release(mission.MainAgent); } catch (Exception) { }
+            Reset();
+            _blocked = "enemy_physics_off";
         }
 
         private static bool RadialMenuOpen() =>
@@ -290,14 +323,18 @@ namespace BannerlordVR.VR.Physics
                     else
                     {
                         ActiveBodies++;
+                        if (!body.IsCorpse) { if (body.Agent.MountAgent != null) Riders.Add(body.Agent); else Riders.Remove(body.Agent); }
                         // Within reach a corpse stays physical (not filed).
-                        if (body.IsCorpse && CorpseKeeper.Keep(body.Agent, mission.CurrentTime)) CorpseKeeper.KeepAwake(body, _time);
+                        if (body.IsCorpse && !VanillaDeath(body.Agent) && CorpseKeeper.Keep(body.Agent, mission.CurrentTime)) CorpseKeeper.KeepAwake(body, _time);
                         // A blade held against its shield pushes it aside.
                         else if (!body.IsCorpse && _living != null && ShieldBlock.Pressing(body.Agent.Index, out Vec3 press))
                             _living.ShieldPress(body, press);
                     }
                 }
                 ShedUnheldBodies(player);
+                // TEST 1611: before any return below - with a bow out it was skipped and
+                // the arrows on the body froze while the engine showed its own again.
+                StuckMissiles.DrawOnPlayer(player);
                 long scan = Perf.Start();
                 Scan(mission, player, dt);
                 Perf.Stop(Perf.Section.Scan, scan);
@@ -309,7 +346,6 @@ namespace BannerlordVR.VR.Physics
                 if ((player.WieldedWeapon.CurrentUsageItem?.IsRangedWeapon == true && MeleeUsage(player.WieldedWeapon) == null) ||
                     (player.WieldedOffhandWeapon.CurrentUsageItem?.IsRangedWeapon == true && MeleeUsage(player.WieldedOffhandWeapon) == null))
                 { ClearHands(); return; }
-                StuckMissiles.DrawOnPlayer(player);
                 TickKillPushes(now);
                 SampleRig(player, dt);
                 UpdateHand(0, input.Left, input.Right, main.Controller == VrHand.Left ? main : off, player, dt, now);
@@ -709,7 +745,7 @@ namespace BannerlordVR.VR.Physics
                 }
                 else
                 {
-                    var entity = player.GetWeaponEntityFromEquipmentSlot(slot.Equipment);
+                    var entity = player.SafeGetWeaponEntityFromEquipmentSlot(slot.Equipment);
                     if (!entity.IsValid) { hand.Reset(); return; }
                     MatrixFrame weaponFrame = entity.GetGlobalFrame();
                     basePoint = weaponFrame.origin;
@@ -877,7 +913,7 @@ namespace BannerlordVR.VR.Physics
                 for (int i = 0; i < body.Count; i++)
                 {
                     BodyPoint p = body.Points[i];
-                    string name = body.Skeleton.GetBoneName(p.Bone) ?? "";
+                    string name = body.Skeleton.SafeGetBoneName(p.Bone) ?? "";
                     // The pose fallback supports head/hands; the native living
                     // backend exposes the full admitted body when explicitly enabled.
                     if (!body.IsCorpse && !SupportsLivingBody && p.Part != BoneBodyPartType.Head &&
@@ -942,13 +978,13 @@ namespace BannerlordVR.VR.Physics
                 if (body == null || bone >= body.Skeleton.GetBoneCount()) return;
                 contact = hand.PreviousTip + motion * (distance / length);
                 if (!Visible(hand.PreviousTip, contact, body) || EquipmentBlocks(body, hand.PreviousTip, tip, distance / length, .02f)) return;
-                MatrixFrame first = body.Frame.TransformToParent(body.Skeleton.GetBoneEntitialFrameWithIndex(bone));
+                MatrixFrame first = body.Frame.TransformToParent(body.Skeleton.SafeGetBoneEntitialFrameWithIndex(bone));
                 hand.PressBody = body; hand.PressBone = bone; hand.PressAge = 0;
                 hand.PressLocal = first.TransformToLocalNonOrthogonal(contact);
             }
             else
             {
-                MatrixFrame boneWorld = body.Frame.TransformToParent(body.Skeleton.GetBoneEntitialFrameWithIndex(bone));
+                MatrixFrame boneWorld = body.Frame.TransformToParent(body.Skeleton.SafeGetBoneEntitialFrameWithIndex(bone));
                 contact = boneWorld.TransformToParent(hand.PressLocal);
                 hand.PressAge += dt;
             }
@@ -988,7 +1024,7 @@ namespace BannerlordVR.VR.Physics
             Skeleton skeleton = player.AgentVisuals?.GetSkeleton();
             if (skeleton != null && slot.Bone >= 0 && slot.Bone < skeleton.GetBoneCount())
             {
-                Vec3 bone = player.AgentVisuals.GetEntity().GetGlobalFrame().TransformToParent(skeleton.GetBoneEntitialFrameWithIndex(slot.Bone)).origin;
+                Vec3 bone = player.AgentVisuals.GetEntity().GetGlobalFrame().TransformToParent(skeleton.SafeGetBoneEntitialFrameWithIndex(slot.Bone)).origin;
                 hand.DiagBoneGap = (bone - pose.origin).Length;
             }
             hand.DiagItem = usage == null ? "empty" : (usage.WeaponClass + (blade ? "/blade" : ""));
@@ -1312,7 +1348,9 @@ namespace BannerlordVR.VR.Physics
                 !thrust && OnTheFlat(hand, velocity, tip - start) ? BladeZone.Flat : BladeZone.Edge;
             if (zone != BladeZone.Edge)
             {
+                bool bluntAlive = !hit.IsCorpse;
                 if (!hitCooled) BluntBladeHit(index, hand, zone, hit, hitPoint, contact, velocity, usage, weapon, slot, player);
+                if (bluntAlive && !thrust) SwingKill(hit.Agent);
                 // A haft, pommel or flat is as solid as the edge.
                 ShowImpact(hand, hit, hitPoint, contact, start, tip, hitAlong, velocity, usage, blade);
                 return;
@@ -1328,6 +1366,7 @@ namespace BannerlordVR.VR.Physics
                 if (DismemberFx.TrySlice(player, hit, contact, start, tip, InteractionMath.ClampMagnitude(rawVelocity, 30), sliceProfile, twoHanded, false,
                         BodyPenetration.TierOf(weapon.Item)))
                 {
+                    SwingKill(hit.Agent);
                     PhysicsInterop.Haptic(index, .8f, .06f);
                     return;
                 }
@@ -1397,7 +1436,11 @@ namespace BannerlordVR.VR.Physics
             }
             bool wasAlive = !hit.IsCorpse;
             if (!enters && damages) PhysicalHit.Apply(player, hit, hitPoint, contact, velocity, weapon, slot, thrust, push);
-            if (wasAlive && hit.IsCorpse) Killed(hit.Agent, hitPoint.Bone, velocity);
+            if (wasAlive && hit.IsCorpse)
+            {
+                if (blade && !thrust) SwingKill(hit.Agent);
+                Killed(hit.Agent, hitPoint.Bone, velocity);
+            }
             // A corpse struck is pushed over a few ticks, not one PhysX step.
             else if (!wasAlive && damages) QueueKillPush(hit.Agent, hitPoint.Bone, velocity * .5f, now);
             // A blade under the material's first push speed only touches: B&S
@@ -1531,7 +1574,7 @@ namespace BannerlordVR.VR.Physics
                 Vec3 half = new Vec3(plate.HalfA, plate.HalfB, Math.Max(plate.HalfN, ShieldPlate.MinHalfThickness));
                 return InteractionMath.SegmentBox(ls, le, -half, half, radius, out float hit) && hit <= bodyFraction;
             }
-            WeakGameEntity entity = agent.GetWeaponEntityFromEquipmentSlot(slot);
+            WeakGameEntity entity = agent.SafeGetWeaponEntityFromEquipmentSlot(slot);
             if (!entity.IsValid) return false;
             MatrixFrame frame = entity.GetGlobalFrame();
             BoundingBox bounds = entity.GetLocalBoundingBox();

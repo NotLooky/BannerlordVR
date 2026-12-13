@@ -15,7 +15,9 @@
 
 /* BVR_BUILDING_DLL comes from CMake (target_compile_definitions). */
 #include "bvr_api.h"
+#include "frame_map.h"
 
+#include <cstdio>
 #include <cstring>
 #include <string>
 
@@ -23,6 +25,7 @@
 #  include "bvr_config.h"
 #  include "bvr_log.h"
 #  include "bvr_crash.h"
+#  include "finger_skin.h"
 #  include "depth_reproject.h"
 #  include "d3d_hooks.h"
 #  include "late_latch.h"
@@ -51,9 +54,9 @@ static_assert(sizeof(BvrInputState) == 184, "BvrInputState layout drifted");
 namespace {
 
 #ifdef BVR_ENABLE_OPENXR
-const char kVersion[] = "0.2.7-openxr";
+const char kVersion[] = "0.3.5-openxr";
 #else
-const char kVersion[] = "0.2.7-stub";
+const char kVersion[] = "0.3.5-stub";
 #endif
 
 bool g_initialized = false;
@@ -70,6 +73,41 @@ bool g_initialized = false;
    The user installs only that folder (Cheeky is GPLv3 and not redistributed
    with the mod). Everything else is set here, every launch. */
 const char kCheekyTested[] = "0.5.5";
+
+/* TEST 1511: Cheeky foveates EVERY DLSS call - the quad focus views too, whose
+   "periphery" (DLAA at 0.75, stretched) then lands inside the sharp box:
+   stair-stepped edges and blotchy patches, worst at sea (2026-11-20). While quad
+   views are on its foveation is off - its own Enabled setting, live through
+   CheekyHost_Command ("1\n<id>\nset\nName=value", v0.5.5 runtime.cpp); each DLSS
+   call then passes straight to the game's - and back on when they go off. */
+typedef bool(__cdecl* PFN_CheekyCommand)(const char* command);
+PFN_CheekyCommand g_cheekyCommand = nullptr;
+int g_cheekySent = -1;   /* Enabled last applied; -1 = not yet */
+
+void cheeky_follow_quad()
+{
+    if (g_cheekyCommand == nullptr)
+        return;
+    const int want = bvr::stereo_quad_mode() > 0 ? 0 : 1;
+    if (want == g_cheekySent)
+        return;
+    static unsigned long long request = 0;
+    char cmd[64];
+    _snprintf_s(cmd, _TRUNCATE, "1\n%llu\nset\nEnabled=%d\n", ++request, want);
+    if (!g_cheekyCommand(cmd))
+    {
+        static bool said = false;   /* tried again next frame */
+        if (!said)
+        {
+            said = true;
+            BVR_WARN("Cheeky (TEST 1511): it refused 'Enabled=%d'; retrying every frame.", want);
+        }
+        return;
+    }
+    g_cheekySent = want;
+    BVR_INFO("Cheeky (TEST 1511): foveation %s.", want ? "ON (quad views off)"
+             : "OFF while quad views are on - DLSS goes straight to the game's");
+}
 
 /* "Cheeky 0.5.5 %s initializing" is in the runtime DLL; it carries no version
    resource. Empty when the file is unreadable or the string moved. */
@@ -163,6 +201,10 @@ void start_cheeky_host()
     bool written = true;
     for (const auto& kv : kForced)
         written &= WritePrivateProfileStringW(L"CheekyFoveatedDLSS", kv[0], kv[1], ini) != FALSE;
+    /* TEST 1511: Cheeky saves the live setting, so a session that ended with
+       quad views on would start the next one off. */
+    const bool quadNow = bvr::stereo_quad_mode() > 0;
+    written &= WritePrivateProfileStringW(L"CheekyFoveatedDLSS", L"Enabled", quadNow ? L"0" : L"1", ini) != FALSE;
     if (!written)
         BVR_WARN("Cheeky: could not write %ls (Win32 %lu); its own settings are used.", ini, GetLastError());
 
@@ -183,12 +225,17 @@ void start_cheeky_host()
     }
     const bool started = start(1);
     if (started)
+    {
         ngx_set_cheeky_running();
+        g_cheekyCommand = reinterpret_cast<PFN_CheekyCommand>(GetProcAddress(host, "CheekyHost_Command"));
+    }
     BVR_INFO("Cheeky %s: CheekyHost_Start(1) = %d (%s); forced PeripheralDlaa=1 D3D11D3D12Transport=1 "
-             "AutoStereoAlignment=0 ManualStereoMapping=1%s. Its own logs are in CheekyFoveatedDLSS\\. "
-             "cheeky_foveated = 0 keeps it off.",
+             "AutoStereoAlignment=0 ManualStereoMapping=1 Enabled=%d%s. Its own logs are in CheekyFoveatedDLSS\\. "
+             "cheeky_foveated = 0 keeps it off. TEST 1511: foveation follows quad views (off while they are on)%s.",
              version.empty() ? "(version unknown)" : version.c_str(), started ? 1 : 0,
-             forced ? "cheeky_foveated = 1" : "its folder is in bin", written ? "" : " (NOT written)");
+             forced ? "cheeky_foveated = 1" : "its folder is in bin", quadNow ? 0 : 1,
+             written ? "" : " (NOT written)",
+             g_cheekyCommand != nullptr ? "" : " - NO CheekyHost_Command export, so it cannot");
 }
 
 /* Render thread. Installed as the Present hook's per-frame callback. */
@@ -196,6 +243,8 @@ void present_tick(IDXGISwapChain* swapChain,
                   ID3D11Device* device,
                   ID3D11DeviceContext* context)
 {
+    cheeky_follow_quad();   /* TEST 1511: an int compare unless quad views changed */
+
     /* The constant-buffer hooks need the engine's immediate context, which does
        not exist until the first Present has been seen - the same reason the
        CreateTexture2D hook is installed late. Idempotent, so this is a load and
@@ -245,6 +294,10 @@ int32_t BVR_CALL bvr_init(void)
     /* Before anything else can fault. */
     bvr::install_crash_logger();
 
+    /* TEST 1292: before the 2 s the runtime takes - the engine makes its effect
+       shaders meanwhile, and a shader made unseen gets none of the stereo fixes. */
+    bvr::frame_map_hook_shaders_early();
+
     /* Instance first. If there is no runtime or no headset there is no reason to
        touch the game's render path at all - an unnecessary Present hook is pure
        risk in flat mode. */
@@ -252,10 +305,14 @@ int32_t BVR_CALL bvr_init(void)
     if (rc != BVR_OK)
     {
         BVR_WARN("No usable OpenXR system (status %d); leaving the render path untouched.", rc);
+        bvr::frame_map_unhook_shaders();
         return rc;
     }
 
     start_cheeky_host();
+
+    /* TEST 910: long before the first battle, so no frame waits on it. */
+    bvr::finger_skin_precompile();
 
     if (!bvr::install_present_hook(&present_tick))
     {
@@ -316,6 +373,15 @@ int32_t BVR_CALL bvr_poll_events(int32_t* outSessionState)
 #else
     *outSessionState = 0;
     return BVR_NO_RUNTIME;
+#endif
+}
+
+int32_t BVR_CALL bvr_reference_space_changes(void)
+{
+#ifdef BVR_ENABLE_OPENXR
+    return bvr::xr_reference_space_changes();
+#else
+    return 0;
 #endif
 }
 int32_t BVR_CALL bvr_prepare_frame(void)
@@ -699,6 +765,16 @@ int32_t BVR_CALL bvr_set_ui_overlay(int32_t active)
 #endif
 }
 
+int32_t BVR_CALL bvr_set_flat_game(int32_t active)
+{
+#ifdef BVR_ENABLE_OPENXR
+    return bvr::xr_set_flat_game(active);
+#else
+    (void)active;
+    return BVR_SESSION_NOT_READY;
+#endif
+}
+
 int32_t BVR_CALL bvr_set_mission_active(int32_t active)
 {
 #ifdef BVR_ENABLE_OPENXR
@@ -790,6 +866,65 @@ int32_t BVR_CALL bvr_set_stereo_world_scale(float unitsPerMetre)
 #endif
 }
 
+int32_t BVR_CALL bvr_set_quad_on(int32_t on)
+{
+#ifdef BVR_ENABLE_OPENXR
+    return bvr::xr_set_quad_on(on != 0) ? BVR_OK : BVR_SESSION_NOT_READY;
+#else
+    (void)on;
+    return BVR_SESSION_NOT_READY;
+#endif
+}
+
+int32_t BVR_CALL bvr_set_quad_place(int32_t follow, float inward, float down)
+{
+#ifdef BVR_ENABLE_OPENXR
+    bvr::stereo_set_quad_place(follow, inward, down);
+    return bvr::xr_quad_running() ? BVR_OK : BVR_SESSION_NOT_READY;
+#else
+    (void)follow;
+    (void)inward;
+    (void)down;
+    return BVR_SESSION_NOT_READY;
+#endif
+}
+
+int32_t BVR_CALL bvr_set_monitor_view(int32_t eye, int32_t aspect, float zoom, float smooth,
+                                      int32_t screens)
+{
+#ifdef BVR_ENABLE_OPENXR
+    bvr::xr_set_monitor_view(eye, aspect, zoom, smooth, screens, false);
+    return BVR_OK;
+#else
+    (void)eye; (void)aspect; (void)zoom; (void)smooth; (void)screens;
+    return BVR_SESSION_NOT_READY;
+#endif
+}
+
+int32_t BVR_CALL bvr_poll_monitor_view(int32_t* eye, int32_t* aspect, float* zoom, float* smooth,
+                                       int32_t* screens)
+{
+#ifdef BVR_ENABLE_OPENXR
+    return bvr::xr_poll_monitor_view(eye, aspect, zoom, smooth, screens) ? 1 : 0;
+#else
+    (void)eye; (void)aspect; (void)zoom; (void)smooth; (void)screens;
+    return 0;
+#endif
+}
+
+int32_t BVR_CALL bvr_set_quad(float box, float scale)
+{
+#ifdef BVR_ENABLE_OPENXR
+    bvr::stereo_set_quad_box(box);
+    bvr::xr_set_quad_scale(scale);
+    return bvr::xr_quad_running() ? BVR_OK : BVR_SESSION_NOT_READY;
+#else
+    (void)box;
+    (void)scale;
+    return BVR_SESSION_NOT_READY;
+#endif
+}
+
 int32_t BVR_CALL bvr_set_native_stereo(int32_t active)
 {
 #ifdef BVR_ENABLE_OPENXR
@@ -855,8 +990,14 @@ int32_t BVR_CALL bvr_overlay_visible(void)
    since TEST 751 (toolProfile, toolWielded, four 48-byte slot names), 752 since
    TEST 770 (fovCropH, fovCropV), 772 since TEST 785 (fovCropDetailed + four edges),
    776 since TEST 790 (sharpenMode), 780 since TEST 797 (dlssPreset), 784 with gripToggle,
-   788 with enemyPhysics. */
-static_assert(sizeof(BvrOverlayState) == 788,
+   788 with chestFollowsHead, 792 with headForwardMounted, 796 with dynamicArmLength,
+   800 with improvedArmIk, 804 with originalWeight, 808 with mountedCameraLimited,
+   812 with worldCollision (TEST 853), 816 with enemyPhysics, 820 with enemySwingVanillaDeath,
+   824 with middleThumbrest (TEST 1005), 828 with leftHanded, 832 with battleChat,
+   836 with solidLongShafts (TEST 1038), 840 with catchKeepsSpot (TEST 1052), 1140 since
+   TEST 1070 (the Holsters tab: five ints, six floats, two 128-byte texts), 1144 with
+   hideShoulders (TEST 1090), 1148 with farWeaponLod0 (TEST 1145). */
+static_assert(sizeof(BvrOverlayState) == 1148,
               "BvrOverlayState changed size; update BannerlordVR.Interop and its test.");
 
 #ifdef BVR_ENABLE_OPENXR
@@ -920,7 +1061,15 @@ int32_t BVR_CALL bvr_overlay_push(const BvrOverlayState* state)
     settings.sharpenMode = state->sharpenMode;
     settings.dlssPreset = state->dlssPreset;
     settings.gripToggle = state->gripToggle;
+    settings.chestFollowsHead = state->chestFollowsHead;
+    settings.headForwardMounted = state->headForwardMounted;
+    settings.dynamicArmLength = state->dynamicArmLength;
+    settings.improvedArmIk = state->improvedArmIk;
+    settings.originalWeight = state->originalWeight;
+    settings.mountedCameraLimited = state->mountedCameraLimited;
+    settings.worldCollision = state->worldCollision;
     settings.enemyPhysics = state->enemyPhysics;
+    settings.enemySwingVanillaDeath = state->enemySwingVanillaDeath;
     settings.stickMouseSpeed = state->stickMouseSpeed;
 
     /* Two-way toggle like hideBody above: managed tells the panel what physical
@@ -967,6 +1116,25 @@ int32_t BVR_CALL bvr_overlay_push(const BvrOverlayState* state)
     settings.handFingers = state->handFingers;
     settings.mapHandUiWidth = state->mapHandUiWidth;
     settings.dpadThumbrest = state->dpadThumbrest;
+    settings.middleThumbrest = state->middleThumbrest;
+    settings.leftHanded = state->leftHanded;
+    settings.battleChat = state->battleChat;
+    settings.solidLongShafts = state->solidLongShafts;
+    settings.catchKeepsSpot = state->catchKeepsSpot;
+
+    /* TEST 1070: the Holsters tab. holsterCommand deliberately not copied. */
+    settings.holsterClassic = state->holsterClassic;
+    settings.holsterSlot = state->holsterSlot;
+    settings.holsterZone = state->holsterZone;
+    settings.holsterLive = state->holsterLive;
+    for (int i = 0; i < 6; ++i)
+        settings.holsterValue[i] = state->holsterValue[i];
+    memcpy(settings.holsterLabel, state->holsterLabel, sizeof settings.holsterLabel);
+    memcpy(settings.holsterStatus, state->holsterStatus, sizeof settings.holsterStatus);
+    settings.holsterLabel[sizeof settings.holsterLabel - 1] = 0;
+    settings.holsterStatus[sizeof settings.holsterStatus - 1] = 0;
+    settings.hideShoulders = state->hideShoulders;
+    settings.farWeaponLod0 = state->farWeaponLod0;
     settings.uiWorldScaleBattle = state->uiWorldScaleBattle;
     settings.uiWorldScaleMap = state->uiWorldScaleMap;
     settings.ownShieldBash = state->ownShieldBash;
@@ -1031,6 +1199,39 @@ int32_t BVR_CALL bvr_overlay_push(const BvrOverlayState* state)
 #endif
 }
 
+int32_t BVR_CALL bvr_overlay_set_items(const uint8_t* utf8, int32_t len)
+{
+#ifdef BVR_ENABLE_OPENXR
+    if (utf8 == nullptr || len < 0)
+        return BVR_NOT_INITIALIZED;
+    bvr::overlay_set_items(reinterpret_cast<const char*>(utf8), (size_t)len);
+    return BVR_OK;
+#else
+    (void)utf8;
+    (void)len;
+    return BVR_SESSION_NOT_READY;
+#endif
+}
+
+int32_t BVR_CALL bvr_overlay_step_item(int32_t dir)
+{
+#ifdef BVR_ENABLE_OPENXR
+    return bvr::overlay_step_item(dir < 0 ? -1 : 1) ? 1 : 0;
+#else
+    (void)dir;
+    return 0;
+#endif
+}
+
+int32_t BVR_CALL bvr_overlay_take_item(void)
+{
+#ifdef BVR_ENABLE_OPENXR
+    return bvr::overlay_take_item();
+#else
+    return -1;
+#endif
+}
+
 int32_t BVR_CALL bvr_overlay_poll(BvrOverlayState* outState)
 {
 #ifdef BVR_ENABLE_OPENXR
@@ -1062,7 +1263,15 @@ int32_t BVR_CALL bvr_overlay_poll(BvrOverlayState* outState)
     outState->sharpenMode = settings.sharpenMode;
     outState->dlssPreset = settings.dlssPreset;
     outState->gripToggle = settings.gripToggle;
+    outState->chestFollowsHead = settings.chestFollowsHead;
+    outState->headForwardMounted = settings.headForwardMounted;
+    outState->dynamicArmLength = settings.dynamicArmLength;
+    outState->improvedArmIk = settings.improvedArmIk;
+    outState->originalWeight = settings.originalWeight;
+    outState->mountedCameraLimited = settings.mountedCameraLimited;
+    outState->worldCollision = settings.worldCollision;
     outState->enemyPhysics = settings.enemyPhysics;
+    outState->enemySwingVanillaDeath = settings.enemySwingVanillaDeath;
     outState->stickMouseSpeed = settings.stickMouseSpeed;
     outState->physicalCombat = settings.physicalCombat;
     outState->bodyIk = settings.bodyIk;
@@ -1089,6 +1298,22 @@ int32_t BVR_CALL bvr_overlay_poll(BvrOverlayState* outState)
     outState->handFingers = settings.handFingers;
     outState->mapHandUiWidth = settings.mapHandUiWidth;
     outState->dpadThumbrest = settings.dpadThumbrest;
+    outState->middleThumbrest = settings.middleThumbrest;
+    outState->leftHanded = settings.leftHanded;
+    outState->battleChat = settings.battleChat;
+    outState->solidLongShafts = settings.solidLongShafts;
+    outState->catchKeepsSpot = settings.catchKeepsSpot;
+    outState->holsterClassic = settings.holsterClassic;
+    outState->holsterSlot = settings.holsterSlot;
+    outState->holsterZone = settings.holsterZone;
+    outState->holsterLive = settings.holsterLive;
+    outState->holsterCommand = settings.holsterCommand;
+    for (int i = 0; i < 6; ++i)
+        outState->holsterValue[i] = settings.holsterValue[i];
+    memcpy(outState->holsterLabel, settings.holsterLabel, sizeof outState->holsterLabel);
+    memcpy(outState->holsterStatus, settings.holsterStatus, sizeof outState->holsterStatus);
+    outState->hideShoulders = settings.hideShoulders;
+    outState->farWeaponLod0 = settings.farWeaponLod0;
     outState->uiWorldScaleBattle = settings.uiWorldScaleBattle;
     outState->uiWorldScaleMap = settings.uiWorldScaleMap;
     outState->ownShieldBash = settings.ownShieldBash;
@@ -1224,11 +1449,79 @@ int32_t BVR_CALL bvr_latch_input(float leadFrames)
 #endif
 }
 
+int32_t BVR_CALL bvr_set_hand_predict(float leftMs, float rightMs)
+{
+#ifdef BVR_ENABLE_OPENXR
+    bvr::input_set_predict(leftMs, rightMs);
+    return BVR_OK;
+#else
+    (void)leftMs;
+    (void)rightMs;
+    return BVR_SESSION_NOT_READY;
+#endif
+}
+
+int32_t BVR_CALL bvr_finger_gpu_set_piece(int32_t index, int32_t vertexCount, const float* rig,
+                                         const int32_t* markIdx, const float* mark)
+{
+#ifdef BVR_ENABLE_OPENXR
+    bvr::finger_skin_set_piece(index, vertexCount, rig, markIdx, mark);
+    return BVR_OK;
+#else
+    (void)index; (void)vertexCount; (void)rig; (void)markIdx; (void)mark;
+    return BVR_SESSION_NOT_READY;
+#endif
+}
+
+int32_t BVR_CALL bvr_finger_gpu_clear(void)
+{
+#ifdef BVR_ENABLE_OPENXR
+    bvr::finger_skin_clear();
+    return BVR_OK;
+#else
+    return BVR_SESSION_NOT_READY;
+#endif
+}
+
+int32_t BVR_CALL bvr_finger_gpu_pose(const float* joints)
+{
+#ifdef BVR_ENABLE_OPENXR
+    bvr::finger_skin_pose(joints);
+    return BVR_OK;
+#else
+    (void)joints;
+    return BVR_SESSION_NOT_READY;
+#endif
+}
+
+int32_t BVR_CALL bvr_finger_gpu_hits(int32_t* perPiece, int32_t n)
+{
+#ifdef BVR_ENABLE_OPENXR
+    return perPiece != nullptr ? bvr::finger_skin_hits(perPiece, n) : 0;
+#else
+    (void)perPiece; (void)n;
+    return 0;
+#endif
+}
+
 uint32_t BVR_CALL bvr_get_finger_touch(void)
 {
 #ifdef BVR_ENABLE_OPENXR
     return bvr::input_finger_touch();
 #else
+    return 0;
+#endif
+}
+
+int32_t BVR_CALL bvr_input_profile(int32_t hand, char* buf, int32_t size)
+{
+    if (buf == nullptr || size <= 0)
+        return 0;
+#ifdef BVR_ENABLE_OPENXR
+    const int n = std::snprintf(buf, static_cast<size_t>(size), "%s", bvr::input_profile_name(hand));
+    return n < 0 ? 0 : (n < size ? n : size - 1);
+#else
+    buf[0] = '\0';
     return 0;
 #endif
 }

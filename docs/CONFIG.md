@@ -174,3 +174,7 @@ from the string hand through the bow hand, and a harder pull shoots faster and h
 If your config gets into a state you cannot explain, **delete the file**. The
 built-in defaults are the tested configuration, so an absent file is a known-good
 one.
+
+Note that `config/BannerlordVR.cfg` in this repository is *not* a config to copy
+in. It is a development journal — the same key set dozens of times with each
+experiment's result recorded next to it — and it is not meant to be played on.

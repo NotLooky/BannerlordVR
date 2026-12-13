@@ -217,7 +217,7 @@ namespace BannerlordVR.VR
                     return;
                 }
 
-                WeakGameEntity weapon = agent.GetWeaponEntityFromEquipmentSlot(slot.Equipment);
+                WeakGameEntity weapon = agent.SafeGetWeaponEntityFromEquipmentSlot(slot.Equipment);
                 if (!weapon.IsValid)
                     return;
 
@@ -320,7 +320,7 @@ namespace BannerlordVR.VR
                 // animation. Every distance below is measured against it, because
                 // that is where a correctly-placed weapon would be.
                 MatrixFrame itemWorld = agentGlobal.TransformToParent(
-                    skeleton.GetBoneEntitialFrameWithIndex(item));
+                    skeleton.SafeGetBoneEntitialFrameWithIndex(item));
 
                 // One line per bone, so a fault in the second still leaves the
                 // first on disk.
@@ -329,7 +329,7 @@ namespace BannerlordVR.VR
 
                 WeakGameEntity driven = slot.Equipment == EquipmentIndex.None
                     ? default(WeakGameEntity)
-                    : agent.GetWeaponEntityFromEquipmentSlot(slot.Equipment);
+                    : agent.SafeGetWeaponEntityFromEquipmentSlot(slot.Equipment);
 
                 if (driven.IsValid)
                 {
@@ -417,7 +417,7 @@ namespace BannerlordVR.VR
                 GameEntity attached;
                 try
                 {
-                    attached = visuals.GetAttachedWeaponEntity(s);
+                    attached = agent.SafeGetAttachedWeaponEntity(s);
                 }
                 catch (Exception)
                 {
@@ -502,7 +502,7 @@ namespace BannerlordVR.VR
             {
                 sbyte item = ItemBone(agent, visuals, skeleton, slot);
                 MatrixFrame itemWorld = agentGlobal.TransformToParent(
-                    skeleton.GetBoneEntitialFrameWithIndex(item));
+                    skeleton.SafeGetBoneEntitialFrameWithIndex(item));
 
                 VrLog.Info(string.Format(
                     "TEST 212 {0}: hunting the drawn weapon. The animated item bone [{1}] {2} is "
@@ -708,7 +708,7 @@ namespace BannerlordVR.VR
                 if (item == null)
                     continue;
 
-                WeakGameEntity e = agent.GetWeaponEntityFromEquipmentSlot(idx);
+                WeakGameEntity e = agent.SafeGetWeaponEntityFromEquipmentSlot(idx);
                 if (!e.IsValid)
                 {
                     VrLog.Info("TEST 225 " + slot.Role + " [" + idx + "] " + item + ": no entity");
@@ -752,7 +752,7 @@ namespace BannerlordVR.VR
                 int meshes = meta.MeshCount;
                 for (int k = 0; k < meshes && k < 8; k++)
                 {
-                    Mesh mesh = meta.GetMeshAtIndex(k);
+                    Mesh mesh = meta.SafeGetMeshAtIndex(k);
                     if (mesh == null)
                         continue;
                     Vec3 mo = mesh.GetLocalFrame().origin;
@@ -874,7 +874,7 @@ namespace BannerlordVR.VR
 
                 _beforeBone[i] = item;
                 _beforeItem[i] = agentGlobal.TransformToParent(
-                    skeleton.GetBoneEntitialFrameWithIndex(item));
+                    skeleton.SafeGetBoneEntitialFrameWithIndex(item));
 
                 int n = 0;
                 foreach (GameEntity child in entity.GetChildren())
@@ -920,7 +920,7 @@ namespace BannerlordVR.VR
                 _trackReports[i]++;
 
                 MatrixFrame posedItem = agentGlobal.TransformToParent(
-                    skeleton.GetBoneEntitialFrameWithIndex(_beforeBone[i]));
+                    skeleton.SafeGetBoneEntitialFrameWithIndex(_beforeBone[i]));
 
                 MatrixFrame animItem = _beforeItem[i];
 
@@ -999,7 +999,7 @@ namespace BannerlordVR.VR
             {
                 sbyte item = ItemBone(agent, visuals, skeleton, slot);
                 MatrixFrame target = agentGlobal.TransformToParent(
-                    skeleton.GetBoneEntitialFrameWithIndex(item));
+                    skeleton.SafeGetBoneEntitialFrameWithIndex(item));
                 target.rotation.Orthonormalize();
 
                 int n = 0;
@@ -1189,7 +1189,7 @@ namespace BannerlordVR.VR
 
             for (sbyte b = 0; b < count; b++)
             {
-                MatrixFrame mine = skeleton.GetBoneEntitialFrameWithIndex(b);
+                MatrixFrame mine = skeleton.SafeGetBoneEntitialFrameWithIndex(b);
                 sbyte parent = skeleton.GetParentBoneIndex(b);
 
                 if (parent < 0)
@@ -1198,7 +1198,7 @@ namespace BannerlordVR.VR
                     continue;
                 }
 
-                MatrixFrame up = skeleton.GetBoneEntitialFrameWithIndex(parent);
+                MatrixFrame up = skeleton.SafeGetBoneEntitialFrameWithIndex(parent);
                 MatrixFrame local = up.TransformToLocalNonOrthogonal(mine);
                 local.rotation.Orthonormalize();
                 _frozenLocal[b] = local;
@@ -1381,7 +1381,7 @@ namespace BannerlordVR.VR
                 if (slot.Equipment == EquipmentIndex.None)
                     return;
 
-                WeakGameEntity weapon = agent.GetWeaponEntityFromEquipmentSlot(slot.Equipment);
+                WeakGameEntity weapon = agent.SafeGetWeaponEntityFromEquipmentSlot(slot.Equipment);
                 if (!weapon.IsValid)
                     return;
 
@@ -1412,7 +1412,7 @@ namespace BannerlordVR.VR
             int count;
             try
             {
-                count = skeleton.GetBoneComponentCount(bone);
+                count = skeleton.SafeGetBoneComponentCount(bone);
             }
             catch (Exception)
             {
@@ -1435,7 +1435,7 @@ namespace BannerlordVR.VR
 
                 try
                 {
-                    GameEntityComponent component = skeleton.GetBoneComponentAtIndex(bone, c);
+                    GameEntityComponent component = skeleton.SafeGetBoneComponentAtIndex(bone, c);
                     if (component == null)
                     {
                         text.Append("null");
@@ -1459,7 +1459,7 @@ namespace BannerlordVR.VR
         {
             try
             {
-                return skeleton.GetBoneName(bone) ?? "?";
+                return skeleton.SafeGetBoneName(bone) ?? "?";
             }
             catch (Exception)
             {

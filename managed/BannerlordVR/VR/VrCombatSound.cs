@@ -101,6 +101,14 @@ namespace BannerlordVR.VR
                  blade.Valid ? blade.TipWorld : agent.Position, agent.Index, -1);
         }
 
+        /// <summary>TEST 1619: a flail's ball whirling past flail_whoosh_mps - the heavy
+        /// whoosh, from the ball (vanilla's flail swing animations play swing/med).</summary>
+        public static void FlailSwing(Mission mission, Agent agent, Vec3 ball)
+        {
+            if (SwingSound)
+                Play(mission, SwingPath + "large", ball, agent.Index, -1);
+        }
+
         /// <summary>A block or parry: the attacker's weapon against the thing
         /// that stopped it. The striker's material is first because the event
         /// names the moving object first: impact/<striker>/<struck>.</summary>
@@ -156,6 +164,73 @@ namespace BannerlordVR.VR
             return "med";
         }
 
+        /// <summary>TEST 852: a hand, weapon or shield striking a surface of the
+        /// world: impact/&lt;striker&gt;/&lt;surface material&gt;, the material as the
+        /// engine names it ("_nonstick" variants and materials without their own
+        /// event fall back to a close one, then to default). True if it played.</summary>
+        internal static bool Surface(Mission mission, Vec3 at, string striker, string material, int strikerIndex)
+        {
+            if (!Enabled || mission == null)
+                return false;
+
+            string path = Pick(Impact + striker + "/", material);
+            if (path == null)
+                return false;
+
+            Play(mission, path, at, strikerIndex, -1);
+            return true;
+        }
+
+        /// <summary>TEST 852: the body-drag loop for sliding on a material
+        /// (stone, wood, grass, sand, mud, snow, fabric, water or default).</summary>
+        internal static string DragPath(string material)
+        {
+            return Pick("event:/physics/bodydrag/human/drag/", material);
+        }
+
+        private static readonly Dictionary<string, string> Near = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            { "adobe", "stone" }, { "metal", "stone" }, { "ice", "stone" },
+            { "soil", "mud" }, { "path", "sand" }, { "straw", "grass" }, { "rustle", "grass" },
+            { "pot", "stone" }, { "pot_breakable", "stone" },
+            // TEST 866: the rest of physics_materials.xml, by its sound_fallback_material.
+            { "siege_engines", "wood" }, { "wood_ship", "wood" }, { "floatable_wood_debris", "wood" },
+            { "boulder_stone", "stone" }, { "throwing_stone", "stone" },
+        };
+
+        private static string Pick(string prefix, string material)
+        {
+            string m = string.IsNullOrEmpty(material) ? "default" : material;
+            if (Id(prefix + m) >= 0)
+                return prefix + m;
+
+            int cut = m.IndexOf("_nonstick", StringComparison.Ordinal);
+            if (cut > 0)
+            {
+                m = m.Substring(0, cut);
+                if (Id(prefix + m) >= 0)
+                    return prefix + m;
+            }
+
+            if (Near.TryGetValue(m, out string near) && Id(prefix + near) >= 0)
+                return prefix + near;
+
+            return Id(prefix + "default") >= 0 ? prefix + "default" : null;
+        }
+
+        /// <summary>An event's id, cached; -1 when the game has no such event.</summary>
+        internal static int Id(string path)
+        {
+            if (!Paths.TryGetValue(path, out int id))
+            {
+                try { id = SoundEvent.GetEventIdFromString(path); }
+                catch (Exception) { id = -1; }
+                Paths[path] = id;
+            }
+
+            return id;
+        }
+
         internal static void Play(Mission mission, string path, Vec3 at, int related1, int related2)
         {
             if (!Enabled || mission == null)
@@ -163,12 +238,7 @@ namespace BannerlordVR.VR
 
             try
             {
-                if (!Paths.TryGetValue(path, out int id))
-                {
-                    id = SoundEvent.GetEventIdFromString(path);
-                    Paths[path] = id;
-                }
-
+                int id = Id(path);
                 if (id < 0)
                     return;
 

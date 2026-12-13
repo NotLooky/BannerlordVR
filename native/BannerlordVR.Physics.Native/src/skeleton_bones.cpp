@@ -5,6 +5,7 @@
 // record fields the renderer draws from is found in game by the managed
 // probe (LimbHide), which matches them against GetBoneEntitialFrameWithIndex.
 #include "bvr_physics_api.h"
+#include "engine_build.h"
 #include <windows.h>
 #include <intrin.h>
 #include <cstring>
@@ -88,8 +89,7 @@ namespace
 {
     using RefreshBone = void(__fastcall*)(void* skeleton, int8_t bone);
     const uint8_t RefreshCode[] = { 0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x18, 0x48, 0x89, 0x78, 0x20, 0x55, 0x48, 0x8d, 0x68, 0xc8 };
-    const uint8_t PaletteIndexCode[] = { 0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0x05, 0x1f, 0xa2, 0xa3 };
-    constexpr uintptr_t RefreshRva = 0x361010, PaletteIndexRva = 0x35cac0, PaletteGlobalRva = 0xd96d18, FrameGlobalRva = 0xd96cf0;
+    const bvr_physics::EngineBuild* build = nullptr;
 
     uint8_t* engine_base()
     {
@@ -98,18 +98,20 @@ namespace
         if (checked) return base;
         checked = true;
         auto module = reinterpret_cast<uint8_t*>(GetModuleHandleW(L"TaleWorlds.Native.dll"));
-        if (!module || !readable(module + RefreshRva, sizeof RefreshCode) || !readable(module + PaletteIndexRva, sizeof PaletteIndexCode)) return nullptr;
-        if (std::memcmp(module + RefreshRva, RefreshCode, sizeof RefreshCode) != 0 ||
-            std::memcmp(module + PaletteIndexRva, PaletteIndexCode, sizeof PaletteIndexCode) != 0) return nullptr;
+        if (!module) return nullptr;
+        build = &bvr_physics::engine_build(module);
+        if (build->missing & (bvr_physics::MissPalette | bvr_physics::MissRefresh)) return nullptr;
+        if (!readable(module + build->refresh, sizeof RefreshCode) ||
+            std::memcmp(module + build->refresh, RefreshCode, sizeof RefreshCode) != 0) return nullptr;
         base = module;
         return base;
     }
 
     float* palette_entry(uint8_t* module, uint8_t* skeleton, int32_t bone)
     {
-        if (!readable(module + FrameGlobalRva, 8) || !readable(module + PaletteGlobalRva, 8)) return nullptr;
-        auto frames = *reinterpret_cast<uint8_t**>(module + FrameGlobalRva);
-        auto palette = *reinterpret_cast<uint8_t**>(module + PaletteGlobalRva);
+        if (!readable(module + build->frameGlobal, 8) || !readable(module + build->paletteGlobal, 8)) return nullptr;
+        auto frames = *reinterpret_cast<uint8_t**>(module + build->frameGlobal);
+        auto palette = *reinterpret_cast<uint8_t**>(module + build->paletteGlobal);
         if (!readable(frames + 0x28c, 4) || !palette || !readable(palette + 0xc28 + 0x250, 4)) return nullptr;
         if (!readable(skeleton + 0x44, 12)) return nullptr;
         // Only this frame's slots: written by the refresh just before.
@@ -148,7 +150,7 @@ int32_t BVR_CALL bvr_skeleton_refresh_bone(uintptr_t skeleton_value, int32_t bon
     uint8_t* module = engine_base();
     if (!module) return -23;
     if (!record_of(skeleton_value, bone)) return -21;
-    reinterpret_cast<RefreshBone>(module + RefreshRva)(reinterpret_cast<void*>(skeleton_value), static_cast<int8_t>(bone));
+    reinterpret_cast<RefreshBone>(module + build->refresh)(reinterpret_cast<void*>(skeleton_value), static_cast<int8_t>(bone));
     return BVR_OK;
 }
 
@@ -161,7 +163,7 @@ int32_t BVR_CALL bvr_skeleton_collapse_bone(uintptr_t skeleton_value, int32_t bo
     if (!module) return -23;
     if (!record_of(skeleton_value, bone)) return -21;
     auto skeleton = reinterpret_cast<uint8_t*>(skeleton_value);
-    reinterpret_cast<RefreshBone>(module + RefreshRva)(skeleton, static_cast<int8_t>(bone));
+    reinterpret_cast<RefreshBone>(module + build->refresh)(skeleton, static_cast<int8_t>(bone));
     const float at[3] = { x, y, z };
     collapse_snapshot(skeleton, bone, at);
     float* entry = palette_entry(module, skeleton, bone);
@@ -262,7 +264,6 @@ namespace
     // ragdoll path. Three register arguments, no stack argument, one return.
     using PoseBones = void(__fastcall*)(void* skeleton, void* frame, uint8_t flag);
     const uint8_t PoseCode[] = { 0x48, 0x8b, 0xc4, 0x55, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8d, 0xa8, 0x08, 0xfc, 0xff, 0xff };
-    constexpr uintptr_t PoseRva = 0x35e450;
     PoseBones original_pose = nullptr;
     bool pose_hooked = false;
 
@@ -320,15 +321,15 @@ namespace
         if (!module) return false;
         if (!hooked)
         {
-            trampoline = detour(module + RefreshRva, 12, reinterpret_cast<const void*>(&refresh_hook));
+            trampoline = detour(module + build->refresh, 12, reinterpret_cast<const void*>(&refresh_hook));
             if (!trampoline) return false;
             original_refresh = reinterpret_cast<RefreshBone>(trampoline);
             hooked = true;
         }
-        if (!pose_hooked && readable(module + PoseRva, sizeof PoseCode) &&
-            std::memcmp(module + PoseRva, PoseCode, sizeof PoseCode) == 0)
+        if (!pose_hooked && readable(module + build->pose, sizeof PoseCode) &&
+            std::memcmp(module + build->pose, PoseCode, sizeof PoseCode) == 0)
         {
-            uint8_t* tramp = detour(module + PoseRva, 16, reinterpret_cast<const void*>(&pose_hook));
+            uint8_t* tramp = detour(module + build->pose, 16, reinterpret_cast<const void*>(&pose_hook));
             if (tramp) { original_pose = reinterpret_cast<PoseBones>(tramp); pose_hooked = true; }
         }
         return hooked;

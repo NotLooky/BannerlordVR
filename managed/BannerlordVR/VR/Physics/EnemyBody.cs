@@ -42,7 +42,7 @@ namespace BannerlordVR.VR.Physics
             // the bound points, the nearest bound ancestor for other bones.
             bool live = visuals != null && visuals.IsValid();
             BoneBodyPartType part = live ? visuals.GetBoneTypeData(bone).BodyPartType : BoneBodyPartType.None;
-            Vec3 world = Frame.TransformToParent(Skeleton.GetBoneEntitialFrameWithIndex(bone)).origin;
+            Vec3 world = Frame.TransformToParent(Skeleton.SafeGetBoneEntitialFrameWithIndex(bone)).origin;
             // A bone without a sampled point moves with its nearest sampled
             // ancestor on the drawn body. Agent.Velocity is the hidden agent's
             // walk (horizontal, up to 4 m/s), not the ragdoll's: a stab into a
@@ -74,7 +74,7 @@ namespace BannerlordVR.VR.Physics
             int bones = Skeleton.GetBoneCount();
             for (sbyte i = 0; i < bones && i >= 0 && Count < Points.Length; i++)
             {
-                string name = (Skeleton.GetBoneName(i) ?? "").ToLowerInvariant();
+                string name = (Skeleton.SafeGetBoneName(i) ?? "").ToLowerInvariant();
                 BoneBodyPartType part;
                 float radius;
                 if (name == "head") { part = BoneBodyPartType.Head; radius = .13f; }
@@ -115,7 +115,7 @@ namespace BannerlordVR.VR.Physics
             for (int i = 0; i < Count; i++)
             {
                 BodyPoint point = Points[i];
-                Vec3 position = Frame.TransformToParent(Skeleton.GetBoneEntitialFrameWithIndex(point.Bone)).origin;
+                Vec3 position = Frame.TransformToParent(Skeleton.SafeGetBoneEntitialFrameWithIndex(point.Bone)).origin;
                 if (!InteractionMath.IsFinite(position)) { LastFailure = "bone_not_finite"; return false; }
                 point.Velocity = _sampled ? InteractionMath.ClampMagnitude((position - point.World) * (1 / dt), 15) : Vec3.Zero;
                 point.World = position;

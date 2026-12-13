@@ -1,0 +1,18 @@
+<Brushes>
+  <!-- BannerlordVR: the VR tutorial pages' text (VrTutorial). The pause menu tip's text
+       (GameTip.Text), plus a "Bold" style for <span style="Bold">: the heavier
+       FiraSans weight the game ships, brighter. -->
+  <Brush Name="Bvr.Tutorial.Text" Font="FiraSansExtraCondensed-Regular" TextVerticalAlignment="Center" TextHorizontalAlignment="Left">
+    <Styles>
+      <Style Name="Default" FontColor="#F4E1C4FF" TextGlowColor="#000000FF" TextOutlineColor="#FFFFFF00" TextOutlineAmount="0" TextGlowRadius="0" TextBlur="0" FontSize="28" />
+      <Style Name="Bold" Font="FiraSansExtraCondensed-Medium" FontColor="#FFE9A8FF" TextGlowColor="#000000FF" TextOutlineColor="#FFFFFF00" TextOutlineAmount="0" TextGlowRadius="0" TextBlur="0" FontSize="28" />
+    </Styles>
+  </Brush>
+  <!-- The footer ("A Next", the welcome's A / B): smaller than the body. -->
+  <Brush Name="Bvr.Tutorial.Footer" Font="FiraSansExtraCondensed-Regular" TextVerticalAlignment="Center" TextHorizontalAlignment="Right">
+    <Styles>
+      <Style Name="Default" FontColor="#F4E1C4FF" TextGlowColor="#000000FF" TextOutlineColor="#FFFFFF00" TextOutlineAmount="0" TextGlowRadius="0" TextBlur="0" FontSize="22" />
+      <Style Name="Bold" Font="FiraSansExtraCondensed-Medium" FontColor="#FFE9A8FF" TextGlowColor="#000000FF" TextOutlineColor="#FFFFFF00" TextOutlineAmount="0" TextGlowRadius="0" TextBlur="0" FontSize="22" />
+    </Styles>
+  </Brush>
+</Brushes>

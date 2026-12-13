@@ -4,6 +4,7 @@ using HarmonyLib;
 using SandBox.View.Map;
 using TaleWorlds.CampaignSystem;
 using TaleWorlds.CampaignSystem.Party;
+using TaleWorlds.CampaignSystem.Siege;
 using TaleWorlds.Engine;
 using TaleWorlds.Library;
 using TaleWorlds.ScreenSystem;
@@ -147,8 +148,8 @@ namespace BannerlordVR.VR
             if (!StickPans || !moved)
                 return;
 
-            // TEST 528: nothing moves the table while a town's UI is up.
-            if (_holding)
+            // TEST 528: nothing moves the table while a town's UI is up (TEST 1060: a siege's may).
+            if (_holding && !InSiege)
             {
                 _panHeld++;
                 return;
@@ -284,6 +285,14 @@ namespace BannerlordVR.VR
                 }
                 SetFollowMode(mcv, MapCameraView.CameraFollowMode.Free);
 
+                // TEST 1060: in a siege (either side) the table still pans, zooms and
+                // turns - "move and fly while besieging"; only the glide stays off.
+                if (InSiege)
+                {
+                    _holding = true;
+                    return;
+                }
+
                 // TEST 528: no pan (stick, or the game's own), zoom (grips =
                 // bumpers) or turn (right stick, rotate keys, right mouse).
                 input.RX = input.RY = 0f;
@@ -299,6 +308,29 @@ namespace BannerlordVR.VR
             }
 
             _holding = hold;
+        }
+
+        // --- TEST 1060-1062: the table in a siege -------------------------------
+
+        /// <summary>The player's party besieges a settlement or defends one.</summary>
+        internal static bool InSiege => PlayerSiege.PlayerSiegeEvent != null;
+
+        /// <summary>TEST 1061: GetMapCameraInput caps the zoom at 30 while besieging
+        /// (transpiled to this); on the table that cap is the fly height - lifted.</summary>
+        public static float SiegeZoomMax() => Live ? Math.Max(30f, Campaign.MapMaximumHeight) : 30f;
+
+        /// <summary>TEST 1061: MapCameraView's siege camera snaps - TargetCameraDistance 13
+        /// when the siege overlay opens or refreshes, 18 on a siege engine click - skipped
+        /// on the table (false): they dropped the viewer mid-flight.</summary>
+        public static bool AllowSiegeZoomSnap() => !Live;
+
+        /// <summary>TEST 1062: MapSiegeVM.Update prefix. The siege markers show only
+        /// within camera distance 20 - on the table that distance is the fly height, so
+        /// flying up hid them. Always in range there.</summary>
+        public static void SiegeMarkerDistance(ref float distance)
+        {
+            if (Live)
+                distance = 0f;
         }
 
         /// <summary>TEST 526: MapCameraView.FastMoveCameraToPosition prefix - false
@@ -331,6 +363,9 @@ namespace BannerlordVR.VR
         /// <summary>True while the map is what the headset shows in stereo.</summary>
         public static bool Live { get; private set; }
 
+        /// <summary>The map on top draws into the eye texture (bound), live or not.</summary>
+        internal static bool WorldInEye { get; private set; }
+
         private static MapScreen _boundScreen;
         private static SceneView _boundView;
         private static Texture _boundTarget;
@@ -356,11 +391,14 @@ namespace BannerlordVR.VR
                 VrLog.Info("Map stereo: the campaign map in VR is now " + (Enabled ? "ON" : "off") + ".");
             }
 
+            WorldInEye = false;
             if (Enabled && !_failed && VrSystem.IsActive && VrSystem.IsStereoReady
                 && VrStereoRenderer.TexturesReady)
             {
                 MapScreen map = ScreenManager.TopScreen as MapScreen;
-                live = map != null && ReferenceEquals(map, _boundScreen) && SceneEnabled(map);
+                WorldInEye = map != null && ReferenceEquals(map, _boundScreen) && SceneEnabled(map);
+                // VR off: still drawn into the eye texture, from the game's camera.
+                live = WorldInEye && !VrFlatMode.On;
             }
 
             if (live && !Live)
@@ -826,7 +864,19 @@ namespace BannerlordVR.VR
             {
                 // Not before the game says the scene can render: the map view is
                 // created disabled and enabled a few frames after activation.
-                if (!view.ReadyToRender())
+                //
+                // TEST 1490: AND NEVER WHILE THE GAME HAS THE VIEW SWITCHED OFF. This
+                // runs from BeforeTick, which MapState calls whatever screen is on top
+                // (OnMapModeTick), while MapScreen.HandleIfSceneIsReady disables the
+                // view whenever the map is not the top screen - and re-enables it
+                // with MapScene.CheckResources and the water wake renderer rebuilt.
+                // A live resolution rebuild under VR Settings re-pointed the DISABLED
+                // view at the new, differently sized eye texture; the re-enable then
+                // checked the scene's resources against it, and the cloth job read a
+                // torn-down scene (TEST 1391's two crashes). An enabled view takes a
+                // new target safely - every map load and every mission rebuild does -
+                // so the re-point waits until the map is back on top.
+                if (!view.ReadyToRender() || !SceneEnabled(screen))
                     return false;
 
                 view.SetAutoDepthTargetCreation(true);
@@ -935,6 +985,11 @@ namespace BannerlordVR.VR
                                                           out float hit, out Vec3 _, 0.01f))
                     length = hit;
 
+                // TEST 1064: on a siege machine or its build popup the beam ends on the
+                // world panel, where the widget is seen - not on the ground behind it.
+                if (BeamCut > 0f)
+                    length = Math.Min(length, BeamCut);
+
                 float width = BeamMm * 0.001f * scale;
 
                 MatrixFrame frame = hand;
@@ -952,6 +1007,40 @@ namespace BannerlordVR.VR
                             + "hand.", ex);
             }
         }
+
+        /// <summary>TEST 1006: where the red beam ends on the terrain (or an
+        /// entity) - UpdateBeam's own cast.</summary>
+        internal static bool TryBeamEnd(out Vec3 point)
+        {
+            point = Vec3.Zero;
+            if (!TryBeam(out Vec3 from, out Vec3 dir, out float hit))
+                return false;
+            point = from + dir * hit;
+            return true;
+        }
+
+        /// <summary>TEST 1064: the red beam's ray (world, dir unit) and how far along it
+        /// the terrain stops it; false when it hits nothing within 3 m of room.</summary>
+        internal static bool TryBeam(out Vec3 from, out Vec3 dir, out float hit)
+        {
+            from = dir = Vec3.Zero;
+            hit = 0f;
+            if (!Live || !Laser || _boundView == null
+                || NativeMethods.bvr_get_input_state(out BvrInputState input) != (int)BvrStatus.Ok
+                || input.Right.IsActive == 0)
+                return false;
+
+            MatrixFrame hand = VrCameraDriver.MapStageToWorld(
+                VrMath.ToBannerlord(input.Right.AimOrientation, input.Right.AimPosition));
+            from = hand.origin;
+            dir = MapBeamDir(hand);
+            return _boundView.RayCastForClosestEntityOrTerrain(from, from + dir * (3f * VrCameraDriver.MapScale),
+                                                               out hit, out Vec3 _, 0.01f);
+        }
+
+        /// <summary>TEST 1064: the beam's length this frame when the laser is on a world
+        /// panel widget (world units); 0 = to the terrain. Set by VrLaser.</summary>
+        internal static float BeamCut;
 
         /// <summary>TEST 651: the right-hand beam's smoothed direction on the table.</summary>
         private static Vec3 MapBeamDir(MatrixFrame hand) =>
@@ -971,7 +1060,7 @@ namespace BannerlordVR.VR
             }
         }
 
-        private static GameEntity CreateBeam(Scene scene)
+        internal static GameEntity CreateBeam(Scene scene)
         {
             Material material = Material.GetDefaultMaterial().CreateCopy();
             material.SetTexture(Material.MBTextureType.DiffuseMap, Texture.GetFromResource("plain_red"));
@@ -1010,7 +1099,7 @@ namespace BannerlordVR.VR
             entity.AddMesh(mesh, true);
             entity.SetVisibilityExcludeParents(false);
 
-            VrLog.Info($"Map laser: red beam created ({BeamMm:F1} mm wide).");
+            VrLog.Info($"Red laser beam created ({BeamMm:F1} mm wide).");
             return entity;
         }
 

@@ -1,0 +1,20 @@
+<Prefab>
+  <!-- BannerlordVR: one spot of the holster map - its weapons top to bottom, or the
+       inventory's empty weapon slot when nothing hangs there. -->
+  <Parameters>
+    <Parameter Name="Items" DefaultValue="" />
+    <Parameter Name="Empty" DefaultValue="false" />
+  </Parameters>
+  <Window>
+    <Widget WidthSizePolicy="Fixed" HeightSizePolicy="CoverChildren" SuggestedWidth="130" DoNotAcceptEvents="true">
+      <Children>
+        <ListPanel DataSource="*Items" WidthSizePolicy="StretchToParent" HeightSizePolicy="CoverChildren" StackLayout.LayoutMethod="VerticalTopToBottom" DoNotAcceptEvents="true">
+          <ItemTemplate>
+            <BvrHolsterSlot MarginBottom="6" />
+          </ItemTemplate>
+        </ListPanel>
+        <BrushWidget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="130" SuggestedHeight="65" Brush="InventoryWeaponSlot" AlphaFactor="0.55" IsVisible="*Empty" DoNotAcceptEvents="true" />
+      </Children>
+    </Widget>
+  </Window>
+</Prefab>

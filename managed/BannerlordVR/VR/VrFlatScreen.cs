@@ -124,7 +124,8 @@ namespace BannerlordVR.VR
 
             try
             {
-                float limit = RecenterScreens ? RecenterAngle : 180f;
+                // A tutorial page's HUD hold follows sooner than a menu (VrTutorial).
+                float limit = VrTutorial.HoldHud ? VrTutorial.FollowDeg : RecenterScreens ? RecenterAngle : 180f;
                 if (limit != _pushedLimit)
                 {
                     _pushedLimit = limit;
@@ -222,7 +223,10 @@ namespace BannerlordVR.VR
             // "There is a battle", which the window mirror and the backbuffer
             // clear follow - they must keep running through a pause menu, or the
             // interface goes back to being drawn over a stale frame.
-            int inMission = VrMissionPhase.VrOwnsCamera ? 1 : 0;
+            // VR off (VrFlatMode): no VR camera, but a bound world still draws into
+            // the eye texture, and native shows it from there.
+            int inMission = VrMissionPhase.VrOwnsCamera
+                            || (VrFlatMode.On && VrFlatMode.WorldInEye) ? 1 : 0;
             if (inMission != _publishedInMission)
             {
                 try

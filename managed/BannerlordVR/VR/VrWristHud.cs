@@ -9,6 +9,7 @@ using TaleWorlds.GauntletUI;
 using TaleWorlds.GauntletUI.BaseTypes;
 using TaleWorlds.Library;
 using TaleWorlds.MountAndBlade;
+using TaleWorlds.MountAndBlade.GauntletUI.Widgets.Chat;
 using TaleWorlds.ScreenSystem;
 using Vector2 = NumericsVectors::System.Numerics.Vector2;
 
@@ -76,11 +77,15 @@ namespace BannerlordVR.VR
             /// <summary>The widget's own rectangle, not its children's - for a box
             /// whose content scrolls past its edges inside a clip (TEST 534).</summary>
             public readonly bool Own;
+
+            /// <summary>TEST 1561: in the palette frame -1 = flush left, 1 = flush
+            /// right, 0 = centred.</summary>
+            public readonly int Align;
             public GauntletLayer FoundIn;
             public Widget Widget;
 
             public Slot(int hand, string layer, Func<Widget, Widget> find, Func<Widget, bool> children = null,
-                        Func<bool> when = null, bool refind = false, bool own = false)
+                        Func<bool> when = null, bool refind = false, bool own = false, int align = 0)
             {
                 Hand = hand;
                 Layer = layer;
@@ -89,6 +94,7 @@ namespace BannerlordVR.VR
                 When = when;
                 Refind = refind;
                 Own = own;
+                Align = align;
             }
         }
 
@@ -138,10 +144,15 @@ namespace BannerlordVR.VR
             // frame, the unread badges). Bottom, because the tutorial highlight and
             // the scope targeters sit there too at the default top-left.
             new Slot(0, "MapBar", root => First(root, w => w.Id == "CenterPanel")),
+            // TEST 1561: not the gather-army tab while it is off. Vanilla slides it
+            // 75 px right, past the screen edge; in the palette it stuck out beside
+            // the status bar and set the frame's width.
             new Slot(0, "MapBar", root => First(root, w => w.Id == "MapBar")?.ParentWidget,
-                     c => c.HorizontalAlignment == HorizontalAlignment.Right && c.VerticalAlignment == VerticalAlignment.Bottom),
+                     c => c.HorizontalAlignment == HorizontalAlignment.Right && c.VerticalAlignment == VerticalAlignment.Bottom &&
+                          (c.Id != "MapGatherArmyButton" || c.IsEnabled), align: 1),
             new Slot(0, "MapBar", root => First(root, w => w.Id == "MapBar")?.ParentWidget,
-                     c => c.HorizontalAlignment == HorizontalAlignment.Left && c.VerticalAlignment == VerticalAlignment.Bottom),
+                     c => c.HorizontalAlignment == HorizontalAlignment.Left && c.VerticalAlignment == VerticalAlignment.Bottom,
+                     align: -1),
 
             // TEST 532: the tooltip of what the laser is on in the palette ("Hit Points",
             // the gold breakdown...) goes onto the right hand's panel, which native sits
@@ -149,7 +160,7 @@ namespace BannerlordVR.VR
             // tooltip prefab (Hint, PropertyBased, Rundown) is a *TooltipWidget under a
             // full-screen root, and the layer loads a new movie per tooltip.
             new Slot(1, "Tooltip", root => First(root, w => IsTooltip(w) && w.IsVisible), null,
-                     () => VrMapStereo.Live && VrLaser.OnPalette && VrUiSplit.Active, refind: true),
+                     () => (VrMapStereo.Live || VrMissionPhase.Deploying) && VrLaser.OnPalette && VrUiSplit.Active, refind: true),
 
             // TEST 534: the campaign chat log on the same panel, under the tooltip and
             // straight on top of the bars (Native SPChatLog.xml, layer "ChatLog"). The
@@ -219,8 +230,9 @@ namespace BannerlordVR.VR
         /// the palette's tooltip on top of it (TEST 532). Sent only on a change.</summary>
         private static void PublishFloat()
         {
-            int left = !Floating ? 0 : VrMissionPhase.Deploying ? 5 : VrMapStereo.Live ? 3 : 2;
-            int right = !Floating ? 0 : VrMissionPhase.Deploying ? 0 : VrMapStereo.Live ? 4 : 2;
+            // TEST 1560: 6 = the palette is one framed panel, shaped to its frame.
+            int left = !Floating ? 0 : VrMissionPhase.Deploying ? 5 : VrMapStereo.Live ? (_paletteOn ? 6 : 3) : 2;
+            int right = !Floating ? 0 : VrMissionPhase.Deploying || VrMapStereo.Live ? 4 : 2;   // TEST 1572: the pre-battle tooltip too
             if (left * 10 + right == _floatSent)
                 return;
 
@@ -258,9 +270,9 @@ namespace BannerlordVR.VR
                         continue;
 
                     Vec3 elbow = ToStage(agentFrame.TransformToParent(
-                        skeleton.GetBoneEntitialFrameWithIndex(chain.Fore)).origin);
+                        skeleton.SafeGetBoneEntitialFrameWithIndex(chain.Fore)).origin);
                     Vec3 wrist = ToStage(agentFrame.TransformToParent(
-                        skeleton.GetBoneEntitialFrameWithIndex(chain.Hand)).origin);
+                        skeleton.SafeGetBoneEntitialFrameWithIndex(chain.Hand)).origin);
 
                     // TEST 377h: the first tick after a spawn read 30.8 m - the arm
                     // or the anchor not settled yet. A real forearm is ~0.3 m.
@@ -367,12 +379,21 @@ namespace BannerlordVR.VR
 
             // Slots whose layer is not up are skipped, so the battle's stay off
             // on the map and the map bar's in a battle.
+            // TEST 1560: and nothing while a menu fills the window (the split is off
+            // although it is meant to be on). The hands' rectangles then held the
+            // menu's picture: it went onto the hands and was cut out of the menu.
+            bool shown = VrUiSplit.Active ||
+                         (!VrUiSplit.Expected && !VrMissionPhase.UiMenuOpen && !VrLaser.Pinned);
             BeginPlan();
             _deployTallest = 0f;
-            if (Mission.Current != null || VrMapStereo.Live)
+            AttachBackdrop(Backdrop && !_bdBroken && VrMapStereo.Live && Mission.Current == null);
+            _palette = _bd != null && VrMapStereo.Live && Mission.Current == null && VrUiSplit.Active;
+            if (shown && (Mission.Current != null || VrMapStereo.Live))
                 Collect();
             VrUiSplit.FitDeploy(_deployTallest);
+            PackPalette();
             PackQueued();
+            ScaleTooltip();
             PlanPrompt();
             CommitMoves();
             VrUiSplit.Report();
@@ -406,6 +427,8 @@ namespace BannerlordVR.VR
         private static readonly float[] BinY = new float[2];
         private static readonly float[] BinRow = new float[2];
         private static readonly Dictionary<Widget, Vector2> Planned =
+            new Dictionary<Widget, Vector2>();
+        private static readonly Dictionary<Widget, Vector2> PlannedSlides =
             new Dictionary<Widget, Vector2>();
         private static readonly List<Widget> Moving = new List<Widget>();
         private static int _unplaced;
@@ -548,7 +571,9 @@ namespace BannerlordVR.VR
             for (int b = 0; b < 2; b++)
                 BinX[b] = BinY[b] = BinRow[b] = 0f;
             Planned.Clear();
+            PlannedSlides.Clear();
             Queue.Clear();
+            _tipSeen = false;
             _unplaced = 0;
         }
 
@@ -614,51 +639,456 @@ namespace BannerlordVR.VR
             });
             foreach (Pending p in Queue)
             {
+                bool tip = p.Slot.Layer == "Tooltip";
+                if (tip)
+                {
+                    _tipSeen = true;
+                    FitTooltip(p.W, p.H);
+                }
                 if (!Place(p.W, p.H, out float tx, out float ty))
                 {
                     _unplaced++;
-                    continue;
+                    continue;   // TEST 1572: a tooltip that does not fit has no region - it shrinks next frame
                 }
 
-                // Window to page pixels.
-                tx -= p.Em.LeftUsableAreaStart;
-                ty -= p.Em.TopUsableAreaStart;
-
-                Moving.Clear();
-                if (p.Slot.Children == null)
-                    Moving.Add(p.Slot.Widget);
-                else
-                    for (int i = 0; i < p.Slot.Widget.ChildCount; i++)
-                    {
-                        Widget child = p.Slot.Widget.GetChild(i);
-                        if (p.Slot.Children(child))
-                            Moving.Add(child);
-                    }
-
-                foreach (Widget m in Moving)
-                {
-                    Vector2 g = m.GlobalPosition;
-                    Planned[m] = new Vector2(tx + g.X - p.X0, ty + g.Y - p.Y0);
-                }
+                MoveTo(p, tx, ty);
+                if (tip)
+                    AddRegion(1, tx, ty, p.W, p.H);
             }
             Queue.Clear();
         }
+
+        // --- TEST 1572: the hand tooltip whole, in one place --------------------
+        //
+        // "Hovering some bar states (and the pre-battle cards) shows two cut copies of
+        // the description." The campaign frame and the pre-battle cards filled the
+        // bins, the tooltip found no room, stayed where the game drew it - over the
+        // frame - and was cropped twice: inside the left panel and again as its own
+        // panel. Now the campaign frame leaves a column for it (TipReserve), its
+        // region is only ever the spot it was moved to, and a tooltip that does not
+        // fit anywhere is drawn smaller (the "Tooltip" layer's scale) until it does.
+
+        private const float TipReserve = 0.3f;   // of the left bin's width, beside the campaign frame
+        private static float _tipScale = 1f;
+        private static bool _tipSeen, _tipScaled;
+
+        /// <summary>Shrinks the tooltip layer when this tooltip has no room, grows it
+        /// back when it has plenty. Sizes follow the scale a frame later, so the
+        /// fitted value is a fixed point, as with the palette.</summary>
+        private static void FitTooltip(float w, float h)
+        {
+            if (w < 1f || h < 1f)
+                return;
+            float fit = 0f;
+            for (int b = 0; b < 2; b++)
+            {
+                float[] bin = VrUiSplit.HandBins[b];
+                float cx = BinX[b], cy = BinY[b];
+                // Beside what this shelf holds, or on a shelf of its own below it.
+                fit = Math.Max(fit, Math.Min((bin[2] - cx) / w, (bin[3] - cy) / h));
+                float below = cy + (cx > 0f ? BinRow[b] + BinPad : 0f);
+                fit = Math.Max(fit, Math.Min(bin[2] / w, (bin[3] - below) / h));
+            }
+            float want = fit < 1f ? _tipScale * fit * 0.97f
+                       : fit > 1.15f ? _tipScale * Math.Min(fit * 0.97f, 1.25f) : _tipScale;
+            want = Clamp(want, 0.35f, 1f);
+            if (Math.Abs(want - _tipScale) > 0.02f)
+                _tipScale = want;
+        }
+
+        /// <summary>The tooltip layer at _tipScale while a hand tooltip shows; the
+        /// game's own scale again the moment none does (menus use the same layer).
+        /// Every tick, as the game puts its own back on a relayout.</summary>
+        private static void ScaleTooltip()
+        {
+            bool on = _tipSeen && _tipScale < 1f;
+            if (!on && !_tipScaled)
+                return;
+            _tipScaled = on;
+            if (!Layers.TryGetValue("Tooltip", out GauntletLayer l) || l.IsFinalized || l.UIContext == null)
+                return;
+            float want = l.Scale * (on ? _tipScale : 1f);
+            if (Math.Abs(l.UIContext.ScaleModifier - want) > 1e-4f)
+                l.UIContext.ScaleModifier = want;
+        }
+
+        private static void AddRegion(int hand, float x, float y, float w, float h)
+        {
+            ref int count = ref (hand == 0 ? ref _regions.CountLeft : ref _regions.CountRight);
+            if (count >= Max)
+                return;
+            int at = (hand * Max + count) * 4;
+            _regions.Rects[at] = x;
+            _regions.Rects[at + 1] = y;
+            _regions.Rects[at + 2] = Math.Min(w, Screen.RealScreenResolutionWidth - x);
+            _regions.Rects[at + 3] = Math.Min(h, Screen.RealScreenResolutionHeight - y);
+            count++;
+        }
+
+        /// <summary>Plans the slot's region onto window pixel (tx, ty); each widget
+        /// that carries it keeps its offset from the region's corner.</summary>
+        private static void MoveTo(Pending p, float tx, float ty, bool slide = false)
+        {
+            // Window to page pixels.
+            tx -= p.Em.LeftUsableAreaStart;
+            ty -= p.Em.TopUsableAreaStart;
+
+            Moving.Clear();
+            if (p.Slot.Children == null)
+                Moving.Add(p.Slot.Widget);
+            else
+                for (int i = 0; i < p.Slot.Widget.ChildCount; i++)
+                {
+                    Widget child = p.Slot.Widget.GetChild(i);
+                    if (p.Slot.Children(child))
+                        Moving.Add(child);
+                }
+
+            if (slide)
+            {
+                // TEST 1563: one slide for the whole group, from where the game's
+                // layout puts it - the measured group already sits `off` from there.
+                Vector2 off = Vector2.Zero;
+                foreach (Widget m in Moving)
+                    if (m.IsVisible && VrUiSplit.Slides.ContainsKey(m) && VrUiSplit.LaidOut.TryGetValue(m, out Vector2 laid))
+                    {
+                        off = m.GlobalPosition - laid;
+                        break;
+                    }
+                var d = new Vector2(tx - (p.X0 - off.X), ty - (p.Y0 - off.Y));
+                foreach (Widget m in Moving)
+                    PlannedSlides[m] = d;
+                return;
+            }
+
+            foreach (Widget m in Moving)
+            {
+                Vector2 g = m.GlobalPosition;
+                Planned[m] = new Vector2(tx + g.X - p.X0, ty + g.Y - p.Y0);
+            }
+        }
+
+        // --- TEST 1560: the campaign palette as one framed panel -----------------
+        //
+        // "Give it a full vertical rectangle, same background as the menus, with the
+        // chat - like vanilla." The chat, the time controls, the status bar and the
+        // nav bar are stacked in one column inside the game's own stone popup frame
+        // (Frame1Brush, on a layer of ours just under the map bar), in the left
+        // hand's bin, and native crops the whole frame as ONE region (placement mode
+        // 6: the quad takes the frame's shape). The column is scaled down to fit the
+        // bin (the map bar's and chat's layers, UIContext.ScaleModifier). The
+        // tooltip stays on its own panel on top (TEST 532). hand_ui_backdrop = 0 is
+        // the old separate bars.
+
+        private static readonly bool Backdrop = VrConfig.Bool("hand_ui_backdrop", true);
+        internal const string BackdropLayer = "BvrPaletteBackdrop";
+
+        private static GauntletLayer _bdLayer;
+        private static ScreenBase _bdScreen;
+        private static Widget _bd;
+        private static bool _bdBroken;
+        private static bool _palette;      // this tick may build the panel
+        private static bool _paletteOn;    // the left region is the frame
+        private static float _paletteK = 1f;
+        private static float _lastColW, _lastColH;
+        private static int _settled;
+        private static bool _scaledPalette;
+        private static bool _loggedPalette;
+        private static ChatLogWidget _narrowChat;
+        /// <summary>TEST 1566: the frame's opacity, 0-1 (VR Settings > Interface >
+        /// Campaign Map, hand_ui_backdrop_alpha). The bars and chat stay solid.</summary>
+        internal static float BackdropAlpha = Clamp(VrConfig.Float("hand_ui_backdrop_alpha", 1f), 0f, 1f);
+        private static float _bdAlpha = -1f;
+
+        /// <summary>TEST 1566: how far the status bar may come up into the row above:
+        /// the band its army tab adds over the bar, if the tab clears the piece above
+        /// (both as placed in the column: status flush right, the other by its align).</summary>
+        private static float TabLift(Pending status, Pending above, float colW, float margin, out float shiftAbove)
+        {
+            shiftAbove = 0f;
+            Widget group = status.Slot.Widget, bar = null, tab = null;
+            for (int i = 0; i < group.ChildCount; i++)
+            {
+                Widget c = group.GetChild(i);
+                if (c.Id == "InfoBarWidget")
+                    bar = c;
+                else if (c.Id == "MapGatherArmyButton" && c.IsEnabled && c.IsVisible)
+                    tab = c;
+            }
+            float band = bar == null ? 0f : bar.GlobalPosition.Y - status.Y0;
+            if (band <= 0f)
+                return 0f;
+            if (tab != null)
+            {
+                float tabX0 = colW - status.W + (tab.GlobalPosition.X - status.X0);
+                int a = above.Slot.Align;
+                float aboveX1 = (a < 0 ? 0f : a > 0 ? colW - above.W : 0.5f * (colW - above.W)) + above.W;
+                // TEST 1571: the centred time bar ended right where the tab began, so
+                // the lift never happened (the gap the owner kept seeing). It slides
+                // left just enough to clear the tab, if the column has the room.
+                if (tabX0 - margin < aboveX1)
+                {
+                    float need = aboveX1 - (tabX0 - margin);
+                    if (aboveX1 - above.W - need < 0f)
+                        return 0f;
+                    shiftAbove = need;
+                }
+            }
+            return band;
+        }
+        private static readonly List<Pending> Parts = new List<Pending>();
+
+        private sealed class BackdropVM : ViewModel { }
+
+        private static bool IsPalettePart(Slot s) => s.Layer == "MapBar" || s.Layer == "ChatLog";
+
+        /// <summary>Our frame's layer rides the map's screen; anything else on top
+        /// (inventory, a mission) takes it off.</summary>
+        private static void AttachBackdrop(bool want)
+        {
+            ScreenBase top = want ? ScreenManager.TopScreen : null;
+            if (top == _bdScreen && (_bdLayer == null || !_bdLayer.IsFinalized))
+                return;
+            try
+            {
+                if (_bdScreen != null && _bdLayer != null && !_bdLayer.IsFinalized && _bdScreen.HasLayer(_bdLayer))
+                    _bdScreen.RemoveLayer(_bdLayer);
+                _bdScreen = null;
+                _bdLayer = null;
+                _bd = null;
+                if (top == null)
+                    return;
+
+                _bdLayer = new GauntletLayer(BackdropLayer, 201, false);   // MapBar is 202
+                _bdLayer.LoadMovie("BvrPaletteBackdrop", new BackdropVM());
+                top.AddLayer(_bdLayer);
+                _bdScreen = top;
+                _bd = First(_bdLayer.UIContext.Root, w => w.Id == "Backdrop");
+                _bdAlpha = -1f;   // a new frame takes the opacity again
+                if (_bd == null)
+                    throw new InvalidOperationException("the BvrPaletteBackdrop prefab has no Backdrop widget");
+            }
+            catch (Exception ex)
+            {
+                _bdBroken = true;
+                _bd = null;
+                VrLog.Error("Palette (TEST 1560): the frame behind the campaign palette could not be "
+                            + "made; the bars stay separate.", ex);
+            }
+        }
+
+        /// <summary>After Collect, before PackQueued: takes the map bar and chat out
+        /// of the queue and lays them out as one column inside the frame.</summary>
+        private static void PackPalette()
+        {
+            _paletteOn = false;
+            Parts.Clear();
+            if (_palette)
+                foreach (Pending p in Queue)
+                    if (IsPalettePart(p.Slot))
+                        Parts.Add(p);
+
+            if (Parts.Count == 0)
+            {
+                if (_bd != null && _bd.IsVisible)
+                    _bd.IsVisible = false;
+                ScalePalette(1f);
+                if (_narrowChat != null)
+                {
+                    _narrowChat.SuggestedWidth = _narrowChat.SizeX;   // the player's size back
+                    _narrowChat.SuggestedHeight = _narrowChat.SizeY;
+                    _narrowChat = null;
+                }
+                return;
+            }
+            Queue.RemoveAll(p => IsPalettePart(p.Slot));
+
+            // The chat on top, then the bars in slot order: time, status, nav.
+            Parts.Sort((a, b) =>
+            {
+                bool ca = a.Slot.Layer == "ChatLog", cb = b.Slot.Layer == "ChatLog";
+                return ca != cb ? (ca ? -1 : 1) : a.Order.CompareTo(b.Order);
+            });
+
+            float u = Math.Max(1f, Screen.RealScreenResolutionHeight) / 1080f;
+            float edge = 30f * u;   // Frame1Brush's stone edge reaches ~28 out of the widget
+            float pad = 14f * u;
+            float gap = 10f * u;
+            float colW = 0f, colH = 0f, barW = 0f;
+            Widget chat = null;
+            foreach (Pending p in Parts)
+            {
+                colW = Math.Max(colW, p.W);
+                colH += p.H;
+                if (p.Slot.Layer == "ChatLog")
+                    colH -= ChatTrim(p.Slot.Widget, edge + pad, out _, out _);
+                if (p.Slot.Layer == "ChatLog")
+                    chat = p.Slot.Widget;
+                else
+                    barW = Math.Max(barW, p.W);
+            }
+            // TEST 1564: the bars touch, as one stone panel; only the chat keeps a gap.
+            float gaps = chat != null && Parts.Count > 1 ? gap : 0f;
+
+            // TEST 1567: the chat box at the player's own size (SizeX x SizeY, as in
+            // vanilla) - only ever WIDER, up to the widest bar; never narrower or
+            // shorter (1563/1566 cut it and showed less). The frame grows to what the
+            // chat needs. Its own width, not SizeX, so nothing is saved.
+            if (chat is ChatLogWidget box)
+            {
+                float scale = box.SuggestedWidth > 1f ? box.ScaledSuggestedWidth / box.SuggestedWidth : 1f;
+                float wantW = Math.Max(box.SizeX * scale, barW);
+                if (Math.Abs(box.ScaledSuggestedWidth - wantW) > 1f)
+                    box.ScaledSuggestedWidth = wantW;
+                float wantH = box.SizeY;
+                if (Math.Abs(box.SuggestedHeight - wantH) > 0.5f)
+                    box.SuggestedHeight = wantH;
+                _narrowChat = box;
+            }
+
+            // TEST 1566: the army tab beside the time bar, not under it - the status
+            // bar comes up by the band above its bar, unless the tab would hit the
+            // piece above.
+            float lift = 0f, shiftAbove = 0f;
+            int liftedUnder = -1;
+            for (int i = 1; i < Parts.Count; i++)
+                if (Parts[i].Slot.Align > 0 && Parts[i - 1].Slot.Layer != "ChatLog")
+                {
+                    lift = TabLift(Parts[i], Parts[i - 1], colW, 6f * u, out shiftAbove);
+                    liftedUnder = lift > 0f ? i - 1 : -1;
+                }
+            colH -= lift;
+
+            // Fit the bin. Sizes scale with k, so the fitted k is a fixed point -
+            // but only once the layers have laid out at the last k, so it waits
+            // for the column to hold still. TEST 1563: "still" within 2% - the
+            // unread badges pulse, and a 1 px test never settled (k stayed 1, the
+            // frame ran off the bottom of the window).
+            float[] bin = VrUiSplit.HandBins[0];
+            _settled = Math.Abs(colW - _lastColW) < 0.02f * colW && Math.Abs(colH - _lastColH) < 0.02f * colH
+                ? _settled + 1 : 0;
+            _lastColW = colW;
+            _lastColH = colH;
+            if (_settled >= 4 && colW > 1f && colH > 1f)
+            {
+                // TEST 1572: a column on the right is kept for the tooltip.
+                float room = Math.Min((bin[2] * (1f - TipReserve) - 2f * edge) / colW,
+                                      (bin[3] - 2f * (edge + pad) - gaps) / colH);
+                float k = Clamp(_paletteK * room * 0.98f, 0.4f, 1f);
+                if (Math.Abs(k - _paletteK) > 0.015f)
+                {
+                    _paletteK = k;
+                    _settled = 0;
+                }
+            }
+            ScalePalette(_paletteK);
+
+            // TEST 1561: no side padding. The nav bar's flat end meets the left stone
+            // edge and the status bar's the right one, as they meet the screen edges
+            // in vanilla; the time controls and chat sit centred.
+            float bx = bin[0] + edge, by = bin[1] + edge;
+            float fw = colW, fh = colH + gaps + 2f * pad;
+            float y = by + pad;
+            for (int i = 0; i < Parts.Count; i++)
+            {
+                Pending p = Parts[i];
+                int a = p.Slot.Align;
+                float trim = 0f, top = 0f, dx = i == liftedUnder ? -shiftAbove : 0f;
+                if (p.Slot.Layer == "ChatLog")
+                    trim = ChatTrim(p.Slot.Widget, edge + pad, out top, out _);
+                if (a > 0)
+                    top += lift;
+                MoveTo(p, bx + dx + (a < 0 ? 0f : a > 0 ? colW - p.W : 0.5f * (colW - p.W)), y - top, slide: true);
+                y += p.H - trim - (a > 0 ? lift : 0f) + (p.Slot.Layer == "ChatLog" ? gap : 0f);
+            }
+
+            EventManager em = _bdLayer.UIContext.EventManager;
+            Planned[_bd] = new Vector2(bx - em.LeftUsableAreaStart, by - em.TopUsableAreaStart);
+            if (Math.Abs(_bd.ScaledSuggestedWidth - fw) > 0.5f)
+                _bd.ScaledSuggestedWidth = fw;
+            if (Math.Abs(_bd.ScaledSuggestedHeight - fh) > 0.5f)
+                _bd.ScaledSuggestedHeight = fh;
+            if (!_bd.IsVisible)
+                _bd.IsVisible = true;
+            if (Math.Abs(_bdAlpha - BackdropAlpha) > 0.001f)
+            {
+                _bdAlpha = BackdropAlpha;
+                _bd.UpdateAnimationPropertiesSubTask(_bdAlpha);   // TEST 1566: recursive, brushes too
+            }
+
+            // The whole frame, stone edge included, is the left hand's one region;
+            // the rest of the bin stays free for the tooltip (PackQueued).
+            float rw = fw + 2f * edge, rh = fh + 2f * edge;
+            int at = 0;
+            _regions.Rects[at] = bin[0];
+            _regions.Rects[at + 1] = bin[1];
+            _regions.Rects[at + 2] = Math.Min(rw, Screen.RealScreenResolutionWidth - bin[0]);
+            _regions.Rects[at + 3] = Math.Min(rh, Screen.RealScreenResolutionHeight - bin[1]);
+            _regions.CountLeft = 1;
+            BinX[0] = rw + BinPad;
+            BinRow[0] = rh;
+            _paletteOn = true;
+
+            if (!_loggedPalette && _settled >= 10)
+            {
+                _loggedPalette = true;
+                var sizes = new System.Text.StringBuilder();
+                foreach (Pending p in Parts)
+                    sizes.Append($" [{p.Slot.Layer} {p.W:0}x{p.H:0} align {p.Slot.Align}]");
+                VrLog.Info($"Palette (TEST 1571): {Parts.Count} piece(s) in one frame, {rw:0}x{rh:0} at "
+                           + $"{bin[0]:0},{bin[1]:0} (bin {bin[2]:0}x{bin[3]:0}), scale {_paletteK:F2}, status lifted {lift:0} px under a time bar moved {shiftAbove:0} px left;{sizes}.");
+            }
+        }
+
+        /// <summary>TEST 1565: the chat box's empty bands - the options strip on top
+        /// (45) and the typing strip under the messages (65), both blank on the map -
+        /// pixels above and below its message area. The palette tucks them under the
+        /// frame's top padding and the time bar. The top one at most `maxTop`, so the
+        /// box never reaches above the bin.</summary>
+        private static float ChatTrim(Widget chat, float maxTop, out float top, out float bottom)
+        {
+            top = bottom = 0f;
+            if (chat != _trimChat)
+            {
+                _trimChat = chat;
+                _trimArea = chat == null ? null : First(chat, w => w.Id == "ScrollablePanelContainer");
+            }
+            if (_trimArea == null || !_trimArea.IsVisible)
+                return 0f;
+            top = Clamp(_trimArea.GlobalPosition.Y - chat.GlobalPosition.Y, 0f, maxTop);
+            bottom = Math.Max(0f, chat.GlobalPosition.Y + chat.Size.Y - (_trimArea.GlobalPosition.Y + _trimArea.Size.Y));
+            return top + bottom;
+        }
+
+        private static Widget _trimChat, _trimArea;
+
+        /// <summary>The map bar's and chat's layers at k x the game's own scale;
+        /// every tick, as the game puts its own back on a relayout.</summary>
+        private static void ScalePalette(float k)
+        {
+            if (k >= 1f && !_scaledPalette)
+                return;
+            _scaledPalette = k < 1f;
+            foreach (string name in PaletteLayers)
+            {
+                if (!Layers.TryGetValue(name, out GauntletLayer l) || l.IsFinalized || l.UIContext == null)
+                    continue;
+                float want = l.Scale * k;
+                if (Math.Abs(l.UIContext.ScaleModifier - want) > 1e-4f)
+                    l.UIContext.ScaleModifier = want;
+            }
+        }
+
+        private static readonly string[] PaletteLayers = { "MapBar", "ChatLog" };
+
+        private static float Clamp(float v, float lo, float hi) => v < lo ? lo : (v > hi ? hi : v);
 
         /// <summary>Publishes the plan when it moved, and re-lays out every layer
         /// that gained, lost or moved a widget.</summary>
         private static void CommitMoves()
         {
-            Dictionary<Widget, Vector2> live = VrUiSplit.Shifts;
-            bool same = live.Count == Planned.Count;
-            if (same)
-                foreach (KeyValuePair<Widget, Vector2> kv in Planned)
-                    if (!live.TryGetValue(kv.Key, out Vector2 v) ||
-                        Vector2.DistanceSquared(v, kv.Value) > 0.25f)
-                    {
-                        same = false;
-                        break;
-                    }
-            if (same)
+            Dictionary<Widget, Vector2> live = VrUiSplit.Shifts, liveSlides = VrUiSplit.Slides;
+            if (Same(live, Planned) && Same(liveSlides, PlannedSlides))
                 return;
 
             // A widget inside another moved one rides with it.
@@ -672,10 +1102,18 @@ namespace BannerlordVR.VR
                     next[kv.Key] = kv.Value;
             }
 
+            VrUiSplit.Slides = new Dictionary<Widget, Vector2>(PlannedSlides);
             VrUiSplit.Shifts = next;
+            foreach (Widget w in VrUiSplit.LaidOut.Keys)
+                if (!PlannedSlides.ContainsKey(w))
+                    VrUiSplit.LaidOut.TryRemove(w, out _);
             foreach (Widget w in live.Keys)
                 Relayout(w);
             foreach (Widget w in next.Keys)
+                Relayout(w);
+            foreach (Widget w in liveSlides.Keys)
+                Relayout(w);
+            foreach (Widget w in PlannedSlides.Keys)
                 Relayout(w);
 
             if (!_loggedPack && next.Count > 0)
@@ -684,6 +1122,16 @@ namespace BannerlordVR.VR
                 VrLog.Info($"Wrist HUD (TEST 590): {next.Count} widget(s) moved into the hand bins "
                            + $"[{Bin(0)}] [{Bin(1)}]; {_unplaced} did not fit and stay punched in place.");
             }
+        }
+
+        private static bool Same(Dictionary<Widget, Vector2> live, Dictionary<Widget, Vector2> plan)
+        {
+            if (live.Count != plan.Count)
+                return false;
+            foreach (KeyValuePair<Widget, Vector2> kv in plan)
+                if (!live.TryGetValue(kv.Key, out Vector2 v) || Vector2.DistanceSquared(v, kv.Value) > 0.25f)
+                    return false;
+            return true;
         }
 
         private static string Bin(int b)
@@ -810,6 +1258,10 @@ namespace BannerlordVR.VR
                 EventManager em = layer.UIContext.EventManager;
                 if (VrUiSplit.Active)
                     PlanMove(slot, em, x0, y0, x1 - x0, y1 - y0);
+                if (_palette && IsPalettePart(slot))
+                    continue;   // TEST 1560: inside the frame, which is the one region
+                if (slot.Layer == "Tooltip" && VrUiSplit.Active)
+                    continue;   // TEST 1572: its region is where PackQueued puts it, or none
                 x0 += em.LeftUsableAreaStart;
                 x1 += em.LeftUsableAreaStart;
                 y0 += em.TopUsableAreaStart;

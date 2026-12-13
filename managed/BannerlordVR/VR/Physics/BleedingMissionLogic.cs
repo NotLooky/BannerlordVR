@@ -66,14 +66,14 @@ namespace BannerlordVR.VR.Physics
                 float rate = healthLost * (vital ? .14f : torso ? .07f : .035f) * (drawCut ? 1.3f : 1);
                 float duration = vital || torso ? 8 : 6;
                 MatrixFrame frame = body.Agent.AgentVisuals.GetEntity().GetGlobalFrame()
-                    .TransformToParent(body.Skeleton.GetBoneEntitialFrameWithIndex(point.Bone));
+                    .TransformToParent(body.Skeleton.SafeGetBoneEntitialFrameWithIndex(point.Bone));
                 Vec3 local = frame.TransformToLocalNonOrthogonal(contact);
                 if (!InteractionMath.IsFinite(local)) return;
                 if (!chosen.Wound.Active) chosen.Clear();
                 if (!chosen.Wound.Add(Mission.CurrentTime, rate, duration)) return;
                 chosen.Victim = body.Agent; chosen.Source = source; chosen.Skeleton = body.Skeleton;
                 chosen.Bone = point.Bone; chosen.Part = point.Part;
-                chosen.BoneName = body.Skeleton.GetBoneName(point.Bone);
+                chosen.BoneName = body.Skeleton.SafeGetBoneName(point.Bone);
                 chosen.LocalContact = local;
             }
             catch (Exception ex) { Disable(ex); }
@@ -112,7 +112,7 @@ namespace BannerlordVR.VR.Physics
                     if (dose > 0)
                     {
                         MatrixFrame frame = entry.Victim.AgentVisuals.GetEntity().GetGlobalFrame()
-                            .TransformToParent(entry.Skeleton.GetBoneEntitialFrameWithIndex(entry.Bone));
+                            .TransformToParent(entry.Skeleton.SafeGetBoneEntitialFrameWithIndex(entry.Bone));
                         Vec3 contact = frame.TransformToParent(entry.LocalContact);
                         if (InteractionMath.IsFinite(contact))
                         {
@@ -141,7 +141,7 @@ namespace BannerlordVR.VR.Physics
             int count = skeleton.GetBoneCount();
             for (sbyte bone = 0; bone >= 0 && bone < count; bone++)
             {
-                if (skeleton.GetBoneName(bone) != entry.BoneName ||
+                if (skeleton.SafeGetBoneName(bone) != entry.BoneName ||
                     entry.Victim.AgentVisuals.GetBoneTypeData(bone).BodyPartType != entry.Part) continue;
                 entry.Skeleton = skeleton; entry.Bone = bone;
                 return true;

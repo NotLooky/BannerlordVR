@@ -11,7 +11,7 @@ namespace BannerlordVR.VR.Physics
     // A dead agent's body stays physical until the engine files it as a
     // static corpse (TaleWorlds.Native, REA/Ghidra 0x18060dee0): that happens
     // once agent+0xc50 is clear and the death timer (start ticks +0xbd8, on
-    // clock +0xbe0 of the clock table at module+0xda29b0, 10 us units) has run
+    // clock +0xbe0 of the engine's clock table, 10 us units) has run
     // past its duration (+0xbe8) by 3 s. A filed corpse's ragdoll never wakes
     // again (NeedsActivation forever). Near the player, as every B&S body
     // within reach is physical, the timer is restarted so the corpse can be
@@ -29,8 +29,10 @@ namespace BannerlordVR.VR.Physics
             if (!DiedAt.TryGetValue(agent, out float died) || now < died) { DiedAt[agent] = now; died = now; }
             return now - died < EnemyPhysicsSettings.CorpseSeconds;
         }
-        private const int TimerStart = 0xbd8, TimerClock = 0xbe0, TimerDuration = 0xbe8, Filed = 0xc50;
-        private const long ClockTable = 0xda29b0;
+        // Read from the engine's own filing code (NativeRagdollBridge.Layout):
+        // 1.4.8 and the 1.5.6 beta agree on the fields, the table moves.
+        private static int TimerStart, TimerClock, TimerDuration, Filed;
+        private static long _clockTable;
         private static readonly FieldInfo AgentPointer = typeof(Agent).GetField("_pointer", BindingFlags.Instance | BindingFlags.NonPublic);
         private static long _module = -1;
         private static bool _off, _logged;
@@ -41,7 +43,16 @@ namespace BannerlordVR.VR.Physics
             _module = 0;
             foreach (ProcessModule module in Process.GetCurrentProcess().Modules)
                 if (string.Equals(module.ModuleName, "TaleWorlds.Native.dll", StringComparison.OrdinalIgnoreCase))
-                { _module = module.BaseAddress.ToInt64(); break; }
+                {
+                    if (!NativeRagdollBridge.Layout(out NativeRagdollBridge.EngineLayout layout) ||
+                        (layout.Missing & 32) != 0 || layout.ClockTable == 0)
+                    { Stop("the engine's corpse timer was not found in this game build"); break; }
+                    _clockTable = (long)layout.ClockTable;
+                    TimerStart = layout.TimerStart; TimerClock = layout.TimerClock;
+                    TimerDuration = layout.TimerDuration; Filed = layout.Filed;
+                    _module = module.BaseAddress.ToInt64();
+                    break;
+                }
             return _module;
         }
 
@@ -58,7 +69,7 @@ namespace BannerlordVR.VR.Physics
                 if (Marshal.ReadByte(new IntPtr(ptr + Filed)) != 0) return false; // already filed
                 int clock = Marshal.ReadInt32(new IntPtr(ptr + TimerClock));
                 if (clock < 0 || clock > 15) return Stop("clock index " + clock);
-                long now = Marshal.ReadInt64(new IntPtr(module + ClockTable + clock * 8L));
+                long now = Marshal.ReadInt64(new IntPtr(module + _clockTable + clock * 8L));
                 long start = Marshal.ReadInt64(new IntPtr(ptr + TimerStart));
                 float duration = BitConverter.ToSingle(BitConverter.GetBytes(Marshal.ReadInt32(new IntPtr(ptr + TimerDuration))), 0);
                 double elapsed = (now - start) * 1e-5;
@@ -97,7 +108,7 @@ namespace BannerlordVR.VR.Physics
                 if (module == 0 || ptr == 0 || Marshal.ReadByte(new IntPtr(ptr + Filed)) != 0) return;
                 int clock = Marshal.ReadInt32(new IntPtr(ptr + TimerClock));
                 if (clock < 0 || clock > 15) { Stop("clock index " + clock); return; }
-                long now = Marshal.ReadInt64(new IntPtr(module + ClockTable + clock * 8L));
+                long now = Marshal.ReadInt64(new IntPtr(module + _clockTable + clock * 8L));
                 long start = Marshal.ReadInt64(new IntPtr(ptr + TimerStart));
                 float duration = BitConverter.ToSingle(BitConverter.GetBytes(Marshal.ReadInt32(new IntPtr(ptr + TimerDuration))), 0);
                 double elapsed = (now - start) * 1e-5;

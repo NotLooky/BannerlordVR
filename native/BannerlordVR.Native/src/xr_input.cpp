@@ -3,10 +3,13 @@
 #include "bvr_log.h"
 
 #include <windows.h>    /* GetTickCount64 */
+#include <d3d11.h>
+#include <openxr/openxr_platform.h>
 
 #include <atomic>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -25,6 +28,7 @@ struct Action
 struct InputState
 {
     XrInstance  instance = XR_NULL_HANDLE;
+    PFN_xrConvertWin32PerformanceCounterToTimeKHR counterToTime = nullptr;
     XrActionSet actionSet = XR_NULL_HANDLE;
     XrPath      handPath[kHands] = {};
 
@@ -50,6 +54,16 @@ struct InputState
     /* The thumbrest alone, for the D-pad chord (dpad_thumbrest) - thumbTouch
        ORs it with the stick and the face buttons. Touch only. */
     XrAction thumbrestTouch = XR_NULL_HANDLE;
+
+    /* Steam Frame (XR_VALVE_frame_controller_interaction): the left D-pad
+       (up, down, left, right) and the right hand's X / Y, which are the game's
+       X / Y - packed into the LEFT hand's primary / secondary bits, where Touch
+       has them. Bound for the Frame profile only. */
+    XrAction dpad[4] = {};
+    XrAction frameX = XR_NULL_HANDLE;
+    XrAction frameY = XR_NULL_HANDLE;
+    /* The bound interaction profile per hand, for the managed button icons. */
+    char profileName[kHands][128] = {};
 
     /* Vibration output. A haptic action is the only way OpenXR lets an app
        buzz a controller; there is no "buzz hand 1" call. BOUND in every
@@ -248,10 +262,24 @@ uint32_t read_touch(XrSession session, XrAction action, XrPath hand, uint32_t to
     return bound | (state.currentState == XR_TRUE ? touched : 0u);
 }
 
+constexpr XrSpaceLocationFlags kHandTracked = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT
+    | XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT
+    | XR_SPACE_LOCATION_POSITION_TRACKED_BIT;
+constexpr bool hand_tracked(XrSpaceLocationFlags flags) { return (flags & kHandTracked) == kHandTracked; }
+static_assert(hand_tracked(kHandTracked) && !hand_tracked(0)
+    && !hand_tracked(kHandTracked & ~XR_SPACE_LOCATION_POSITION_TRACKED_BIT)
+    && !hand_tracked(kHandTracked & ~XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT)
+    && !hand_tracked(kHandTracked & ~XR_SPACE_LOCATION_POSITION_VALID_BIT)
+    && !hand_tracked(kHandTracked & ~XR_SPACE_LOCATION_ORIENTATION_VALID_BIT), "Require a fully tracked hand pose.");
+
 void locate_hand(XrSpace space, XrSpace baseSpace, XrTime time,
                  BvrQuat* orientation, BvrVec3* position,
                  BvrVec3* velocity, bool* tracked)
 {
+    if (tracked != nullptr)
+        *tracked = false;
+    if (velocity != nullptr)
+        *velocity = {};
     if (space == XR_NULL_HANDLE)
         return;
 
@@ -262,12 +290,15 @@ void locate_hand(XrSpace space, XrSpace baseSpace, XrTime time,
     if (XR_FAILED(xrLocateSpace(space, baseSpace, time, &loc)))
         return;
 
-    const bool haveOrientation =
-        (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0;
-    const bool havePosition =
-        (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0;
+    // VALID alone includes inferred poses during occlusion; never feed those into the arm.
+    const XrQuaternionf& q = loc.pose.orientation;
+    const XrVector3f& p = loc.pose.position;
+    const float norm = q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w;
+    if (!hand_tracked(loc.locationFlags) || !std::isfinite(norm) || norm < 0.5f || norm > 1.5f
+        || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+        return;
 
-    if (haveOrientation && orientation != nullptr)
+    if (orientation != nullptr)
     {
         orientation->x = loc.pose.orientation.x;
         orientation->y = loc.pose.orientation.y;
@@ -275,7 +306,7 @@ void locate_hand(XrSpace space, XrSpace baseSpace, XrTime time,
         orientation->w = loc.pose.orientation.w;
     }
 
-    if (havePosition && position != nullptr)
+    if (position != nullptr)
     {
         position->x = loc.pose.position.x;
         position->y = loc.pose.position.y;
@@ -291,7 +322,7 @@ void locate_hand(XrSpace space, XrSpace baseSpace, XrTime time,
     }
 
     if (tracked != nullptr)
-        *tracked = haveOrientation && havePosition;
+        *tracked = true;
 }
 
 float read_float(XrSession session, XrAction action, XrPath hand)
@@ -432,6 +463,7 @@ void report_profile(XrInstance instance, XrSession session)
         if (XR_SUCCEEDED(xrPathToString(instance, state.interactionProfile,
                                         sizeof(name), &written, name)))
         {
+            std::snprintf(g_in.profileName[hand], sizeof(g_in.profileName[hand]), "%s", name);
             BVR_INFO("Input: %s hand bound to %s. Haptics follow the same profile.",
                      hand == 0 ? "left" : "right", name);
         }
@@ -440,12 +472,23 @@ void report_profile(XrInstance instance, XrSession session)
 
 } // namespace
 
-bool input_create(XrInstance instance, XrSession session, bool eyeGaze)
+const char* input_profile_name(int hand)
+{
+    return hand == 0 || hand == 1 ? g_in.profileName[hand] : "";
+}
+
+bool input_create(XrInstance instance, XrSession session, bool eyeGaze, bool currentTime, bool frameController)
 {
     if (g_in.ready)
         return true;
 
     g_in.instance = instance;
+    g_in.counterToTime = nullptr;
+    if (currentTime)
+        xrGetInstanceProcAddr(instance, "xrConvertWin32PerformanceCounterToTimeKHR",
+            reinterpret_cast<PFN_xrVoidFunction*>(&g_in.counterToTime));
+    BVR_INFO("Input: controller poses use %s.", g_in.counterToTime
+        ? "the display prediction, capped per hand by hand_predict_ms / hand_predict_bare_ms (TEST 827)" : "display time, uncapped (runtime clock conversion unavailable)");
 
     XrActionSetCreateInfo setInfo{ XR_TYPE_ACTION_SET_CREATE_INFO };
     std::strncpy(setInfo.actionSetName, "gameplay", XR_MAX_ACTION_SET_NAME_SIZE - 1);
@@ -578,6 +621,64 @@ bool input_create(XrInstance instance, XrSession session, bool eyeGaze)
         { g_in.thumbTouch,   "/user/hand/right/input/trackpad/touch" },
     });
 
+    /* Steam Frame, its own profile when the runtime offers the extension -
+       without it SteamVR shows the Frame as Touch and folds the D-pad into X/Y.
+       Same controls as Touch, plus the real D-pad; A / B and X / Y all sit on
+       the right controller, the View button is Touch's left menu. The bumpers
+       stay unbound (no game key of ours for them yet). */
+    if (frameController)
+    {
+        static const char* kDpad[4] = { "dpad_up", "dpad_down", "dpad_left", "dpad_right" };
+        for (int i = 0; i < 4; ++i)
+        {
+            char name[32], label[32];
+            std::snprintf(name, sizeof(name), "frame_%s", kDpad[i]);
+            std::snprintf(label, sizeof(label), "D-pad %d", i);
+            g_in.dpad[i] = make_action(g_in.actionSet, XR_ACTION_TYPE_BOOLEAN_INPUT, name, label, hands, kHands);
+        }
+        g_in.frameX = make_action(g_in.actionSet, XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_x", "X button", hands, kHands);
+        g_in.frameY = make_action(g_in.actionSet, XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_y", "Y button", hands, kHands);
+
+        suggest(instance, "/interaction_profiles/valve/frame_controller_valve", {
+            { g_in.aimPose,    "/user/hand/left/input/aim/pose" },
+            { g_in.aimPose,    "/user/hand/right/input/aim/pose" },
+            { g_in.gripPose,   "/user/hand/left/input/grip/pose" },
+            { g_in.gripPose,   "/user/hand/right/input/grip/pose" },
+            { g_in.trigger,    "/user/hand/left/input/trigger/value" },
+            { g_in.trigger,    "/user/hand/right/input/trigger/value" },
+            { g_in.squeeze,    "/user/hand/left/input/squeeze/value" },
+            { g_in.squeeze,    "/user/hand/right/input/squeeze/value" },
+            { g_in.thumbstick, "/user/hand/left/input/thumbstick" },
+            { g_in.thumbstick, "/user/hand/right/input/thumbstick" },
+            { g_in.primary,    "/user/hand/right/input/a/click" },
+            { g_in.secondary,  "/user/hand/right/input/b/click" },
+            { g_in.frameX,     "/user/hand/right/input/x/click" },
+            { g_in.frameY,     "/user/hand/right/input/y/click" },
+            { g_in.dpad[0],    "/user/hand/left/input/dpad_up/click" },
+            { g_in.dpad[1],    "/user/hand/left/input/dpad_down/click" },
+            { g_in.dpad[2],    "/user/hand/left/input/dpad_left/click" },
+            { g_in.dpad[3],    "/user/hand/left/input/dpad_right/click" },
+            { g_in.menu,       "/user/hand/left/input/view/click" },
+            { g_in.thumbClick, "/user/hand/left/input/thumbstick/click" },
+            { g_in.thumbClick, "/user/hand/right/input/thumbstick/click" },
+            { g_in.haptic,     "/user/hand/left/output/haptic" },
+            { g_in.haptic,     "/user/hand/right/output/haptic" },
+        }, {
+            { g_in.triggerTouch, "/user/hand/left/input/trigger/touch" },
+            { g_in.triggerTouch, "/user/hand/right/input/trigger/touch" },
+            { g_in.thumbTouch,   "/user/hand/left/input/thumbstick/touch" },
+            { g_in.thumbTouch,   "/user/hand/right/input/thumbstick/touch" },
+            { g_in.thumbTouch,   "/user/hand/right/input/a/touch" },
+            { g_in.thumbTouch,   "/user/hand/right/input/b/touch" },
+            { g_in.thumbTouch,   "/user/hand/right/input/x/touch" },
+            { g_in.thumbTouch,   "/user/hand/right/input/y/touch" },
+            { g_in.thumbTouch,   "/user/hand/left/input/dpad_up/touch" },
+            { g_in.thumbTouch,   "/user/hand/left/input/dpad_down/touch" },
+            { g_in.thumbTouch,   "/user/hand/left/input/dpad_left/touch" },
+            { g_in.thumbTouch,   "/user/hand/left/input/dpad_right/touch" },
+        });
+    }
+
     suggest(instance, "/interaction_profiles/htc/vive_controller", {
         { g_in.aimPose,   "/user/hand/left/input/aim/pose" },
         { g_in.aimPose,   "/user/hand/right/input/aim/pose" },
@@ -682,6 +783,10 @@ bool input_create(XrInstance instance, XrSession session, bool eyeGaze)
     return true;
 }
 
+/* TEST 827: per-hand prediction caps (ms past now; below 0 = uncapped), left then right. */
+static std::atomic<float> g_predictMs[2] = { {-1.0f}, {-1.0f} };
+static std::atomic<int64_t> g_predictQpc{0};
+
 void input_sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
 {
     if (!g_in.ready || baseSpace == XR_NULL_HANDLE)
@@ -709,17 +814,45 @@ void input_sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     bool anyTracked = false;
     uint32_t touch = 0;
 
+    /* TEST 827: "at low fps a flick overshoots - my hand moves more than my
+       hand". The runtime extrapolates the controller's velocity over the whole
+       display prediction (40-50 ms at 45 fps), so a flick that stopped ran on
+       past the real hand. The hands are located toward the display, never more
+       than hand_predict_ms past now; below zero leaves it uncapped. The view
+       keeps the full prediction. */
+    /* Per hand, from managed (input_set_predict): a hand holding a weapon and a
+       bare hand have their own caps. Stale for 0.25 s (no mission ticking) =
+       uncapped, the old behaviour. */
+    LARGE_INTEGER nowQpc, qpcFreq;
+    QueryPerformanceCounter(&nowQpc);
+    QueryPerformanceFrequency(&qpcFreq);
+    XrTime nowXr = 0;
+    const bool capsFresh = nowQpc.QuadPart - g_predictQpc.load(std::memory_order_relaxed) < qpcFreq.QuadPart / 4;
+    const bool haveNow = capsFresh && g_in.counterToTime
+        && XR_SUCCEEDED(g_in.counterToTime(g_in.instance, &nowQpc, &nowXr));
+
     for (uint32_t hand = 0; hand < kHands; ++hand)
     {
         BvrHandState& state = *hands[hand];
+        XrTime handTime = displayTime;
+        const float predictMs = g_predictMs[hand].load(std::memory_order_relaxed);
+        if (haveNow && predictMs >= 0.0f)
+        {
+            const XrTime cap = nowXr + static_cast<XrTime>(static_cast<double>(predictMs) * 1e6);
+            if (handTime > cap)
+                handTime = cap;
+        }
+        const BvrHandState& previous = hand == 0 ? g_in.buffers[1 - next].left : g_in.buffers[1 - next].right;
+        std::memcpy(&state, &previous, offsetof(BvrHandState, trigger));
+        state.linearVelocity = {};
         bool tracked = false;
 
-        locate_hand(g_in.aimSpace[hand], baseSpace, displayTime,
-                    &state.aimOrientation, &state.aimPosition, nullptr, &tracked);
+        locate_hand(g_in.aimSpace[hand], baseSpace, handTime,
+                    &state.aimOrientation, &state.aimPosition, nullptr, nullptr);
 
-        locate_hand(g_in.gripSpace[hand], baseSpace, displayTime,
+        locate_hand(g_in.gripSpace[hand], baseSpace, handTime,
                     &state.gripOrientation, &state.gripPosition,
-                    &state.linearVelocity, nullptr);
+                    &state.linearVelocity, &tracked);
 
         state.trigger = read_float(session, g_in.trigger, g_in.handPath[hand]);
         state.grip = read_float(session, g_in.squeeze, g_in.handPath[hand]);
@@ -733,6 +866,16 @@ void input_sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
            face button. The stick click is exactly what it was being saved for. */
         if (read_bool(session, g_in.thumbClick, g_in.handPath[hand])) buttons |= 0x4;
         if (read_bool(session, g_in.menu, g_in.handPath[hand]))      buttons |= 0x8;
+        /* Steam Frame: the left D-pad (bits 6-9), and the right X / Y as the
+           left hand's X / Y. Unbound actions read false everywhere else. */
+        if (hand == 0)
+        {
+            for (int i = 0; i < 4; ++i)
+                if (g_in.dpad[i] != XR_NULL_HANDLE && read_bool(session, g_in.dpad[i], g_in.handPath[0]))
+                    buttons |= 0x40 << i;
+            if (g_in.frameX != XR_NULL_HANDLE && read_bool(session, g_in.frameX, g_in.handPath[1])) buttons |= 0x1;
+            if (g_in.frameY != XR_NULL_HANDLE && read_bool(session, g_in.frameY, g_in.handPath[1])) buttons |= 0x2;
+        }
         if (state.trigger > 0.7f)                                    buttons |= 0x10;
         if (state.grip > 0.7f)                                       buttons |= 0x20;
         state.buttons = buttons;
@@ -798,12 +941,20 @@ void input_sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
    game thread posed the hands from whichever buffer it last wrote; the threads
    run in parallel, so some game frames got the same sample twice and the next
    one two steps at once - the hand skipped while the view (late-latched) stayed
-   smooth. So once per game frame the hands are located HERE, on the game thread,
-   for this moment: the last synced display time plus the real time since that
-   sync (the same lead the render thread had), plus leadFrames display periods
-   (a game frame is drawn a frame after it poses). Each game frame gets its own,
-   evenly spaced sample. Buttons, sticks and triggers are the last sync's.
+   smooth. Each game frame now locates the hands HERE. Zero lead samples the
+   current runtime clock, without the display prediction that overshoots flicks.
+   Other lead values retain the old display-time path. Buttons, sticks and
+   triggers are the last sync's.
    xrLocateSpace needs no external synchronisation. */
+void input_set_predict(float leftMs, float rightMs)
+{
+    g_predictMs[0].store(leftMs, std::memory_order_relaxed);
+    g_predictMs[1].store(rightMs, std::memory_order_relaxed);
+    LARGE_INTEGER q;
+    QueryPerformanceCounter(&q);
+    g_predictQpc.store(q.QuadPart, std::memory_order_relaxed);
+}
+
 bool input_latch(float leadFrames)
 {
     BvrInputState s{};
@@ -833,23 +984,30 @@ bool input_latch(float leadFrames)
     BvrHandState* hands[kHands] = { &s.left, &s.right };
     bool located = false;
     const int64_t ticks = now.QuadPart - q0;
-    if (t0 != 0 && base != XR_NULL_HANDLE && ticks >= 0 && ticks < freq.QuadPart / 10)
+    XrTime current = 0;
+    const bool haveCurrent = leadFrames == 0.0f && g_in.counterToTime
+        && XR_SUCCEEDED(g_in.counterToTime(g_in.instance, &now, &current));
+    if (t0 != 0 && base != XR_NULL_HANDLE && ticks >= 0
+        && (haveCurrent || ticks < freq.QuadPart / 10))
     {
         const XrTime age = static_cast<XrTime>(ticks * 1000000000LL / freq.QuadPart);
         const XrTime lead = static_cast<XrTime>(static_cast<double>(leadFrames) * static_cast<double>(period));
-        const XrTime t = t0 + age + lead;
+        // Zero extra lead must also remove the prediction already built into t0.
+        const XrTime t = haveCurrent ? current : t0 + age + lead;
         for (uint32_t hand = 0; hand < kHands; ++hand)
         {
             if (!hands[hand]->isActive)
                 continue;
+            bool tracked = false;
             locate_hand(g_in.aimSpace[hand], base, t,
                         &hands[hand]->aimOrientation, &hands[hand]->aimPosition, nullptr, nullptr);
             locate_hand(g_in.gripSpace[hand], base, t,
                         &hands[hand]->gripOrientation, &hands[hand]->gripPosition,
-                        &hands[hand]->linearVelocity, nullptr);
+                        &hands[hand]->linearVelocity, &tracked);
+            hands[hand]->isActive = tracked ? 1 : 0;
         }
         located = true;
-        g_in.leadSumMs += static_cast<double>(age + lead) / 1e6;
+        g_in.leadSumMs += static_cast<double>(t - t0) / 1e6;
     }
 
     g_in.latched = s;
@@ -891,6 +1049,10 @@ bool input_read_game(BvrInputState* out)
             std::memcpy(&out->left, &g_in.latched.left, poseBytes);
         if (g_in.latched.right.isActive && out->right.isActive)
             std::memcpy(&out->right, &g_in.latched.right, poseBytes);
+        out->left.isActive = out->left.isActive && g_in.latched.left.isActive;
+        out->right.isActive = out->right.isActive && g_in.latched.right.isActive;
+        if (!out->left.isActive) out->left.linearVelocity = {};
+        if (!out->right.isActive) out->right.linearVelocity = {};
     }
     return true;
 }
@@ -1036,9 +1198,13 @@ void input_destroy()
     }
 
     g_in.triggerTouch = g_in.thumbTouch = g_in.thumbrestTouch = XR_NULL_HANDLE;   /* went with the set */
+    g_in.dpad[0] = g_in.dpad[1] = g_in.dpad[2] = g_in.dpad[3] = XR_NULL_HANDLE;
+    g_in.frameX = g_in.frameY = XR_NULL_HANDLE;
+    g_in.profileName[0][0] = g_in.profileName[1][0] = '\0';
     g_touch.store(0, std::memory_order_relaxed);
 
     g_in.ready = false;
+    g_in.counterToTime = nullptr;
     g_in.loggedTracking = false;
     g_in.loggedHaptic = false;
 }

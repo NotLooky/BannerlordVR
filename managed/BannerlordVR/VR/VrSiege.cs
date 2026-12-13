@@ -243,7 +243,7 @@ namespace BannerlordVR.VR
         internal static void Learn(Agent agent, GameEntity entity, Skeleton skeleton, VrHandSlot main, VrHandSlot off)
         {
             _haveHandle[0] = _haveHandle[1] = false;
-            if (!On || _broken || !agent.IsUsingGameObject)
+            if (!On || _broken || !agent.IsUsingGameObject || VrCrouch.Seated(agent))
                 return;
 
             try
@@ -264,7 +264,7 @@ namespace BannerlordVR.VR
                 return;
 
             int i = (int)slot.Controller;
-            _handle[i] = agentGlobal.TransformToParent(skeleton.GetBoneEntitialFrameWithIndex(slot.Bone)).origin;
+            _handle[i] = agentGlobal.TransformToParent(skeleton.SafeGetBoneEntitialFrameWithIndex(slot.Bone)).origin;
             _haveHandle[i] = true;
         }
 
@@ -342,8 +342,9 @@ namespace BannerlordVR.VR
                 Agent agent = Mission.Current?.MainAgent;
                 UsableMachine machine = Machine(agent);
 
-                // The helm is VrHelm's.
-                if (machine != null && ReferenceEquals(machine, HelmPatch.Machine))
+                // The helm is VrHelm's. TEST 1001b: a chair is no siege machine
+                // (its handles were grabbed while sitting).
+                if (machine != null && (ReferenceEquals(machine, HelmPatch.Machine) || VrCrouch.Seated(agent)))
                     machine = null;
 
                 if (!ReferenceEquals(machine, _machine))

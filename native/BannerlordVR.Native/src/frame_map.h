@@ -58,6 +58,11 @@ bool frame_map_enabled();
    called from vp_install_hooks once the engine's device and context exist. */
 void frame_map_install(ID3D11Device* device, ID3D11DeviceContext* context);
 
+/* TEST 1292: shader-creation hooks at bvr_init, through a throwaway device;
+   undone again when there is no headset. */
+void frame_map_hook_shaders_early();
+void frame_map_unhook_shaders();
+
 /* Once per Present, on the render thread: re-scans the hooked slots (the runtime
    rotates implementations), advances or ends a capture, and starts one when the
    trigger fires. */

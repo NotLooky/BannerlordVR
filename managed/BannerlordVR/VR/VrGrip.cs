@@ -43,16 +43,34 @@ namespace BannerlordVR.VR
                 ? VrHandSlots.MainController : VrHandSlots.OffController);
             bool owned = _agent != null && _agent.IsActive()
                 && (VrSiege.Holds(hand == VrHand.Left) || VrLadder.Holds(hand) || VrHelm.Holds(hand == VrHand.Left)
+                    || VrNet.Holds(hand)
                     || VrRein.HeldBy == hand || VrTwoHand.Gripping == hand || VrWeight.SupportHand == hand
                     || (VrCrossbow.Active ? VrCrossbow.GripHeld(hand)
                         : VrGrab.Carried(_agent, hand) != EquipmentIndex.None));
+            // TEST 1002: a throwing weapon throws on letting go, and the crossbow's
+            // BOLT hand (the main controller, loading) works while the grip is held -
+            // both hold-to-grip under the toggle too. TEST 1002b: not the hand that
+            // carries the crossbow (1002 made the off hand hold-only, and the crossbow
+            // fell the moment it was let go); the main controller is hold-only only
+            // while the off hand carries it. The latch's bridge keeps a toggled hold
+            // until the next press, so a switch never drops what the hand has.
+            bool holdOnly = _agent != null && _agent.IsActive()
+                && (VrCrossbow.Active
+                    ? hand == VrHandSlots.MainController && VrCrossbow.Holds(VrHandSlots.OffController)
+                    : ThrowsOnRelease(hand));
             float value = Hands[(int)hand].Sample(state.Trigger, state.IsActive != 0,
-                                                  Toggle && !stringHand, ready, owned);
+                                                  Toggle && !stringHand && !holdOnly, ready, owned);
             if (!battle || stringHand || value == state.Trigger)
                 return;
             state.Trigger = value;
             state.Buttons = (state.Buttons & ~(int)BvrButton.Trigger)
                             | (value >= 0.7f ? (int)BvrButton.Trigger : 0);
+        }
+
+        private static bool ThrowsOnRelease(VrHand hand)
+        {
+            EquipmentIndex slot = VrGrab.Carried(_agent, hand);
+            return slot != EquipmentIndex.None && VrThrow.ThrownUsage(_agent.Equipment[slot]) >= 0;
         }
 
         internal sealed class Latch

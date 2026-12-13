@@ -43,8 +43,14 @@ namespace bvr {
  * Must be called once, after the session exists and before the first sync.
  * Returns false on failure, which leaves input reporting inactive rather than
  * taking anything else down. eyeGaze: XR_EXT_eye_gaze_interaction is enabled
- * on the instance, so the gaze is bound too (TEST 428). */
-bool input_create(XrInstance instance, XrSession session, bool eyeGaze);
+ * on the instance, so the gaze is bound too (TEST 428). currentTime: the Win32
+ * performance-counter time extension is enabled for unpredicted hand poses. */
+bool input_create(XrInstance instance, XrSession session, bool eyeGaze, bool currentTime, bool frameController);
+
+/* The interaction profile the runtime bound to a hand (0 left, 1 right), e.g.
+ * "/interaction_profiles/oculus/touch_controller"; "" before one is bound. frameController:
+ * XR_VALVE_frame_controller_interaction is enabled, so the Steam Frame profile is suggested. */
+const char* input_profile_name(int hand);
 
 /* Syncs the action set and locates both hands. Call once per frame, after the
  * display time for that frame is known. */
@@ -55,8 +61,13 @@ bool input_read(BvrInputState* out);
 
 /* TEST 452: the GAME thread locates both hands for its own moment, once per game
  * frame (the render thread's sync raced it and skipped). leadFrames display
- * periods are added. True when the hands were located fresh. Game thread only. */
+ * periods are added; zero uses current runtime time when supported. True when
+ * the hands were located fresh. Game thread only. */
 bool input_latch(float leadFrames);
+
+/* TEST 827: the hands' prediction caps, ms past now (below 0 = uncapped), left
+ * then right. Game thread, every mission tick; stale after 0.25 s. */
+void input_set_predict(float leftMs, float rightMs);
 
 /* The game thread's read: this frame's latch while fresh, else input_read. */
 bool input_read_game(BvrInputState* out);

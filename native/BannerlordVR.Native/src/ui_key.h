@@ -53,28 +53,46 @@ bool ui_wrist_blit(ID3D11Device* device, ID3D11DeviceContext* context,
                    const float (*rects)[4], int count, float fade, float maxScale,
                    float pixelAspect = 1.0f);
 
-/* Builds the monitor image: the eye the headset is showing, scaled to fit the
- * monitor with its aspect preserved, and the keyed interface composited on top.
+/* Builds the monitor image (TEST 1300, Monitor View): the eye the headset is
+ * showing, seen through the window's own camera, with the interface on top.
  *
  * WHY THE MONITOR NEEDS REBUILDING AT ALL
  *
  * Because AFR took its picture away. VrAfrRenderer points the engine's own
  * scene view at our eye texture, so the game stops drawing the world into its
- * own swapchain and only the interface lands there - over whatever stale frame
- * was left behind. That is what the monitor was showing: a menu painted across
- * the last loading screen.
+ * own swapchain and only the interface lands there. So the window is assembled
+ * rather than captured: `eye` is the image the headset is being handed, `ui` the
+ * keyed interface, `quads` the textures of the quads in p (null = not drawn):
+ * every quad the headset shows this frame, and `dst` receives the composite at the window's size.
  *
- * So the mirror is assembled rather than captured. `eye` is the image the
- * headset is being handed, `ui` is the keyed interface from ui_key_apply, and
- * `dst` receives the two composited at the monitor's own size and aspect.
- *
- * Letterboxed rather than stretched: an eye image is a VR frustum, roughly
- * square, and squeezing that into 16:9 makes every face on the monitor wide and
- * wrong. Bars are honest about the shape difference.
+ * The window camera is described in tangent space, so the eye's non-square
+ * pixels come out with the right shape. All vectors are OpenXR stage space.
+ * eyeTan all 0 = no world behind the quads (a menu frame: the headset shows the
+ * screen on black).
  */
+/* A quad in the room the window ray can hit: centre, right / width, up /
+   height, normal (n[3]: 0 off, 1 blended, 2 opaque), and the sub-rect of its texture. */
+struct MonitorQuad
+{
+    float c[4], x[4], y[4], n[4], uv[4];
+};
+
+struct MonitorViewParams
+{
+    float rect[4];               /* the picture in the window, px x y w h */
+    float tan[4];                /* window camera tangents l r u d */
+    float eyeTan[4];             /* eye image tangents l r u d */
+    float m[3][4];               /* window ray -> eye frame, rows */
+    float ax[3][4];              /* window camera axes in the room */
+    float eyePos[4];
+    MonitorQuad quad[8];         /* the headset's quads, bottom to top (TEST 1303) */
+    float uiDst[4];              /* flat interface in the window, px; w 0 = none */
+    float uiUv[4];               /* its sub-rect u0 v0 du dv */
+};
+
 bool ui_mirror_compose(ID3D11Device* device, ID3D11DeviceContext* context,
-                       ID3D11Texture2D* eye, ID3D11Texture2D* ui,
-                       ID3D11Texture2D* dst);
+                       ID3D11Texture2D* eye, ID3D11Texture2D* ui, ID3D11Texture2D* const quads[8],
+                       ID3D11Texture2D* dst, const MonitorViewParams& p);
 
 /* TEST 535: the menu screen drawn into one eye image. `src` is the menu image
  * (sampled raw), `dst` an eye-sized texture with a UAV-able format; every pixel

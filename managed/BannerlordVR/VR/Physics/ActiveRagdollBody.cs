@@ -229,7 +229,7 @@ namespace BannerlordVR.VR.Physics
             if (airborne && agent.Monster != null && StandingPose.TryGetValue(agent.Monster, out standing) && standing.Length != _boneCount) standing = null;
             for (sbyte b = 0; b < _boneCount; b++)
             {
-                _captured[b] = standing != null ? standing[b] : skeleton.GetBoneEntitialFrameWithIndex(b);
+                _captured[b] = standing != null ? standing[b] : skeleton.SafeGetBoneEntitialFrameWithIndex(b);
                 if (!InteractionMath.IsFinite(_captured[b].origin)) return false;
             }
             CaptureSource = standing != null ? "standing_reference" : airborne ? "airborne_current" : "current";
@@ -301,7 +301,7 @@ namespace BannerlordVR.VR.Physics
                     // limp forearm only swung about a fixed elbow.
                     // The clavicle is a torso part in B&S: it stays pinned, and a
                     // stab into the shoulder leaves the arm alone.
-                    string name = (skeleton.GetBoneName(_bone[i]) ?? "").ToLowerInvariant();
+                    string name = (skeleton.SafeGetBoneName(_bone[i]) ?? "").ToLowerInvariant();
                     _armBody[i] = !name.Contains("clavicle") && (part == BoneBodyPartType.ArmLeft || part == BoneBodyPartType.ArmRight ||
                         part == BoneBodyPartType.ShoulderLeft || part == BoneBodyPartType.ShoulderRight);
                 }
@@ -328,7 +328,7 @@ namespace BannerlordVR.VR.Physics
             PhysicsLog.Info(string.Format(CultureInfo.InvariantCulture,
                 "ACTIVE_RAGDOLL configured bodies={0} total_mass={1:F1} pelvis_body_bone={2} start={3} native_mass_ms={4:F3} arm_bodies={5}",
                 count, _drive.TotalMass, _bone[_pelvisBody], _cycle.Phase, NativeMassMilliseconds, Array.FindAll(_armBody, a => a).Length) +
-                " masses:" + string.Join(",", Array.ConvertAll(Enumerable(count), i => skeleton.GetBoneName(_bone[i]) + "=" +
+                " masses:" + string.Join(",", Array.ConvertAll(Enumerable(count), i => skeleton.SafeGetBoneName(_bone[i]) + "=" +
                     _drive.Mass(i).ToString("F1", CultureInfo.InvariantCulture))));
             return true;
         }
@@ -482,7 +482,7 @@ namespace BannerlordVR.VR.Physics
             MatrixFrame frame = agent.AgentVisuals.GetEntity().GetGlobalFrame();
             for (int i = 0; i < _drive.Count; i++)
             {
-                MatrixFrame bw = frame.TransformToParent(skeleton.GetBoneEntitialFrameWithIndex(_bone[i]));
+                MatrixFrame bw = frame.TransformToParent(skeleton.SafeGetBoneEntitialFrameWithIndex(_bone[i]));
                 _position[i] = bw.origin;
                 bw.rotation.Orthonormalize();
                 _rs[i] = bw.rotation.s; _rf[i] = bw.rotation.f; _ru[i] = bw.rotation.u;
@@ -827,7 +827,7 @@ namespace BannerlordVR.VR.Physics
                 sbyte bone = _grabs[h].Bone;
                 if (bone < 0 || bone >= _boneCount) { ReleaseHandle(h); _ungrab[h] = true; continue; }
                 int body = _bodyOfBone[bone];
-                MatrixFrame boneWorld = frame.TransformToParent(skeleton.GetBoneEntitialFrameWithIndex(bone));
+                MatrixFrame boneWorld = frame.TransformToParent(skeleton.SafeGetBoneEntitialFrameWithIndex(bone));
                 Vec3 contact = boneWorld.TransformToParent(_grabs[h].Local);
                 _grabBody[h] = body;
                 _pierceAxis[h] = Vec3.Zero;

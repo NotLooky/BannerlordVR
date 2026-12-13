@@ -49,6 +49,7 @@ namespace bvr {
    starts from cfg `vrs`. */
 void vrs_set_preset(int preset);
 int  vrs_preset();
+int  vrs_preset_peek();   /* TEST 1502: crash lines - no cfg read, -1 = not read yet */
 
 /* TEST 428: the full-rate centre follows the eye tracker's gaze
    (XR_EXT_eye_gaze_interaction) instead of sitting on the lens axis. Falls back

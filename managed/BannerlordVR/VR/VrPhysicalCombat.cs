@@ -460,6 +460,25 @@ namespace BannerlordVR.VR
         private static readonly float ThrustHitSpeed =
             Math.Max(0f, VrConfig.Float("combat_thrust_hit_speed", 3.0f));
 
+        /// <summary>TEST 1520/1521: the gate for a fist or shield - the hand's own
+        /// speed against the body (no lever to help it), m/s.</summary>
+        private static readonly float PunchSpeed = Math.Max(0f, VrConfig.Float("combat_punch_speed", 3.0f));
+
+        /// <summary>TEST 1521: a shield in hand strikes as a fist; its plate is a
+        /// ball of this share of the shield's measured radius.</summary>
+        private static readonly bool ShieldBash = VrConfig.Bool("combat_shield_bash", true);
+        private static readonly float ShieldBashRadius =
+            Math.Max(0.1f, Math.Min(1f, VrConfig.Float("combat_shield_bash_radius", 0.7f)));
+
+        /// <summary>TEST 1522: the Kick key lands the engine's own kick on the
+        /// nearest enemy this close (feet to feet, m) within this half-angle of the
+        /// look, this long after the press (the leg's travel).</summary>
+        private static readonly bool KickOn = VrConfig.Bool("combat_kick", true);
+        private static readonly float KickReach = Math.Max(0.5f, VrConfig.Float("combat_kick_reach_m", 1.4f));
+        private static readonly float KickCos =
+            (float)Math.Cos(Math.Max(5f, Math.Min(90f, VrConfig.Float("combat_kick_angle_deg", 60f))) * Math.PI / 180.0);
+        private static readonly float KickDelayMs = Math.Max(0f, VrConfig.Float("combat_kick_delay_ms", 250f));
+
         /// <summary>TEST 303c: the most of the blade's length that counts as a
         /// lever for its turn, in metres. A wrist flick swings a spear's head at
         /// a sword-cut's speed with no effort at all; past this, length adds
@@ -802,8 +821,11 @@ namespace BannerlordVR.VR
                 {
                     CloseAll();
                     VrEnemyGuard.Clear();
+                    _kickDue = 0L;
                     return;
                 }
+
+                KickTick(agent, now);
 
                 MBAgentVisuals visuals = agent.AgentVisuals;
                 Skeleton skeleton = visuals != null ? visuals.GetSkeleton() : null;
@@ -876,44 +898,70 @@ namespace BannerlordVR.VR
             _shield[role] = default(VrBlade.Shield);
             _shieldUsage[role] = null;
 
-            if (!slot.Valid || slot.Equipment == EquipmentIndex.None)
+            // TEST 1520/1521: an empty hand (fist) and a shield strike too, as the
+            // engine's own UNARMED blow - usage stays null from here on for both.
+            WeaponComponentData usage = null;
+            VrBlade.Segment blade;
+
+            if (!slot.Valid)
             {
                 Idle(role, now);
                 return;
             }
 
-            WeaponComponentData usage = Held(agent, slot.Equipment);
-            if (usage == null)
+            if (slot.Equipment == EquipmentIndex.None)
             {
-                Idle(role, now);
-                return;
-            }
-
-            if (usage.IsShield)
-            {
-                // A shield does not swing. Its live plate is kept so the block
-                // prefix can stop an incoming blow with it (TEST 241); the
-                // chest-level rule is applied there, not here.
-                if (VrBlade.TryGetShield(agent, slot, out VrBlade.Shield shield))
+                if (!TryFist(agent, slot, out blade))
                 {
-                    _shield[role] = shield;
-                    _shieldUsage[role] = usage;
+                    Idle(role, now);
+                    return;
+                }
+            }
+            else
+            {
+                usage = Held(agent, slot.Equipment);
+                if (usage == null)
+                {
+                    Idle(role, now);
+                    return;
                 }
 
-                Idle(role, now);
-                return;
-            }
+                if (usage.IsShield)
+                {
+                    // Its live plate is kept so the block prefix can stop an
+                    // incoming blow with it (TEST 241); the chest-level rule is
+                    // applied there, not here.
+                    if (!VrBlade.TryGetShield(agent, slot, out VrBlade.Shield shield))
+                    {
+                        Idle(role, now);
+                        return;
+                    }
 
-            if (!usage.IsMeleeWeapon)
-            {
-                Idle(role, now);
-                return;
-            }
+                    _shield[role] = shield;
+                    _shieldUsage[role] = usage;
 
-            if (!VrBlade.TryGet(agent, slot, out VrBlade.Segment blade))
-            {
-                Idle(role, now);
-                return;
+                    // TEST 1521: the plate is a ball of the shield's radius.
+                    if (!ShieldBash)
+                    {
+                        Idle(role, now);
+                        return;
+                    }
+
+                    usage = null;
+                    blade = new VrBlade.Segment
+                    {
+                        Valid = true,
+                        World = shield.World,
+                        Grip = shield.Centre,
+                        Tip = shield.Centre,
+                        Radius = shield.Radius * ShieldBashRadius,
+                    };
+                }
+                else if (!usage.IsMeleeWeapon || !VrBlade.TryGet(agent, slot, out blade))
+                {
+                    Idle(role, now);
+                    return;
+                }
             }
 
             // TEST 331b: a weapon gliding into the hand is not in play yet - no
@@ -926,12 +974,34 @@ namespace BannerlordVR.VR
                 return;
             }
 
-            _live[role] = blade;
-            _liveUsage[role] = usage;
+            // TEST 1520: a fist or a shield is no blade - not a parry for the block
+            // test, nothing for VrCollide. Only Contacts below sees it.
+            bool flail = false;
+            if (usage != null)
+            {
+                _live[role] = blade;
+                _liveUsage[role] = usage;
 
-            // TEST 316: the blade in the frame of the hand target it was drawn
-            // from, for next tick's collision.
-            VrCollide.Learn(slot.Role, blade);
+                // TEST 316: the blade in the frame of the hand target it was drawn
+                // from, for next tick's collision.
+                VrCollide.Learn(slot.Role, blade);
+
+                // TEST 1612: a flail strikes with its ball where the chain swung it -
+                // grip to ball is the line swept, the ball's speed the swing's. The
+                // handle stays the collider and the block line above.
+                if (VrHeldExtras.Flail((int)slot.Role, out _, out Vec3 ring, out Vec3 ball))
+                {
+                    // TEST 1621: only the chain and ball strike (ring -> ball); the handle by
+                    // the fist hit at ~20% "from the hand" and lost vanilla's tip damage.
+                    blade.Grip = ring;
+                    blade.Tip = blade.World.TransformToLocalNonOrthogonal(new MatrixFrame(Mat3.Identity, ball)).origin;
+                    blade.Radius = VrHeldExtras.BallR;
+                    flail = true;
+                    BallWhoosh(role, agent, ball, now);
+                }
+            }
+            else
+                VrCollide.Forget(slot.Role);
 
             Swing s = _swings[role];
 
@@ -1037,7 +1107,7 @@ namespace BannerlordVR.VR
             // Plays the frame the stroke's PEAK passes the sound gate, not when it
             // opens: it opens at combat_swing_speed, which is below the gate, so
             // the open alone cannot tell a swing from a nudge.
-            if (!s.Sounded && s.SoundPeak >= VrCombatSound.SwingGate)
+            if (!s.Sounded && s.SoundPeak >= VrCombatSound.SwingGate && usage != null && !flail)
             {
                 s.Sounded = true;
                 VrCombatSound.Swing(Mission.Current, agent, blade, usage, s.Thrust);
@@ -1052,6 +1122,29 @@ namespace BannerlordVR.VR
             if ((s.SlowSince != 0L && slowFor >= Seconds(SwingClose))
                 || now - s.OpenedAt >= Seconds(SwingMax))
                 Close(role, now, log: true);
+        }
+
+        // TEST 1619: a flail whooshes on its BALL's speed (relative to the body), not the
+        // hand's - the ball keeps whirling after the hand slows. Once per flail_whoosh_s.
+        private static readonly float FlailWhooshMps = VrConfig.Float("flail_whoosh_mps", 7f);
+        private static readonly float FlailWhooshS = VrConfig.Float("flail_whoosh_s", 0.45f);
+        private static readonly Vec3[] _ballRel = new Vec3[Roles];
+        private static readonly long[] _ballSeen = new long[Roles], _ballNext = new long[Roles];
+
+        private static void BallWhoosh(int role, Agent agent, Vec3 ball, long now)
+        {
+            Vec3 rel = ball - agent.Position;
+            float dt = (float)((now - _ballSeen[role]) / (double)Stopwatch.Frequency);
+            Vec3 was = _ballRel[role];
+            _ballRel[role] = rel;
+            _ballSeen[role] = now;
+            if (dt <= 0f || dt > 0.1f)   // first tick, or after a glide/pause: just seed
+                return;
+            if ((rel - was).Length / dt >= FlailWhooshMps && now >= _ballNext[role])
+            {
+                _ballNext[role] = now + Seconds(FlailWhooshS);
+                VrCombatSound.FlailSwing(Mission.Current, agent, ball);
+            }
         }
 
         private static float SmoothAlpha(float dt)
@@ -1148,6 +1241,191 @@ namespace BannerlordVR.VR
             return blade.Valid && usage != null && _swings[role].Have;
         }
 
+        /// <summary>TEST 1520: an EMPTY hand is a fist - wrist to just past the
+        /// knuckles, as thick as the hand is wide. Not while it holds anything
+        /// (a two-hand share, a crossbow, the reins, a ladder, a siege machine) or
+        /// while a bow or crossbow is wielded.</summary>
+        private static bool TryFist(Agent agent, VrHandSlot slot, out VrBlade.Segment fist)
+        {
+            fist = default(VrBlade.Segment);
+            if (slot.Bone < 0 || VrWeight.Holds(slot.Role) || VrGrab.Holding(slot.Controller))
+                return false;
+
+            MissionWeapon wielded = agent.WieldedWeapon;
+            if (!wielded.IsEmpty && wielded.CurrentUsageItem != null && wielded.CurrentUsageItem.IsRangedWeapon)
+                return false;
+
+            if (!VrBlade.TryBoneWorld(agent, slot.Bone, out MatrixFrame bone))
+                return false;
+
+            // The hand bone's x runs wrist to fingertips (VrWorldCollide.HandCapsules).
+            int side = slot.Controller == VrHand.Left ? 0 : 1;
+            if (!VrHandMesh.TryHandShape(side, out float wrist, out float knuckle, out float _, out float yMid,
+                                         out float zLo, out float zHi, out float _))
+            {
+                wrist = 0.02f;
+                knuckle = 0.10f;
+                yMid = 0f;
+                zLo = -0.045f;
+                zHi = 0.045f;
+            }
+
+            float zMid = (zLo + zHi) * 0.5f;
+            fist.Valid = true;
+            fist.World = bone;
+            fist.Grip = new Vec3(wrist, yMid, zMid);
+            fist.Tip = new Vec3(knuckle + 0.025f, yMid, zMid);
+            fist.Radius = Math.Max(0.03f, (zHi - zLo) * 0.5f) * bone.rotation.s.Length;
+            return true;
+        }
+
+        /// <summary>usage == null is a fist or a shield bash (TEST 1520/1521).</summary>
+        private static bool Bashing(WeaponComponentData usage, VrHandSlot slot)
+            => usage == null && slot.Equipment != EquipmentIndex.None;
+
+        private static string What(WeaponComponentData usage, VrHandSlot slot)
+            => usage != null ? usage.WeaponClass.ToString() : Bashing(usage, slot) ? "shield bash" : "fist";
+
+        private static long _kickDue;
+        private static long _kickAt;
+
+        /// <summary>TEST 1522: the engine's own kick is dropped this long after a
+        /// press of ours, so one kick cannot land twice (MeleeHitPatch).</summary>
+        internal static bool KickOwned
+            => _kickAt != 0L && Stopwatch.GetTimestamp() - _kickAt < Stopwatch.Frequency * 3 / 2;
+
+        /// <summary>
+        /// TEST 1522: "make sure kicking works". The game's Kick key (X / E) only
+        /// starts the kick ANIMATION, and only when KickClear() allows; its hit is
+        /// the engine's leg collision against the animated leg, which the
+        /// head-driven body and the TEST 263 ghost (every player engine blow
+        /// within 1.2 s of a swing) both get in the way of. So the press itself
+        /// lands the kick: the nearest enemy in front, after the leg's travel,
+        /// through the real MeleeHitCallback as an alternative attack with no
+        /// weapon - vanilla's own kick damage (CalculateAlternativeAttackDamage)
+        /// and its knock-back. On foot only; mounted, the game's own key stands.
+        /// </summary>
+        internal static void KickPressed(Agent agent)
+        {
+            if (!KickOn || _broken || agent == null || agent.HasMount || !agent.IsActive())
+                return;
+
+            if (!((Enabled && !VrMelee.Enabled) || (VrMelee.Enabled && VrMelee.InstantStrike)))
+                return;
+
+            long now = Stopwatch.GetTimestamp();
+            _kickAt = now;
+            _kickDue = now + Seconds(KickDelayMs * 0.001f);
+        }
+
+        private static void KickTick(Agent agent, long now)
+        {
+            if (_kickDue == 0L || now < _kickDue)
+                return;
+
+            _kickDue = 0L;
+            Mission mission = Mission.Current;
+            if (mission == null || agent.HasMount)
+                return;
+
+            Vec2 ahead = agent.LookDirection.AsVec2;
+            if (ahead.Normalize() < 1e-3f)
+                return;
+
+            Agent victim = null;
+            float best = KickReach * KickReach;
+            foreach (Agent c in mission.Agents)
+            {
+                if (c == null || c == agent || !c.IsHuman || !c.IsActive())
+                    continue;
+
+                Vec2 to = c.Position.AsVec2 - agent.Position.AsVec2;
+                float d2 = to.LengthSquared;
+                if (d2 >= best || Vec2.DotProduct(to, ahead) < KickCos * (float)Math.Sqrt(d2) || !agent.IsEnemyOf(c))
+                    continue;
+
+                best = d2;
+                victim = c;
+            }
+
+            if (victim == null)
+            {
+                VrLog.Info("TEST 1522 kick: no enemy within " + KickReach.ToString("0.0", CultureInfo.InvariantCulture)
+                           + " m in front.");
+                return;
+            }
+
+            // The belly if the skeleton has one, else the chest.
+            Body body = BodyOf(victim);
+            sbyte bone = -1;
+            BoneBodyPartType part = BoneBodyPartType.Abdomen;
+            Vec3 point = Chest(victim);
+            for (int i = 0; body != null && i < body.Count; i++)
+            {
+                Capsule c = body.Capsules[i];
+                if (c.Part == BoneBodyPartType.Abdomen || (bone < 0 && c.Part == BoneBodyPartType.Chest))
+                {
+                    bone = c.Bone;
+                    part = c.Part;
+                    point = (c.A + c.B) * 0.5f;
+                }
+            }
+
+            Vec3 blowDir = point - agent.Position;
+            blowDir.z = 0f;
+            blowDir = blowDir.LengthSquared > 1e-4f ? blowDir.NormalizedCopy() : ahead.ToVec3();
+
+            MeleeHitPatch.ComputeStunPeriods(agent, victim, -1, StrikeType.Thrust, UsageDirection.AttackDown,
+                0f, 0.5f, CombatCollisionResult.StrikeAgent, out float attackerStun, out float defenderStun, out bool _);
+
+            AttackCollisionData collisionData = AttackCollisionData.GetAttackCollisionDataForDebugPurpose(
+                _attackBlockedWithShield: false, _correctSideShieldBlock: false, _isAlternativeAttack: true,
+                _isColliderAgent: true, _collidedWithShieldOnBack: false, _isMissile: false,
+                _isMissileBlockedWithWeapon: false, _missileHasPhysics: false, _entityExists: false,
+                _thrustTipHit: false, _missileGoneUnderWater: false, _missileGoneOutOfBorder: false,
+                collisionResult: CombatCollisionResult.StrikeAgent,
+                affectorWeaponSlotOrMissileIndex: -1,
+                StrikeType: (int)StrikeType.Thrust,
+                DamageType: (int)DamageTypes.Blunt,
+                CollisionBoneIndex: bone,
+                VictimHitBodyPart: part,
+                AttackBoneIndex: -1,
+                AttackDirection: UsageDirection.AttackDown,
+                PhysicsMaterialIndex: 0,
+                CollisionHitResultFlags: CombatHitResultFlags.NormalHit,
+                AttackProgress: 0.5f,
+                CollisionDistanceOnWeapon: 0f,
+                AttackerStunPeriod: attackerStun,
+                DefenderStunPeriod: defenderStun,
+                MissileTotalDamage: 0f,
+                MissileInitialSpeed: 0f,
+                ChargeVelocity: 0f,
+                FallSpeed: 0f,
+                WeaponRotUp: new Vec3(0f, 0f, 1f),
+                _weaponBlowDir: blowDir,
+                CollisionGlobalPosition: point,
+                MissileVelocity: Vec3.Zero,
+                MissileStartingPosition: Vec3.Zero,
+                VictimAgentCurVelocity: victim.Velocity,
+                GroundNormal: new Vec3(0f, 0f, 1f));
+
+            float momentum = 1f;
+            MeleeCollisionReaction colReaction = MeleeCollisionReaction.Invalid;
+            HitParticleResultData particles = default(HitParticleResultData);
+            MeleeHitPatch.LastOurBlowFlags = BlowFlags.None;
+            float before = victim.Health;
+
+            MeleeHitPatch.Invoke(mission, ref collisionData, agent, victim, ref momentum,
+                                 ref colReaction, blowDir, blowDir, ref particles);
+
+            VrLog.Info(string.Format(CultureInfo.InvariantCulture,
+                "TEST 1522 kick: '{0}' [{1}] {2} at {3:F2} m - game damage {4} (armor absorbed {5}), flags {6}. "
+                + "Health {7:F1} -> {8:F1}.",
+                victim.Name ?? "?", victim.Index, PartName(part), Math.Sqrt(best),
+                collisionData.InflictedDamage, collisionData.AbsorbedByArmor,
+                MeleeHitPatch.LastOurBlowFlags, before, victim.Health));
+        }
+
         private static void CloseAll()
         {
             long now = Stopwatch.GetTimestamp();
@@ -1203,9 +1481,11 @@ namespace BannerlordVR.VR
 
             int role = (int)slot.Role;
             int steps = SweepCuts(SweepSteps, (tip - prevTip).Length, dt);
-            float pad = Math.Min(blade.Radius, BladeEdge) + RayPad;
+            // TEST 1520/1521: a fist or shield keeps its whole radius.
+            bool unarmed = usage == null;
+            float pad = (unarmed ? blade.Radius : Math.Min(blade.Radius, BladeEdge)) + RayPad;
             Vec3 axis = blade.AxisWorld;
-            bool canThrust = usage.ThrustDamage > 0 && usage.ThrustDamageType != DamageTypes.Invalid;
+            bool canThrust = !unarmed && usage.ThrustDamage > 0 && usage.ThrustDamageType != DamageTypes.Invalid;
             Vec2 mid = ((grip + tip) * 0.5f).AsVec2;
             float reach = (tip - grip).Length * 0.5f + 2f;
             Vec3 carrier = Carried(agent);
@@ -1308,7 +1588,8 @@ namespace BannerlordVR.VR
                 if (s.Open && s.Peak > arm)
                     arm = s.Peak;
 
-                bool fast = stab ? speed >= ThrustHitSpeed : speed >= HitSpeed && arm >= ArmSpeed;
+                bool fast = unarmed ? speed >= PunchSpeed
+                    : stab ? speed >= ThrustHitSpeed : speed >= HitSpeed && arm >= ArmSpeed;
 
                 // TEST 303c: at most combat_max_victims bodies in one stroke.
                 bool known = s.Open && Array.IndexOf(s.Struck, candidate.Index, 0, s.StruckCount) >= 0;
@@ -1365,7 +1646,7 @@ namespace BannerlordVR.VR
                 }
             }
 
-            if (HitObjects && pending == 0)
+            if (HitObjects && pending == 0 && !unarmed)
                 StrikeObject(mission, agent, slot, usage, blade, s, handVelocity, hand, carrier,
                              prevGrip, grip, prevTip, tip, canThrust, Math.Max(0.04f, pad), now);
         }
@@ -1789,7 +2070,7 @@ namespace BannerlordVR.VR
 
             MatrixFrame global = entity.GetGlobalFrame();
             for (sbyte b = 0; b < bones; b++)
-                _bonePos[b] = global.TransformToParent(skeleton.GetBoneEntitialFrameWithIndex(b).origin);
+                _bonePos[b] = global.TransformToParent(skeleton.SafeGetBoneEntitialFrameWithIndex(b).origin);
 
             bool mount = agent.IsMount;
             sbyte pelvis = agent.Monster != null ? agent.Monster.PelvisBoneIndex : (sbyte)(-1);
@@ -1930,7 +2211,7 @@ namespace BannerlordVR.VR
                 if (BlockSound)
                 {
                     VrCombatSound.Clash(mission, hitPoint,
-                                        VrCombatSound.Material(usage, false),
+                                        VrCombatSound.Material(usage, Bashing(usage, slot)),
                                         VrCombatSound.Material(theirShieldUsage, true),
                                         agent.Index, victim.Index);
                 }
@@ -1940,7 +2221,7 @@ namespace BannerlordVR.VR
                     VrLog.Info(string.Format(CultureInfo.InvariantCulture,
                         "TEST 316 shield: '{0}' [{1}] took your {2} on its {3} at {4:F1} m/s, {5:F2} m from "
                         + "the plate's centre (guard {6}).",
-                        victim.Name ?? "?", victim.Index, usage.WeaponClass,
+                        victim.Name ?? "?", victim.Index, What(usage, slot),
                         VrCombatSound.Material(theirShieldUsage, true), velocity.Length,
                         (hitPoint - plate.Centre).Length, SafeAction(victim)));
                 }
@@ -1956,7 +2237,7 @@ namespace BannerlordVR.VR
                     VrCombatSound.Clash(mission,
                                         ClosestOnSegment(Chest(victim), striking.GripWorld,
                                                          striking.TipWorld),
-                                        VrCombatSound.Material(usage, false),
+                                        VrCombatSound.Material(usage, Bashing(usage, slot)),
                                         VrCombatSound.Material(guardUsage,
                                             guardUsage != null && guardUsage.IsShield),
                                         agent.Index, victim.Index);
@@ -1968,7 +2249,7 @@ namespace BannerlordVR.VR
                         "TEST 265 block: '{0}' [{1}] was guarding ({2}) and your {3} touched "
                         + "theirs {4:F2} m from grip to grip - the engine's own collision "
                         + "decides what happens next.",
-                        victim.Name ?? "?", victim.Index, guardName, usage.WeaponClass, guardGap));
+                        victim.Name ?? "?", victim.Index, guardName, What(usage, slot), guardGap));
                 }
             }
             else if (ShieldStops(agent, victim, hand, hitPoint, Math.Min(blade.Radius, BladeEdge),
@@ -1984,7 +2265,7 @@ namespace BannerlordVR.VR
                 if (BlockSound)
                 {
                     VrCombatSound.Clash(mission, theirShield.CentreWorld,
-                                        VrCombatSound.Material(usage, false),
+                                        VrCombatSound.Material(usage, Bashing(usage, slot)),
                                         VrCombatSound.Material(theirShieldUsage, true),
                                         agent.Index, victim.Index);
                 }
@@ -1996,7 +2277,7 @@ namespace BannerlordVR.VR
                         + "{4:F2} m from its centre - the engine's own shield damage decides "
                         + "what happens next.",
                         victim.Name ?? "?", victim.Index,
-                        VrCombatSound.Material(theirShieldUsage, true), usage.WeaponClass,
+                        VrCombatSound.Material(theirShieldUsage, true), What(usage, slot),
                         shieldGap));
                 }
             }
@@ -2010,12 +2291,17 @@ namespace BannerlordVR.VR
             float motionDot = Vec3.DotProduct(blowDir, axis);
 
             // TEST 306: what the weapon can do decides first, the motion second.
-            bool thrust = ChooseThrust(motionDot, usage.SwingDamage, usage.SwingDamageType,
-                                       usage.ThrustDamage, usage.ThrustDamageType, ThrustDot);
+            // TEST 1520: a fist or shield goes by the motion alone, and is blunt.
+            bool unarmed = usage == null;
+            bool thrust = unarmed
+                ? motionDot > ThrustDot
+                : ChooseThrust(motionDot, usage.SwingDamage, usage.SwingDamageType,
+                               usage.ThrustDamage, usage.ThrustDamageType, ThrustDot);
             bool forced = thrust != (motionDot > ThrustDot);
 
             StrikeType strikeType = thrust ? StrikeType.Thrust : StrikeType.Swing;
-            DamageTypes damageType = thrust ? usage.ThrustDamageType : usage.SwingDamageType;
+            DamageTypes damageType = unarmed ? DamageTypes.Blunt
+                : thrust ? usage.ThrustDamageType : usage.SwingDamageType;
 
             // FRIENDLY FIRE IS THE ONE PLACE THE OLD PATH STAYS. Vanilla's own
             // CancelsDamageAndBlocksAttackBecauseOfNonEnemyCase runs INSIDE
@@ -2032,12 +2318,21 @@ namespace BannerlordVR.VR
 
             if (!agent.IsEnemyOf(victim))
             {
+                if (unarmed)
+                {
+                    s.Hits++;
+                    return;
+                }
+
                 StrikeFriendly(agent, slot, usage, s, victim, bone, hitPoint, blowDir, thrust,
                                damageType, part);
                 return;
             }
 
-            MissionWeapon weapon = agent.Equipment[slot.Equipment];
+            // TEST 1520/1521: slot -1 is the engine's unarmed blow - its own
+            // CalculateStrikeMagnitudeForUnarmedAttack, blunt, whatever the hand holds.
+            int weaponSlot = unarmed ? -1 : (int)slot.Equipment;
+            MissionWeapon weapon = unarmed ? MissionWeapon.Invalid : agent.Equipment[slot.Equipment];
             sbyte attackBoneIndex = agent.Monster == null
                 ? (sbyte)(-1)
                 : (slot.Role == HandRole.Main
@@ -2063,14 +2358,23 @@ namespace BannerlordVR.VR
             float contactFraction = handToTip > 1e-3f
                 ? Clamp01(Vec3.DotProduct(hitPoint - hand, axis) / handToTip)
                 : 1f;
-            float weaponLength = usage.GetRealWeaponLength();
-            float offsetZ;
-            try { offsetZ = agent.GetCurWeaponOffset().z; } catch (Exception) { offsetZ = 0f; }
-            float collisionDistanceOnWeapon = contactFraction * (weaponLength + offsetZ);
+            // TEST 1621: a flail strikes with its ball - the far end of the weapon, as vanilla's
+            // flail animations land it: full swing damage there, so its knockback (damage >=
+            // max HP x the victim's Athletics resistance - no flail flag in vanilla or War Sails).
+            if (!unarmed && VrHeldExtras.Flail((int)slot.Role, out _, out _, out _))
+                contactFraction = 1f;
+            float collisionDistanceOnWeapon = 0f;
+            if (!unarmed)
+            {
+                float weaponLength = usage.GetRealWeaponLength();
+                float offsetZ;
+                try { offsetZ = agent.GetCurWeaponOffset().z; } catch (Exception) { offsetZ = 0f; }
+                collisionDistanceOnWeapon = contactFraction * (weaponLength + offsetZ);
+            }
 
             // TEST 306: the outer half of the weapon is its point. A non-tip
             // thrust costs x0.15 in the engine (NonTipThrustHitDamageMultiplier).
-            bool thrustTipHit = thrust && contactFraction >= 0.5f;
+            bool thrustTipHit = thrust && !unarmed && contactFraction >= 0.5f;
 
             // The AttackProgress that puts SpeedGraphFunction on its own
             // plateau - speed factor exactly 1.0 (vanilla-exact damage, not
@@ -2080,7 +2384,7 @@ namespace BannerlordVR.VR
             // Stun periods MeleeHitCallback itself never derives (native code
             // sets them before a real callback), computed the vanilla way with
             // the same collisionResult a real Blocked collision would carry.
-            MeleeHitPatch.ComputeStunPeriods(agent, victim, (int)slot.Equipment, strikeType,
+            MeleeHitPatch.ComputeStunPeriods(agent, victim, weaponSlot, strikeType,
                 attackDirection, collisionDistanceOnWeapon, attackProgress, collisionResult,
                 out float attackerStun, out float defenderStun, out bool _);
 
@@ -2098,7 +2402,7 @@ namespace BannerlordVR.VR
                 _missileGoneUnderWater: false,
                 _missileGoneOutOfBorder: false,
                 collisionResult: collisionResult,
-                affectorWeaponSlotOrMissileIndex: (int)slot.Equipment,
+                affectorWeaponSlotOrMissileIndex: weaponSlot,
                 StrikeType: (int)strikeType,
                 DamageType: (int)damageType,
                 CollisionBoneIndex: bone,
@@ -2137,6 +2441,15 @@ namespace BannerlordVR.VR
 
             float after = victim.Health;
 
+            // TEST 1003: "enemy shields take no damage from my hits". The shield's
+            // wear is Agent.OnShieldDamaged, which the NATIVE engine calls after its
+            // own collision - never after a blow delivered from here. The callback
+            // has already put the shield's share in InflictedDamage; apply it the
+            // vanilla way: hit points down, gone at zero.
+            if (blockedWithShield && collisionData.InflictedDamage > 0)
+                WearShield(victim, shieldHit ? plate.Slot : victim.GetOffhandWieldedItemIndex(),
+                           collisionData.InflictedDamage);
+
             // TEST 261: the hand that landed the hit says so, scaled by the
             // engine's OWN inflicted damage.
             HitHaptic((int)slot.Role, collisionData.InflictedDamage);
@@ -2154,7 +2467,7 @@ namespace BannerlordVR.VR
             {
                 try
                 {
-                    bool noBlood = (usage.WeaponFlags & WeaponFlags.NoBlood) != 0;
+                    bool noBlood = unarmed || (usage.WeaponFlags & WeaponFlags.NoBlood) != 0;
                     var pframe = MatrixFrame.Identity;
                     pframe.origin = hitPoint;
                     mission.AddParticleSystemBurstByName(
@@ -2169,9 +2482,9 @@ namespace BannerlordVR.VR
 
             s.Hits++;
 
-            // TEST 317: a blow that landed lets the edge bite into the body.
-            if (collisionResult != CombatCollisionResult.Blocked)
-                VrCollide.Struck(slot.Role, victim, damageType);
+            // TEST 940: only a killing blow lets the weapon through the body.
+            if (collisionResult != CombatCollisionResult.Blocked && (after <= 0f || !victim.IsActive()))
+                VrCollide.Killed(slot.Role);
 
             // A lance's own "couch" usage (item_usage_sets.xml: requires_mount +
             // passive_usage) zeroes ComputeBlowMagnitudeMelee's damage outright
@@ -2187,7 +2500,8 @@ namespace BannerlordVR.VR
                 + "at {10:F1} m/s, {11:0}% from the hand to the tip - game damage {12} (armor "
                 + "absorbed {13}), flags {14}, reaction {15}. Health {16:F1} -> {17:F1}.{18}{19}",
                 victim.Name ?? "?", victim.Index, PartName(part), bone,
-                weapon.Item?.StringId ?? "?", usage.WeaponClass, usage.ItemUsage ?? "?",
+                weapon.Item?.StringId ?? What(usage, slot), unarmed ? "unarmed" : usage.WeaponClass.ToString(),
+                usage?.ItemUsage ?? "?",
                 weapon.CurrentUsageIndex,
                 thrust ? "thrust" : "swing",
                 forced ? (thrust ? " (it cannot swing)" : " (it cannot thrust)") : string.Empty,
@@ -2340,7 +2654,7 @@ namespace BannerlordVR.VR
         /// </summary>
         internal static bool BeforePlayerBlow(Agent victim, Blow blow)
         {
-            if (!Enabled || _broken || !Block || !VrSystem.IsActive)
+            if (!Enabled || _broken || !Block || !VrSystem.IsActive || VrFlatMode.On)
                 return true;
 
             Mission mission = Mission.Current;
@@ -2355,7 +2669,7 @@ namespace BannerlordVR.VR
         internal static bool BeforeMeleeBlow(Agent attacker, Agent victim, Blow blow,
                                              in AttackCollisionData collisionData)
         {
-            if (!Enabled || _broken || !Block || !VrSystem.IsActive)
+            if (!Enabled || _broken || !Block || !VrSystem.IsActive || VrFlatMode.On)
                 return true;
 
             return BeforeBlow(Mission.Current, attacker, victim, blow, collisionData);
@@ -2606,7 +2920,7 @@ namespace BannerlordVR.VR
                     try
                     {
                         WeakGameEntity parkedEntity =
-                            attacker.GetWeaponEntityFromEquipmentSlot(theirSlot);
+                            attacker.SafeGetWeaponEntityFromEquipmentSlot(theirSlot);
 
                         if (parkedEntity.IsValid)
                             parked = (parkedEntity.GetGlobalFrame().origin - theirGrip).Length;
@@ -3499,6 +3813,30 @@ namespace BannerlordVR.VR
         {
             if (HapticClash)
                 Pulse(Controller(role), HapticClashAmp, HapticClashMs);
+        }
+
+        /// <summary>TEST 1003: Agent.OnShieldDamaged, which is internal.</summary>
+        private static void WearShield(Agent victim, EquipmentIndex slot, int damage)
+        {
+            try
+            {
+                if (slot == EquipmentIndex.None || !victim.IsActive())
+                    return;
+                MissionWeapon shield = victim.Equipment[slot];
+                if (shield.IsEmpty || shield.CurrentUsageItem?.IsShield != true)
+                    return;
+                int left = Math.Max(0, shield.HitPoints - damage);
+                victim.ChangeWeaponHitPoints(slot, (short)left);
+                if (BlockProbe)
+                    VrLog.Info("TEST 1003 shield: '" + (victim.Name ?? "?") + "' [" + victim.Index + "] -" + damage
+                               + " hit points, " + left + " left" + (left == 0 ? " - broken." : "."));
+                if (left == 0)
+                    victim.RemoveEquippedWeapon(slot);
+            }
+            catch (Exception ex)
+            {
+                VrLog.Error("TEST 1003: shield wear failed.", ex);
+            }
         }
 
         /// <summary>

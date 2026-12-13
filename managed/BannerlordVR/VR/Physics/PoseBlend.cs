@@ -34,7 +34,7 @@ namespace BannerlordVR.VR.Physics
                 // Only the limbs blend. The spine, neck and head take the
                 // animated pose outright: the helmet follows the animated
                 // head, and a blended head or neck went through it.
-                string name = skeleton.GetBoneName(b) ?? "";
+                string name = skeleton.SafeGetBoneName(b) ?? "";
                 bool limb = name.Contains("clavicle") || name.Contains("upperarm") || name.Contains("forearm") || name.Contains("hand") ||
                     name.Contains("finger") || name.Contains("thumb") || name.Contains("thigh") || name.Contains("calf") ||
                     name.Contains("foot") || name.Contains("toe");
@@ -42,7 +42,7 @@ namespace BannerlordVR.VR.Physics
             }
             for (sbyte b = 0; b < _count; b++)
             {
-                _world[b] = entity.TransformToParent(skeleton.GetBoneEntitialFrameWithIndex(b));
+                _world[b] = entity.TransformToParent(skeleton.SafeGetBoneEntitialFrameWithIndex(b));
                 if (!InteractionMath.IsFinite(_world[b].origin)) return false;
             }
             _started = now; _applied = false;
@@ -64,7 +64,7 @@ namespace BannerlordVR.VR.Physics
             float w = 1 - t * t * (3 - 2 * t);
             for (sbyte b = 0; b < _count; b++)
             {
-                MatrixFrame anim = skeleton.GetBoneEntitialFrameWithIndex(b);
+                MatrixFrame anim = skeleton.SafeGetBoneEntitialFrameWithIndex(b);
                 _anim[b] = anim;
                 if (_head[b]) { _blended[b] = anim; continue; }
                 MatrixFrame rag = entity.TransformToLocalNonOrthogonal(_world[b]);

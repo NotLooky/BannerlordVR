@@ -69,6 +69,14 @@ namespace BannerlordVR.VR
             }
 
             public float Length => (Tip - Grip).Length;
+
+            /// <summary>TEST 853: the guard, pommel and other pieces (entity space).</summary>
+            public Piece[] Pieces;
+
+            /// <summary>TEST 912: the whole weapon fitted to its own vertices - rows
+            /// across the blade's real width, ending at its real tip (entity space).
+            /// Empty when it could not be measured.</summary>
+            public Piece[] Body;
         }
 
         /// <summary>A shield as one sphere: the centre of its plate and the
@@ -103,13 +111,21 @@ namespace BannerlordVR.VR
             public float HalfN;
             public sbyte Bone;
             public EquipmentIndex Slot;
+
+            /// <summary>TEST 861: what stands out of the face - the boss - in world space (own shield only).</summary>
+            public Piece[] Bumps;
+
+            /// <summary>TEST 1616: the shield as it is drawn - small boxes over its face, each
+            /// as deep as the shield's own surface in that spot (curve, boss, grip), in world
+            /// space. VrCollide stops the blade on these instead of the flat plate.</summary>
+            public Plate[] Tiles;
         }
 
         /// <summary>An item's plate in its own space: an oriented box, N the face's
         /// normal. TEST 315b: fitted to the engine's own shield collision body (the
         /// item's shield_body_name) - the mesh's AABB is no plate when the face is
         /// tilted in it (reinforced_kite_shield: 0.547 x 1.437 x 0.290 m).</summary>
-        private sealed class PlateShape
+        internal sealed class PlateShape
         {
             public bool Valid;
             public Vec3 Centre;
@@ -119,6 +135,8 @@ namespace BannerlordVR.VR
             public float HalfA;
             public float HalfB;
             public float HalfN;
+            public Piece[] Bumps;   // TEST 861: in the mesh's space; null until measured
+            public PlateShape[] Tiles;   // TEST 1616: in the mesh's space; null until measured
         }
 
         private static readonly Dictionary<string, PlateShape> _plates =
@@ -193,7 +211,23 @@ namespace BannerlordVR.VR
             public Vec3 Grip;
             public Vec3 Tip;
             public float Radius;
+            public Piece[] Pieces = NoPieces;
+            public Piece[] Body = NoPieces;
         }
+
+        /// <summary>TEST 853: one of the weapon's own mesh pieces other than the
+        /// blade - a crossguard, a pommel, an axe head's beard - as a capsule
+        /// along its longest side, in the weapon entity's space.</summary>
+        public struct Piece
+        {
+            public Vec3 A;
+            public Vec3 B;
+            public float R;
+            public bool Handle;   // TEST 1038: part of the handle (the panel's shaft toggle)
+        }
+
+        private static readonly Piece[] NoPieces = new Piece[0];
+        private const int MaxPieces = 4;
 
         private static readonly Cache[] _cache = { new Cache(), new Cache() };
         private static bool _broken;
@@ -228,6 +262,35 @@ namespace BannerlordVR.VR
                 int stamp;
                 UIntPtr source = UIntPtr.Zero;
 
+                // TEST 1612: a flail is drawn by its chain child alone - nothing to box.
+                // Its handle is the blade (the collider, the two-hand shaft, the weight);
+                // VrPhysicalCombat strikes with the ball (VrHeldExtras.Flail).
+                if (VrHeldExtras.Flail((int)slot.Role, out Vec3 flailGrip, out Vec3 flailTop, out _)
+                    && VrSkinnedWeapon.TryPlaced(slot.Role, out world))
+                {
+                    segment.Valid = true;
+                    segment.World = world;
+                    segment.Grip = flailGrip;
+                    segment.Tip = flailTop;
+                    // TEST 1622: the stick's own radius, measured from its vertices.
+                    segment.Radius = VrHeldExtras.FlailHandleMesh((int)slot.Role, out _, out _, out float stick) && stick > 0.005f
+                        ? stick : 0.02f;
+                    segment.Pieces = NoPieces;
+                    // TEST 1650: the stick is solid end to end at its own radius, as a crafted
+                    // haft is (TEST 1037) - it was the 8 mm blade line (world_blade_edge).
+                    int r = (int)slot.Role;
+                    if ((_stickA[r] - flailGrip).LengthSquared > 1e-8f || (_stickB[r] - flailTop).LengthSquared > 1e-8f
+                        || Math.Abs(_stickR[r] - segment.Radius) > 1e-5f || _stick[r].Length == 0)
+                    {
+                        _stick[r] = StickBody(flailGrip, flailTop, segment.Radius);
+                        _stickA[r] = flailGrip;
+                        _stickB[r] = flailTop;
+                        _stickR[r] = segment.Radius;
+                    }
+                    segment.Body = _stick[r];
+                    return true;
+                }
+
                 if (VrSkinnedWeapon.TryGetVisual(slot.Role, out world, out meshes, out stamp,
                                                  out string visualItem))
                 {
@@ -235,7 +298,7 @@ namespace BannerlordVR.VR
                 }
                 else
                 {
-                    WeakGameEntity engine = agent.GetWeaponEntityFromEquipmentSlot(slot.Equipment);
+                    WeakGameEntity engine = agent.SafeGetWeaponEntityFromEquipmentSlot(slot.Equipment);
                     if (!engine.IsValid)
                         return false;
 
@@ -251,12 +314,12 @@ namespace BannerlordVR.VR
                 {
                     if (meshes == null)
                     {
-                        meshes = EngineMeshes(agent.GetWeaponEntityFromEquipmentSlot(slot.Equipment));
+                        meshes = EngineMeshes(agent.SafeGetWeaponEntityFromEquipmentSlot(slot.Equipment));
                         if (meshes.Count == 0)
                             return false;
                     }
 
-                    Measure(cache, meshes, itemId, weaponClass, usage);
+                    Measure(cache, meshes, itemId, weaponClass, usage, weapon.Item);
                     cache.Source = source;
                     cache.Stamp = stamp;
                 }
@@ -269,6 +332,8 @@ namespace BannerlordVR.VR
                 segment.Grip = cache.Grip;
                 segment.Tip = cache.Tip;
                 segment.Radius = cache.Radius;
+                segment.Pieces = cache.Pieces;
+                segment.Body = cache.Body;
                 return true;
             }
             catch (Exception ex)
@@ -287,11 +352,12 @@ namespace BannerlordVR.VR
         /// metamesh's frame first.
         /// </summary>
         private static void Measure(Cache cache, List<MetaMesh> meshes, string itemId,
-                                    string weaponClass, WeaponComponentData usage)
+                                    string weaponClass, WeaponComponentData usage, ItemObject item)
         {
             cache.Valid = false;
             cache.ItemId = itemId;
 
+            // (TEST 1551 boxed these in mesh space; reversed stabs slipped more - reverted in 1552.)
             if (!Bounds(meshes, out Vec3 min, out Vec3 max))
                 return;
 
@@ -302,6 +368,26 @@ namespace BannerlordVR.VR
             cache.Grip = grip;
             cache.Tip = tip;
             cache.Radius = radius;
+            cache.Pieces = Pieces(meshes, (tip - grip).Length);
+            if (cache.Pieces.Length == 0)
+                cache.Pieces = DesignPieces(item, meshes, (tip - grip).Length);
+            Vec3 realTip = default(Vec3);
+            cache.Body = overrideNote.Length == 0 ? DesignBody(itemId, item, meshes, (tip - grip).Length, out realTip)
+                                                  : NoPieces;
+
+            // TEST 915: the blade ends where the design's blade piece does - the
+            // mesh boxes run past it. Only ever shorter, never off the grip line's side.
+            if (cache.Body.Length > 0)
+            {
+                Vec3 axis = (tip - grip).NormalizedCopy();
+                float along = Vec3.DotProduct(realTip - grip, axis);
+                if (along > 0.3f * (tip - grip).Length && along < (tip - grip).Length)
+                {
+                    tip = grip + axis * along;
+                    cache.Tip = tip;
+                    overrideNote = " TEST 915: tip from the design's blade piece.";
+                }
+            }
             cache.Valid = true;
             cache.ItemId = itemId;
 
@@ -334,7 +420,7 @@ namespace BannerlordVR.VR
 
                 for (int p = 0; p < parts && p < MaxMeshParts; p++)
                 {
-                    Mesh mesh = meta.GetMeshAtIndex(p);
+                    Mesh mesh = meta.SafeGetMeshAtIndex(p);
                     if (mesh == null)
                         continue;
 
@@ -452,6 +538,298 @@ namespace BannerlordVR.VR
             return list;
         }
 
+        /// <summary>TEST 853: every mesh piece that is not the blade itself (a
+        /// piece as long as half the weapon is the blade or a shaft), as a
+        /// capsule. A crafted sword is blade, guard, handle and pommel meshes;
+        /// a one-mesh weapon has none.</summary>
+        private static Piece[] Pieces(List<MetaMesh> meshes, float length)
+        {
+            var list = new List<Piece>();
+            for (int m = 0; m < meshes.Count && m < MaxMeshes; m++)
+            {
+                MetaMesh meta = meshes[m];
+                if (meta == null || !meta.IsValid)
+                    continue;
+
+                MatrixFrame frame = meta.Frame;
+                for (int p = 0; p < meta.MeshCount && p < MaxMeshParts && list.Count < MaxPieces; p++)
+                {
+                    Mesh mesh = meta.SafeGetMeshAtIndex(p);
+                    if (mesh == null)
+                        continue;
+
+                    Vec3 lo = mesh.GetBoundingBoxMin(), hi = mesh.GetBoundingBoxMax();
+                    Vec3 min = frame.TransformToParent(lo), max = min;
+                    for (int corner = 1; corner < 8; corner++)
+                    {
+                        Vec3 world = frame.TransformToParent(new Vec3((corner & 1) == 0 ? lo.x : hi.x,
+                            (corner & 2) == 0 ? lo.y : hi.y, (corner & 4) == 0 ? lo.z : hi.z));
+                        min = Vec3.Vec3Min(min, world);
+                        max = Vec3.Vec3Max(max, world);
+                    }
+
+                    if (PieceCapsule(min, max, length, out Piece piece))
+                        list.Add(piece);
+                }
+            }
+
+            return list.Count == 0 ? NoPieces : list.ToArray();
+        }
+
+        /// <summary>
+        /// TEST 855: a crafted weapon's guard and pommel, rebuilt the way
+        /// CraftedDataView.BuildWeaponMesh places them - each piece's own mesh
+        /// moved PiecePivotDistances along the weapon's up axis, scaled as the
+        /// design scales it - because the built mesh is batched into ONE mesh
+        /// (TEST 853 found no pieces on empire_sword_4_t4). The handle is left
+        /// out: it is inside the fist.
+        /// </summary>
+        private static Piece[] DesignPieces(ItemObject item, List<MetaMesh> meshes, float length)
+        {
+            WeaponDesign design = item?.WeaponDesign;
+            if (design == null || meshes.Count == 0 || meshes[0] == null || !meshes[0].IsValid)
+                return NoPieces;
+
+            MatrixFrame built = meshes[0].Frame;
+            var list = new List<Piece>();
+            foreach (CraftingPiece.PieceTypes type in new[] { CraftingPiece.PieceTypes.Guard, CraftingPiece.PieceTypes.Pommel })
+            {
+                int t = (int)type;
+                if (design.UsedPieces == null || t >= design.UsedPieces.Length || design.PiecePivotDistances == null
+                    || t >= design.PiecePivotDistances.Length)
+                    continue;
+
+                WeaponDesignElement element = design.UsedPieces[t];
+                float pivot = design.PiecePivotDistances[t];
+                if (element == null || !element.IsValid || float.IsNaN(pivot))
+                    continue;
+
+                MetaMesh mesh = MetaMesh.GetCopy(element.CraftingPiece.MeshName, false, true);
+                if (mesh == null || !mesh.IsValid || !Bounds(new List<MetaMesh> { mesh }, out Vec3 lo, out Vec3 hi))
+                    continue;
+
+                Vec3 scale = !element.IsPieceScaled ? new Vec3(1f, 1f, 1f)
+                    : element.CraftingPiece.FullScale ? new Vec3(element.ScaleFactor, element.ScaleFactor, element.ScaleFactor)
+                    : new Vec3(1f, 1f, element.ScaleFactor);
+
+                Vec3 min = default(Vec3), max = default(Vec3);
+                for (int corner = 0; corner < 8; corner++)
+                {
+                    Vec3 local = new Vec3(((corner & 1) == 0 ? lo.x : hi.x) * scale.x,
+                                          ((corner & 2) == 0 ? lo.y : hi.y) * scale.y,
+                                          ((corner & 4) == 0 ? lo.z : hi.z) * scale.z + pivot);
+                    Vec3 world = built.TransformToParent(local);
+                    min = corner == 0 ? world : Vec3.Vec3Min(min, world);
+                    max = corner == 0 ? world : Vec3.Vec3Max(max, world);
+                }
+
+                if (PieceCapsule(min, max, length, out Piece piece))
+                    list.Add(piece);
+            }
+
+            return list.Count == 0 ? NoPieces : list.ToArray();
+        }
+
+        /// <summary>A mesh piece's box as a capsule along its longest side, as
+        /// thick as its middle side; false for the blade (half the weapon long or
+        /// more) or a speck. Pure, for the tests.</summary>
+        internal static bool PieceCapsule(Vec3 min, Vec3 max, float weaponLength, out Piece piece)
+        {
+            piece = default(Piece);
+            Vec3 size = max - min;
+            int axis = 0;
+            if (Comp(size, 1) > Comp(size, axis)) axis = 1;
+            if (Comp(size, 2) > Comp(size, axis)) axis = 2;
+
+            float longest = Comp(size, axis);
+            if (longest < 0.02f || longest >= 0.5f * weaponLength)
+                return false;
+
+            float middle = Math.Max(Comp(size, (axis + 1) % 3), Comp(size, (axis + 2) % 3));
+            float r = Math.Max(0.006f, Math.Min(0.03f, 0.5f * middle));
+            float half = Math.Max(0f, 0.5f * longest - r);
+            Vec3 centre = (min + max) * 0.5f;
+            piece.A = SetComp(centre, axis, Comp(centre, axis) - half);
+            piece.B = SetComp(centre, axis, Comp(centre, axis) + half);
+            piece.R = r;
+            return true;
+        }
+
+        private static readonly float BodyMinR = Math.Max(0.001f, VrConfig.Float("world_blade_min_r_m", 0.003f));
+        private static readonly float BodyMaxR = Math.Max(0.005f, VrConfig.Float("world_blade_max_r_m", 0.03f));
+        private static readonly float BodyTaper = Math.Max(0f, Math.Min(1f, VrConfig.Float("world_blade_taper", 0.15f)));
+
+        /// <summary>
+        /// TEST 915 ("weapons are longer than their body"): a crafted weapon's
+        /// blade from the design itself - the blade piece's own mesh placed the way
+        /// CraftedDataView builds it (as DesignPieces does the guard and pommel),
+        /// read from a fresh copy that is never drawn. The built weapon's mesh
+        /// boxes run 10-50 cm past it (TEST 237: 1.23-1.58 m against 1.08 m), and
+        /// TEST 912's vertex read of the DRAWN meshes made weapons invisible.
+        /// Returns the blade rows plus the guard and pommel; `tip` is the blade's
+        /// real tip (entity space). Empty for a weapon with no design.
+        /// </summary>
+        private static Piece[] DesignBody(string itemId, ItemObject item, List<MetaMesh> meshes, float length, out Vec3 tip)
+        {
+            tip = default(Vec3);
+            WeaponDesign design = item?.WeaponDesign;
+            int t = (int)CraftingPiece.PieceTypes.Blade;
+            if (design == null || meshes.Count == 0 || meshes[0] == null || !meshes[0].IsValid || design.UsedPieces == null
+                || t >= design.UsedPieces.Length || design.PiecePivotDistances == null || t >= design.PiecePivotDistances.Length)
+                return NoPieces;
+
+            WeaponDesignElement element = design.UsedPieces[t];
+            float pivot = design.PiecePivotDistances[t];
+            if (element == null || !element.IsValid || float.IsNaN(pivot))
+                return NoPieces;
+
+            MetaMesh mesh = MetaMesh.GetCopy(element.CraftingPiece.MeshName, false, true);
+            if (mesh == null || !mesh.IsValid || !Bounds(new List<MetaMesh> { mesh }, out Vec3 lo, out Vec3 hi))
+                return NoPieces;
+
+            Vec3 scale = !element.IsPieceScaled ? new Vec3(1f, 1f, 1f)
+                : element.CraftingPiece.FullScale ? new Vec3(element.ScaleFactor, element.ScaleFactor, element.ScaleFactor)
+                : new Vec3(1f, 1f, element.ScaleFactor);
+            float zLo = lo.z * scale.z + pivot, zHi = hi.z * scale.z + pivot;
+            Piece[] rows = BladeRows(zLo, zHi, lo.x * scale.x, hi.x * scale.x, lo.y * scale.y, hi.y * scale.y,
+                                     BodyMinR, BodyMaxR, 0.35f, BodyTaper);
+            if (rows.Length == 0)
+                return NoPieces;
+
+            MatrixFrame built = meshes[0].Frame;
+            var list = new List<Piece>();
+            foreach (Piece p in rows)
+                list.Add(new Piece { A = built.TransformToParent(p.A), B = built.TransformToParent(p.B), R = p.R });
+            list.AddRange(DesignPieces(item, meshes, length));
+            list.AddRange(HandleBody(itemId, design, built));
+
+            tip = built.TransformToParent(new Vec3(0.5f * (lo.x + hi.x) * scale.x, 0.5f * (lo.y + hi.y) * scale.y, zHi));
+            VrLog.Info(string.Format(CultureInfo.InvariantCulture,
+                "TEST 915 body: '{0}' blade piece '{1}' from {2:F3} to {3:F3} m up the weapon, {4:F3} x {5:F3} m; "
+                + "{6} capsule(s) with the guard and pommel; the mesh boxes said {7:F3} m grip end to tip.",
+                itemId, element.CraftingPiece.MeshName, zLo, zHi, (hi.x - lo.x) * scale.x, (hi.y - lo.y) * scale.y,
+                list.Count, length));
+            return list.ToArray();
+        }
+
+        /// <summary>TEST 1037 ("most two-handed sticks I can't touch, only grip"): the
+        /// handle placed like the other pieces, as a line of capsules along the haft -
+        /// on an axe, a mace or a polearm it IS the stick (the body was only the
+        /// head). A sword's grip (under handle_body_min_m) stays inside the fist.</summary>
+        private static List<Piece> HandleBody(string itemId, WeaponDesign design, MatrixFrame built)
+        {
+            var list = new List<Piece>();
+            int t = (int)CraftingPiece.PieceTypes.Handle;
+            if (t >= design.UsedPieces.Length || t >= design.PiecePivotDistances.Length)
+                return list;
+
+            WeaponDesignElement element = design.UsedPieces[t];
+            float pivot = design.PiecePivotDistances[t];
+            if (element == null || !element.IsValid || float.IsNaN(pivot))
+                return list;
+
+            MetaMesh mesh = MetaMesh.GetCopy(element.CraftingPiece.MeshName, false, true);
+            if (mesh == null || !mesh.IsValid || !Bounds(new List<MetaMesh> { mesh }, out Vec3 lo, out Vec3 hi))
+                return list;
+
+            Vec3 scale = !element.IsPieceScaled ? new Vec3(1f, 1f, 1f)
+                : element.CraftingPiece.FullScale ? new Vec3(element.ScaleFactor, element.ScaleFactor, element.ScaleFactor)
+                : new Vec3(1f, 1f, element.ScaleFactor);
+            float zLo = lo.z * scale.z + pivot, zHi = hi.z * scale.z + pivot;
+            if (zHi - zLo < HandleMinM)
+                return list;
+
+            float r = Clamp(0.25f * ((hi.x - lo.x) * scale.x + (hi.y - lo.y) * scale.y), 0.008f, BodyMaxR);
+            float x = 0.5f * (lo.x + hi.x) * scale.x, y = 0.5f * (lo.y + hi.y) * scale.y;
+            var line = new List<Piece>();
+            Split(line, new Vec3(x, y, zLo + r), new Vec3(x, y, zHi - r), r, HandleSplitM);
+            foreach (Piece p in line)
+                list.Add(new Piece { A = built.TransformToParent(p.A), B = built.TransformToParent(p.B), R = p.R, Handle = true });
+
+            VrLog.Info(string.Format(CultureInfo.InvariantCulture,
+                "TEST 1037 handle: '{0}' handle '{1}' from {2:F3} to {3:F3} m up the weapon, radius {4:F3} m, {5} capsule(s).",
+                itemId, element.CraftingPiece.MeshName, zLo, zHi, r, list.Count));
+            return list;
+        }
+
+        // TEST 1650: the held flail's stick body per hand, rebuilt when its line moves (a pose edit).
+        private static readonly Piece[][] _stick = { NoPieces, NoPieces };
+        private static readonly Vec3[] _stickA = new Vec3[Roles], _stickB = new Vec3[Roles];
+        private static readonly float[] _stickR = new float[Roles];
+
+        /// <summary>TEST 1650: a stick from a to b (its real ends) as handle capsules of
+        /// radius r whose round ends stop at a and b. Pure, for the tests.</summary>
+        internal static Piece[] StickBody(Vec3 a, Vec3 b, float r)
+        {
+            r = Clamp(r, 0.008f, BodyMaxR);
+            Vec3 u = b - a;
+            float len = u.Normalize();
+            if (len < 2f * r + 0.01f)
+                return NoPieces;
+            var line = new List<Piece>();
+            Split(line, a + u * r, b - u * r, r, HandleSplitM);
+            for (int i = 0; i < line.Count; i++)
+                line[i] = new Piece { A = line[i].A, B = line[i].B, R = r, Handle = true };
+            return line.ToArray();
+        }
+
+        /// <summary>TEST 1038 ("make all weapons touchable"): 0.10 m - sword grips too.</summary>
+        private static readonly float HandleMinM = Math.Max(0f, VrConfig.Float("handle_body_min_m", 0.10f));
+
+        /// <summary>TEST 1038: the VR panel's toggle - whether two-handed weapons' and
+        /// polearms' shafts are solid (their heads always are). Saved as handle_body_two_handed.</summary>
+        internal static bool SolidLongShafts = VrConfig.Bool("handle_body_two_handed", true);
+        private static readonly float HandleSplitM = Math.Max(0.1f, VrConfig.Float("handle_body_split_m", 0.5f));
+
+        /// <summary>
+        /// TEST 915, pure: a blade box (its up axis z, from zBase to zTip) as 1-3
+        /// rows along it at the edges, radius half its thickness: full width up to
+        /// `taper` of the length from the tip, then in to the point; the round ends
+        /// stop at the real tip and edges, not a radius past them.
+        /// </summary>
+        internal static Piece[] BladeRows(float zBase, float zTip, float xLo, float xHi, float yLo, float yHi,
+                                          float minR, float maxR, float splitM, float taper)
+        {
+            if (zTip - zBase < 0.02f)
+                return NoPieces;
+
+            bool xWide = xHi - xLo >= yHi - yLo;
+            float wLo = xWide ? xLo : yLo, wHi = xWide ? xHi : yHi;
+            float tMid = xWide ? 0.5f * (yLo + yHi) : 0.5f * (xLo + xHi);
+            float r = Clamp(0.5f * (xWide ? yHi - yLo : xHi - xLo), minR, maxR);
+            float width = wHi - wLo;
+            float zEnd = zTip - Math.Min(r, 0.5f * (zTip - zBase));
+            float zBend = Math.Max(zBase, zTip - taper * (zTip - zBase));
+
+            Vec3 At(float z, float w) => xWide ? new Vec3(w, tMid, z) : new Vec3(tMid, w, z);
+
+            var list = new List<Piece>();
+            int rows = width - 2f * r <= 0.004f ? 1 : width <= 0.04f ? 2 : 3;
+            for (int row = 0; row < rows; row++)
+            {
+                float f = rows == 1 ? 0.5f : row / (float)(rows - 1);
+                float w = Across(wLo, wHi, r, f);
+                if (zBend > zBase)
+                    Split(list, At(zBase, w), At(zBend, w), r, splitM);
+                Split(list, At(zBend, w), At(zEnd, 0.5f * (wLo + wHi)), r, splitM);
+            }
+
+            return list.ToArray();
+        }
+
+        /// <summary>A row's place across a section: its edge rows touch the real edges.</summary>
+        private static float Across(float lo, float hi, float r, float f) =>
+            hi - lo <= 2f * r ? 0.5f * (lo + hi) : lo + r + (hi - lo - 2f * r) * f;
+
+        private static void Split(List<Piece> list, Vec3 a, Vec3 b, float r, float splitM)
+        {
+            int n = Math.Max(1, (int)Math.Ceiling((b - a).Length / splitM));
+            for (int i = 0; i < n; i++)
+                list.Add(new Piece { A = a + (b - a) * (i / (float)n), B = a + (b - a) * ((i + 1) / (float)n), R = r });
+        }
+
+        private static float Clamp(float v, float lo, float hi) => Math.Max(lo, Math.Min(hi, v));
+
         internal static float Comp(Vec3 v, int axis)
         {
             return axis == 0 ? v.x : (axis == 1 ? v.y : v.z);
@@ -500,7 +878,7 @@ namespace BannerlordVR.VR
                 }
                 else
                 {
-                    WeakGameEntity engine = agent.GetWeaponEntityFromEquipmentSlot(slot.Equipment);
+                    WeakGameEntity engine = agent.SafeGetWeaponEntityFromEquipmentSlot(slot.Equipment);
                     if (!engine.IsValid)
                         return false;
 
@@ -680,9 +1058,26 @@ namespace BannerlordVR.VR
                 if (!shape.Valid)
                     return false;
 
-                plate = PlateIn(world.TransformToParent(meshes[0].Frame), shape);
+                if (shape.Bumps == null)
+                    shape.Bumps = MeasureBumps(itemId, meshes[0], shape);
+
+                MatrixFrame frame = world.TransformToParent(meshes[0].Frame);
+                plate = PlateIn(frame, shape);
                 plate.Bone = -1;
                 plate.Slot = slot;
+                plate.Tiles = TilesIn(frame, itemId, weapon.Item, shape);
+                if (shape.Bumps.Length > 0)
+                {
+                    plate.Bumps = new Piece[shape.Bumps.Length];
+                    for (int i = 0; i < shape.Bumps.Length; i++)
+                        plate.Bumps[i] = new Piece
+                        {
+                            A = frame.TransformToParent(shape.Bumps[i].A),
+                            B = frame.TransformToParent(shape.Bumps[i].B),
+                            R = shape.Bumps[i].R,
+                        };
+                }
+
                 return plate.Valid;
             }
             catch (Exception)
@@ -758,6 +1153,7 @@ namespace BannerlordVR.VR
                 plate = PlateIn(world, shape);
                 plate.Bone = bone;
                 plate.Slot = slot;
+                plate.Tiles = TilesIn(world, itemId, weapon.Item, shape);
                 return true;
             }
             catch (Exception)
@@ -768,6 +1164,105 @@ namespace BannerlordVR.VR
 
         /// <summary>The item-space box through a world frame. A bone frame carries
         /// the agent's scale, so the axes are measured, then made unit.</summary>
+        /// <summary>
+        /// TEST 861: what stands out of a shield's FRONT - its boss - from the
+        /// shown mesh, because the engine's collision body is a flat sheet
+        /// (heavy_horsemans_kite_shield: 16 triangles, 0.000 m deep) and a hilt
+        /// sank into the boss. Each mesh part small against the face that rises
+        /// past it is a bump; a one-part mesh whose face lies along a mesh axis
+        /// gives its front-most extent as one bump at the face's middle. Front is
+        /// the side away from the hand (the mesh's origin).
+        /// </summary>
+        private static Piece[] MeasureBumps(string itemId, MetaMesh meta, PlateShape shape)
+        {
+            var bumps = new List<Piece>();
+            string how = "none";
+            try
+            {
+                Vec3 hand = meta.Frame.TransformToLocal(Vec3.Zero);
+                Vec3 front = Vec3.DotProduct(hand - shape.Centre, shape.N) > 0f ? -shape.N : shape.N;
+                Vec3 allLo = default(Vec3), allHi = default(Vec3);
+                int parts = 0;
+                for (int p = 0; p < meta.MeshCount && p < MaxMeshParts; p++)
+                {
+                    Mesh mesh = meta.SafeGetMeshAtIndex(p);
+                    if (mesh == null)
+                        continue;
+
+                    Vec3 lo = mesh.GetBoundingBoxMin(), hi = mesh.GetBoundingBoxMax();
+                    allLo = parts == 0 ? lo : Vec3.Vec3Min(allLo, lo);
+                    allHi = parts == 0 ? hi : Vec3.Vec3Max(allHi, hi);
+                    parts++;
+                    if (Bump(lo, hi, shape.Centre, shape.A, shape.B, front, shape.HalfA, shape.HalfB, shape.HalfN, 0.45f,
+                             out Piece bump))
+                    {
+                        bumps.Add(bump);
+                        how = "mesh part(s)";
+                    }
+                }
+
+                // One part: its box is the whole shield, usable only when the face
+                // lies along a box axis.
+                if (bumps.Count == 0 && parts > 0 && Aligned(front)
+                    && Bump(allLo, allHi, shape.Centre, shape.A, shape.B, front, shape.HalfA, shape.HalfB, shape.HalfN, 2f,
+                            out Piece whole))
+                {
+                    float r = Math.Min(0.06f, Math.Min(shape.HalfA, shape.HalfB) * 0.3f);
+                    Vec3 top = (whole.A + whole.B) * 0.5f + front * whole.R;
+                    Vec3 centre = shape.Centre + front * (Vec3.DotProduct(top - shape.Centre, front) - r);
+                    bumps.Add(new Piece { A = centre, B = centre, R = r });
+                    how = "the whole mesh's front";
+                }
+            }
+            catch (Exception)
+            {
+                // Without them the flat plate stands.
+            }
+
+            VrLog.Info(string.Format(CultureInfo.InvariantCulture,
+                "TEST 861 shield: '{0}' front bump(s) from {1}: {2}.", itemId, how,
+                bumps.Count == 0 ? "none - the flat plate"
+                    : string.Join(", ", bumps.ConvertAll(b => string.Format(CultureInfo.InvariantCulture,
+                        "{0:F3} m radius, {1:F2} m long", b.R, (b.B - b.A).Length)))));
+            return bumps.ToArray();
+        }
+
+        private static bool Aligned(Vec3 n)
+        {
+            return Math.Max(Math.Abs(n.x), Math.Max(Math.Abs(n.y), Math.Abs(n.z))) > 0.97f;
+        }
+
+        /// <summary>A mesh part's box (lo, hi) as a bump on a plate's front: no
+        /// bigger than `small` of the face either way, within the face, and
+        /// rising at least 1.5 cm past the plate. A capsule along its longer side
+        /// across the face, its front at the box's front. Pure, for the tests.</summary>
+        internal static bool Bump(Vec3 lo, Vec3 hi, Vec3 centre, Vec3 a, Vec3 b, Vec3 front, float halfA, float halfB,
+                                  float halfN, float small, out Piece bump)
+        {
+            bump = default(Piece);
+            Vec3 mid = (lo + hi) * 0.5f, half = (hi - lo) * 0.5f;
+            float extA = Extent(half, a), extB = Extent(half, b), extN = Extent(half, front);
+            float u = Vec3.DotProduct(mid - centre, a), v = Vec3.DotProduct(mid - centre, b);
+            float top = Vec3.DotProduct(mid - centre, front) + extN;
+            if (extA > small * halfA || extB > small * halfB || Math.Abs(u) > halfA || Math.Abs(v) > halfB
+                || top < halfN + 0.015f)
+                return false;
+
+            float r = Math.Max(0.01f, Math.Min(0.06f, Math.Min(Math.Min(extA, extB), top)));
+            Vec3 along = extA >= extB ? a : b;
+            float length = Math.Max(0f, Math.Max(extA, extB) - r);
+            Vec3 at = centre + a * u + b * v + front * (top - r);
+            bump.A = at - along * length;
+            bump.B = at + along * length;
+            bump.R = r;
+            return true;
+        }
+
+        private static float Extent(Vec3 half, Vec3 axis)
+        {
+            return Math.Abs(half.x * axis.x) + Math.Abs(half.y * axis.y) + Math.Abs(half.z * axis.z);
+        }
+
         private static Plate PlateIn(MatrixFrame world, PlateShape shape)
         {
             Vec3 a = world.rotation.TransformToParent(shape.A);
@@ -851,6 +1346,19 @@ namespace BannerlordVR.VR
                 points.Clear();
             }
 
+            // TEST 1610: mods give many shields another shield's body (Realm of Thrones:
+            // lannister_shield on bo_sturgia_shield_a, greyjoy_shield on
+            // bo_battania_large_shield_b) - the plate sat where that other shield
+            // would be and the drawn one let blades in. A body that does not cover the
+            // item's own mesh is stretched onto the mesh's box, keeping its shape and tilt.
+            string fitted = "";
+            if (points.Count >= 3 && Bounds(ItemMeshes(item), out Vec3 meshLo, out Vec3 meshHi)
+                && FitBodyToMesh(points, meshLo, meshHi, round, out string why))
+            {
+                round = 0f;
+                fitted = " stretched onto its own mesh (" + why + ")";
+            }
+
             var shape = new PlateShape();
             string from;
 
@@ -861,7 +1369,7 @@ namespace BannerlordVR.VR
                 shape.HalfB += round;
                 shape.HalfN += round;
                 from = string.Format(CultureInfo.InvariantCulture, "its collision body '{0}' ({1} triangles, {2} "
-                                     + "capsules/spheres)", body, triangles, capsules);
+                                     + "capsules/spheres){3}", body, triangles, capsules, fitted);
             }
             else if (Bounds(ItemMeshes(item), out Vec3 min, out Vec3 max))
             {
@@ -892,6 +1400,10 @@ namespace BannerlordVR.VR
                 return shape;
             }
 
+            // TEST 1610: a flat sheet (0.000 m deep) is a shield's thickness at least,
+            // or a blade sank to its middle plane before it was stopped.
+            shape.HalfN = Math.Max(shape.HalfN, PlateMinHalfN);
+
             float face = Math.Min(shape.HalfA, shape.HalfB) * 2f;
             float length = Math.Max(shape.HalfA, shape.HalfB) * 2f;
             shape.Valid = face >= 0.15f && length <= 2f && shape.HalfN < Math.Min(shape.HalfA, shape.HalfB);
@@ -902,6 +1414,231 @@ namespace BannerlordVR.VR
                 shape.Valid ? "solid to the blade" : "not plate-like - the blade passes it, ShieldStops still blocks"));
 
             return shape;
+        }
+
+        private static readonly float PlateMinHalfN = Math.Max(0f, VrConfig.Float("shield_plate_min_half_m", 0.03f));
+        private static readonly bool TilesOn = VrConfig.Bool("shield_tiles", false);
+        private static readonly float TileM = Math.Max(0.04f, VrConfig.Float("shield_tile_m", 0.10f));
+
+        /// <summary>TEST 1616: the shape's tiles through a world frame, measured once per item.</summary>
+        private static Plate[] TilesIn(MatrixFrame world, string itemId, ItemObject item, PlateShape shape)
+        {
+            if (!TilesOn)
+                return null;
+            if (shape.Tiles == null)
+                shape.Tiles = MeasureTiles(itemId, item, shape);
+            if (shape.Tiles.Length == 0)
+                return null;
+            var tiles = new Plate[shape.Tiles.Length];
+            for (int i = 0; i < tiles.Length; i++)
+                tiles[i] = PlateIn(world, shape.Tiles[i]);
+            return tiles;
+        }
+
+        /// <summary>
+        /// TEST 1616 ("the sword goes into the shield"): vanilla shields are curved - an
+        /// oval's planks bow 10-20 cm, the edges toward the bearer - and their collision
+        /// bodies are flat sheets: the flat plate stopped a blade at its middle plane while
+        /// the drawn edges came up to meet it. The item's own triangles (a fresh copy,
+        /// never drawn - TEST 912's read of drawn meshes hid them) are sampled every
+        /// shield_tile_m * 0.4 and binned over the face, shield_tile_m a cell: each cell
+        /// with any surface is a box from its back-most to its front-most point. Empty
+        /// cells (a kite's narrow foot) stay open. Once per item.
+        /// </summary>
+        private static PlateShape[] MeasureTiles(string itemId, ItemObject item, PlateShape shape)
+        {
+            var pts = new List<Vec3>(4096);
+            int triangles = 0;
+            try
+            {
+                foreach (MetaMesh meta in ItemMeshes(item))
+                {
+                    for (int i = 0; i < meta.MeshCount && i < MaxMeshParts; i++)
+                    {
+                        Mesh m = meta.SafeGetMeshAtIndex(i);
+                        Material material = m?.GetMaterial();
+                        if (m == null || material == null || (m.Name ?? string.Empty).Contains(".lod"))
+                        {
+                            VrHandMesh.Release(material);
+                            VrHandMesh.Release(m);
+                            continue;
+                        }
+
+                        Mesh tmp = Mesh.CreateMeshWithMaterial(material);
+                        VrHandMesh.Release(material);
+                        ManagedMeshEditOperations ops = ManagedMeshEditOperations.Create(tmp);
+                        try
+                        {
+                            ops.AddMesh(m, MatrixFrame.Identity);
+                            int count = VrDrawnBow.VertexCount(ops);
+                            int[] face = count > 0 ? VrDrawnBow.FaceVertices(ops, count) : null;
+                            if (face != null)
+                            {
+                                MatrixFrame local = meta.Frame.TransformToParent(m.GetLocalFrame());
+                                var v = new Vec3[count];
+                                for (int k = 0; k < count; k++)
+                                    v[k] = local.TransformToParent(ops.GetPositionOfVertex(k));
+                                for (int f = 0; f + 2 < face.Length && pts.Count < 200000; f += 3, triangles++)
+                                    Sample(pts, v[face[f]], v[face[f + 1]], v[face[f + 2]], TileM * 0.4f, 0);
+                            }
+                            ops.FinalizeEditing();
+                        }
+                        finally
+                        {
+                            VrHandMesh.Release(ops);
+                            VrHandMesh.Release(tmp);
+                            VrHandMesh.Release(m);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                VrLog.Warn("TEST 1616 shield '" + itemId + "': reading its triangles failed - the flat plate stands. " + ex.Message);
+                pts.Clear();
+            }
+
+            PlateShape[] tiles = pts.Count < 3 ? new PlateShape[0]
+                : Tiles(pts, shape.Centre, shape.A, shape.B, shape.N, TileM, PlateMinHalfN);
+            float deepest = 0f;
+            foreach (PlateShape t in tiles)
+                deepest = Math.Max(deepest, t.HalfN * 2f);
+            VrLog.Info(string.Format(CultureInfo.InvariantCulture,
+                "TEST 1616 shield '{0}': {1} triangles, {2} sample points -> {3} tile(s) of {4:F2} m, the deepest {5:F3} m "
+                + "(the flat plate was {6:F3} m){7}.", itemId, triangles, pts.Count, tiles.Length, TileM, deepest,
+                shape.HalfN * 2f, tiles.Length == 0 ? " - none, the flat plate stands" : ""));
+            return tiles;
+        }
+
+        /// <summary>A triangle's corners and middle, split in four until no edge is longer than `edge`.</summary>
+        private static void Sample(List<Vec3> pts, Vec3 a, Vec3 b, Vec3 c, float edge, int depth)
+        {
+            float longest = Math.Max((b - a).Length, Math.Max((c - b).Length, (a - c).Length));
+            if (longest > edge && depth < 6)
+            {
+                Vec3 ab = (a + b) * 0.5f, bc = (b + c) * 0.5f, ca = (c + a) * 0.5f;
+                Sample(pts, a, ab, ca, edge, depth + 1);
+                Sample(pts, ab, b, bc, edge, depth + 1);
+                Sample(pts, ca, bc, c, edge, depth + 1);
+                Sample(pts, ab, bc, ca, edge, depth + 1);
+                return;
+            }
+            pts.Add(a);
+            pts.Add(b);
+            pts.Add(c);
+            pts.Add((a + b + c) * (1f / 3f));
+        }
+
+        /// <summary>TEST 1616: surface points binned over the face (axes a, b; normal n
+        /// through `centre`), `cell` metres a side: one box per cell that has any, from
+        /// its back-most to its front-most point (at least `minHalfN` either side). Pure,
+        /// for the tests.</summary>
+        internal static PlateShape[] Tiles(List<Vec3> pts, Vec3 centre, Vec3 a, Vec3 b, Vec3 n, float cell, float minHalfN)
+        {
+            float uLo = float.MaxValue, uHi = float.MinValue, vLo = float.MaxValue, vHi = float.MinValue;
+            foreach (Vec3 p in pts)
+            {
+                Vec3 d = p - centre;
+                float u = Vec3.DotProduct(d, a), v = Vec3.DotProduct(d, b);
+                uLo = Math.Min(uLo, u); uHi = Math.Max(uHi, u);
+                vLo = Math.Min(vLo, v); vHi = Math.Max(vHi, v);
+            }
+
+            int ga = Math.Max(1, Math.Min(12, (int)Math.Ceiling((uHi - uLo) / cell)));
+            int gb = Math.Max(1, Math.Min(12, (int)Math.Ceiling((vHi - vLo) / cell)));
+            float sa = Math.Max(1e-3f, (uHi - uLo) / ga), sb = Math.Max(1e-3f, (vHi - vLo) / gb);
+            var lo = new float[ga * gb];
+            var hi = new float[ga * gb];
+            var any = new bool[ga * gb];
+            foreach (Vec3 p in pts)
+            {
+                Vec3 d = p - centre;
+                int ia = Math.Max(0, Math.Min(ga - 1, (int)((Vec3.DotProduct(d, a) - uLo) / sa)));
+                int ib = Math.Max(0, Math.Min(gb - 1, (int)((Vec3.DotProduct(d, b) - vLo) / sb)));
+                int k = ia * gb + ib;
+                float h = Vec3.DotProduct(d, n);
+                lo[k] = any[k] ? Math.Min(lo[k], h) : h;
+                hi[k] = any[k] ? Math.Max(hi[k], h) : h;
+                any[k] = true;
+            }
+
+            var tiles = new List<PlateShape>();
+            for (int ia = 0; ia < ga; ia++)
+                for (int ib = 0; ib < gb; ib++)
+                {
+                    int k = ia * gb + ib;
+                    if (!any[k])
+                        continue;
+                    float u = uLo + (ia + 0.5f) * sa, v = vLo + (ib + 0.5f) * sb;
+                    tiles.Add(new PlateShape
+                    {
+                        Valid = true, A = a, B = b, N = n,
+                        Centre = centre + a * u + b * v + n * (0.5f * (lo[k] + hi[k])),
+                        HalfA = 0.5f * sa, HalfB = 0.5f * sb,
+                        HalfN = Math.Max(minHalfN, 0.5f * (hi[k] - lo[k])),
+                    });
+                }
+            return tiles.ToArray();
+        }
+
+        /// <summary>
+        /// TEST 1610: a collision body that misses its item's mesh box (an edge more
+        /// than 5 cm or 10% off along a face axis - one over 15 cm) is stretched axis by
+        /// axis onto the mesh box. A flat axis of the body (under 2 cm) keeps its depth,
+        /// moved to the mesh's middle only when it lies outside the mesh. `round` (the
+        /// capsules' radius) counts in the body's box. False when it already fits.
+        /// Pure, for the tests.
+        /// </summary>
+        internal static bool FitBodyToMesh(List<Vec3> points, Vec3 meshLo, Vec3 meshHi, float round, out string why)
+        {
+            why = "";
+            if (points == null || points.Count < 3)
+                return false;
+
+            var lo = new float[3];
+            var hi = new float[3];
+            for (int k = 0; k < 3; k++)
+            {
+                lo[k] = float.MaxValue;
+                hi[k] = float.MinValue;
+            }
+            foreach (Vec3 p in points)
+                for (int k = 0; k < 3; k++)
+                {
+                    lo[k] = Math.Min(lo[k], p[k]);
+                    hi[k] = Math.Max(hi[k], p[k]);
+                }
+
+            float worst = 0f;
+            for (int k = 0; k < 3; k++)
+            {
+                float size = meshHi[k] - meshLo[k];
+                if (size < 0.15f)
+                    continue;
+                float off = Math.Max(Math.Abs(lo[k] - round - meshLo[k]), Math.Abs(hi[k] + round - meshHi[k]));
+                if (off > Math.Max(0.05f, 0.1f * size))
+                    worst = Math.Max(worst, off);
+            }
+            if (worst <= 0f)
+                return false;
+
+            var c = new float[3];
+            for (int i = 0; i < points.Count; i++)
+            {
+                Vec3 p = points[i];
+                for (int k = 0; k < 3; k++)
+                {
+                    float body = hi[k] - lo[k], mid = 0.5f * (lo[k] + hi[k]);
+                    if (body < 0.02f)
+                        c[k] = mid >= meshLo[k] && mid <= meshHi[k] ? p[k] : p[k] - mid + 0.5f * (meshLo[k] + meshHi[k]);
+                    else
+                        c[k] = meshLo[k] + (p[k] - lo[k]) * ((meshHi[k] - meshLo[k]) / body);
+                }
+                points[i] = new Vec3(c[0], c[1], c[2]);
+            }
+
+            why = string.Format(CultureInfo.InvariantCulture, "an edge was {0:F2} m off the mesh", worst);
+            return true;
         }
 
         /// <summary>
@@ -1263,7 +2000,7 @@ namespace BannerlordVR.VR
                 }
 
                 world = entity.GetGlobalFrame().TransformToParent(
-                    skeleton.GetBoneEntitialFrameWithIndex(bone));
+                    skeleton.SafeGetBoneEntitialFrameWithIndex(bone));
                 return true;
             }
             catch (Exception)

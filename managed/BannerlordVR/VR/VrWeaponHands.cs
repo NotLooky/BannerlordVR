@@ -102,9 +102,59 @@ namespace BannerlordVR.VR
         private static readonly bool[] _posed = new bool[2];
         private static readonly MatrixFrame[] _posedWorld = new MatrixFrame[2];
 
+        // TEST 960: per hand, the weapon role it holds (-1 none), and whether it is
+        // drawn turned by its held-hand pose - then _shownWorld is where it was
+        // drawn and _posedWorld where the weapon is placed from.
+        private static readonly int[] _holds = { -1, -1 };
+        private static readonly bool[] _shifted = new bool[2];
+        private static readonly MatrixFrame[] _shownWorld = new MatrixFrame[2];
+
+        // TEST 961: per controller (0 left, 1 right), the unshifted hand bone in the
+        // drawn one's frame, and the pose that made it - the finger bake closes
+        // on the weapon where it is, keyed on the pose (the measured frame wobbles).
+        private static readonly bool[] _hasShift = new bool[2];
+        private static readonly MatrixFrame[] _handShift = new MatrixFrame[2];
+        private static readonly MatrixFrame[] _shiftPose = new MatrixFrame[2];
+
+        internal static int HeldWeapon(int hand) => _holds[hand];
+
+        // TEST 962: per hand, the hand bone in its target's frame, measured after
+        // each solve that reached (Drive sets _solved) - what turns a hand placed
+        // by its BONE (the crossbow's stock hold) into the target the arm takes.
+        private static readonly bool[] _solved = new bool[2];
+        private static readonly bool[] _haveBoneInTarget = new bool[2];
+        private static readonly MatrixFrame[] _boneInTarget = new MatrixFrame[2];
+
+        internal static bool TryBoneInTarget(HandRole hand, out MatrixFrame boneInTarget)
+        {
+            boneInTarget = _boneInTarget[(int)hand];
+            return _haveBoneInTarget[(int)hand];
+        }
+
+        internal static bool TryHandShift(int controller, out MatrixFrame shift, out MatrixFrame pose)
+        {
+            shift = _handShift[controller];
+            pose = _shiftPose[controller];
+            return _hasShift[controller];
+        }
+
+        /// <summary>TEST 960: a bone of a hand drawn at <paramref name="shown"/>, back
+        /// where it is with the hand at <paramref name="posed"/>. Pure; the math
+        /// tests call it.</summary>
+        internal static MatrixFrame Unshift(MatrixFrame posed, MatrixFrame shown, MatrixFrame bone)
+            => posed.TransformToParent(shown.TransformToLocalNonOrthogonal(bone));
+
+        private static readonly UIntPtr[] _heldSkeleton = new UIntPtr[2];
+        private static readonly sbyte[,] _heldBones = new sbyte[2, 6];
+        private static readonly MatrixFrame[,] _heldLocal = new MatrixFrame[2, 6];
+        private static readonly VrHandSlot[] _heldSlot = new VrHandSlot[2];
+        private static readonly bool[] _haveHeld = new bool[2];
+
         // Paused: which hands the last unpaused tick posed, and the clock that
         // tells a stopped mission from a ticking one.
         private static readonly bool[] _posedLast = new bool[2];
+        private static readonly VrBodyFreeze.Pose _enginePose = new VrBodyFreeze.Pose();
+        private static Agent _enginePoseAgent;
         private static float _missionTime = -1f;
         private static long _missionTimeMovedAt;
         private static bool _loggedPause;
@@ -186,11 +236,28 @@ namespace BannerlordVR.VR
                 VrGrip.Read(ref input, battle: true);
                 DescribeSkeletonOnce(skeleton);
 
+                // PAUSED, LIVE ARMS. The engine stops animating the skeleton while
+                // paused, so it still carries our last pose and every pass would
+                // stack on it. The engine's own pose from the last ticking frame goes
+                // back first; then everything poses as usual - arms, hands and weapons
+                // follow the controllers over a body that stays where it was.
+                bool paused = Paused();
+                bool pausedLive = paused && _enginePose.Fits(skeleton) && ReferenceEquals(_enginePoseAgent, agent);
+                if (pausedLive)
+                {
+                    _enginePose.Restore(skeleton);
+                    skeleton.UpdateEntitialFramesFromLocalFrames();
+                }
+
                 // TEST 384: the idle hold, before ANYTHING reads the bones - while
                 // held, the engine has stopped animating and the skeleton still
                 // carries our last pose, so the reference pose goes back first.
                 VrBodyFreeze.Idle(agent, entity, skeleton);
                 VrBodyFreeze.Cloth(agent, entity);
+
+                // The pose a pause puts back: the animation's, before anything of ours.
+                if (!paused && _enginePose.Take(skeleton))
+                    _enginePoseAgent = agent;
 
                 // Before anything is written this frame, so it sees the bones as
                 // the animation left them. See VrArmSeam for what it is asking.
@@ -225,7 +292,7 @@ namespace BannerlordVR.VR
                 // decides to place the root itself.
                 sbyte root = RootBone(skeleton);
                 MatrixFrame rootPlaced = root >= 0
-                    ? skeleton.GetBoneEntitialFrameWithIndex(root)
+                    ? skeleton.SafeGetBoneEntitialFrameWithIndex(root)
                     : MatrixFrame.Identity;
 
                 // The body goes away here rather than in its own tick, because this
@@ -282,10 +349,12 @@ namespace BannerlordVR.VR
 
                 // TEST 512: at a machine, the animated hands are its handles.
                 VrSiege.Learn(agent, entity, skeleton, main, off);
+                VrHelm.Learn(entity, skeleton, main, off);   // TEST 1641: the game's own tiller grip
 
                 MatrixFrame agentGlobal = entity.GetGlobalFrame();
 
-                // PAUSED: HOLD THE LAST POSE.
+                // PAUSED WITHOUT AN ENGINE POSE TO PUT BACK: HOLD THE LAST POSE.
+                // (With one, pausedLive above, the pose runs as usual.)
                 //
                 // AfterMissionTick runs every frame, paused or not, but the engine
                 // stops animating the skeleton while paused - so every pass below
@@ -294,11 +363,12 @@ namespace BannerlordVR.VR
                 // (user, 2026-10-02; the arm solve's own stretch guard names the
                 // same thing). Nothing is written: the bones keep the last pose
                 // the game drew, and the weapons are kept on it.
-                if (Paused())
+                if (paused && !pausedLive)
                 {
                     _posed[0] = _posedLast[0];
                     _posed[1] = _posedLast[1];
                     DriveWeapons(agent, visuals, skeleton, agentGlobal, main, off);
+                    PlaceHeldAmmo(skeleton, agentGlobal, main, off);
                     return;
                 }
 
@@ -374,7 +444,7 @@ namespace BannerlordVR.VR
                 if (pinned && VrUpperBody.HasUprightRoot)
                     rootWanted = VrUpperBody.UprightRoot;
 
-                bool body = VrBodyIk.Apply(visuals, skeleton, frozen, ref rootWanted);
+                bool body = VrBodyIk.Apply(visuals, skeleton, frozen, ref rootWanted, physicalInput);
 
                 if (frozen || pinned || body)
                 {
@@ -406,13 +476,19 @@ namespace BannerlordVR.VR
                 // tracking while the other one samples, which is what makes a
                 // mission-start pass on one hand invisible instead of a two-second
                 // freeze of both.
-                // TEST 309: what each hand holds and how much it weighs, before
-                // VrTwoHand reads the off hand's (trailed) target.
+                // Resolve the load before either hand requests its weighted target.
                 VrWeight.BeginTick(agent, main, off);
+                SendPrediction();
 
                 // TEST 304: the off-hand trigger takes hold of a two-handed weapon
                 // or lets go, before either hand is driven.
                 VrTwoHand.Tick(agent, input, main, off, skeleton);
+
+                // TEST 960: which weapon each hand holds, for its held-hand pose.
+                VrFingers.Classify(main, off, out VrFingers.Grip mainGrip, out VrFingers.Grip offGrip,
+                                   out bool offCarries, out bool twoHand);
+                _holds[0] = VrFingers.Holds(mainGrip) ? 0 : -1;
+                _holds[1] = !VrFingers.Holds(offGrip) ? -1 : offCarries || twoHand ? 0 : 1;
 
                 bool posed = Drive(agent, visuals, input, skeleton, agentGlobal, main);
                 posed |= Drive(agent, visuals, input, skeleton, agentGlobal, off);
@@ -445,19 +521,32 @@ namespace BannerlordVR.VR
                 for (int i = 0; i < _pendingCount; i++)
                     VrArmSeam.AfterWrite(skeleton, _pendingBone[i], _pendingWanted[i]);
 
+                for (int i = 0; i < 2; i++)
+                {
+                    VrHandSlot slot = i == 0 ? main : off;
+                    BvrHandState hand = slot.Controller == VrHand.Left ? input.Left : input.Right;
+                    if (!slot.Valid || !_posed[(int)slot.Role] || hand.IsActive == 0)
+                        continue;
+                    VrArmBones.TryChainForHand(agent, visuals, skeleton, slot.Bone, out VrArmChain heldChain);
+                    RememberPose(skeleton, slot, heldChain);
+                }
+
                 // The weapons, now that the bones are this frame's: TEST 228's
                 // own entity is placed from the hand bone, and a hand that was
                 // not posed this tick has its item given back.
                 DriveWeapons(agent, visuals, skeleton, agentGlobal, main, off);
+                PlaceHeldAmmo(skeleton, agentGlobal, main, off);
 
                 // TEST 480: finger0 only now - the weapons above were placed from
                 // the animation's finger0, so no grip or tuned pose moves.
                 VrFingers.AfterWeapons(skeleton, physicalInput, main, off);
                 VrHandMesh.Tick(entity, skeleton, main, off);
+                VrWorldCollide.Learn(agent, skeleton, agentGlobal, main, off);
 
                 TraceAlignment(agent, skeleton, agentGlobal);
                 VrBodyIk.ProbeFit(agent, visuals, skeleton);
                 VrBodyIk.ProbeJitter(agent, visuals, skeleton);
+                VrBodyHide.ProbeShoulders(agent, visuals, skeleton);   // TEST 825
 
                 if (!_loggedDriving)
                 {
@@ -537,7 +626,7 @@ namespace BannerlordVR.VR
                 _missionTimeMovedAt = now;
             }
 
-            bool paused = MBCommon.IsPaused
+            bool paused = MBCommon.IsPaused || VrPausedFrame.Idle
                           || now - _missionTimeMovedAt > System.Diagnostics.Stopwatch.Frequency / 4;
 
             if (paused && !_loggedPause)
@@ -624,20 +713,20 @@ namespace BannerlordVR.VR
 
                 sbyte root = RootBone(skeleton);
                 MatrixFrame rootBefore = root >= 0
-                    ? skeleton.GetBoneEntitialFrameWithIndex(root)
+                    ? skeleton.SafeGetBoneEntitialFrameWithIndex(root)
                     : MatrixFrame.Identity;
                 MatrixFrame headBefore = head >= 0
-                    ? skeleton.GetBoneEntitialFrameWithIndex(head)
+                    ? skeleton.SafeGetBoneEntitialFrameWithIndex(head)
                     : MatrixFrame.Identity;
 
                 // ---- the experiment ------------------------------------------------
                 skeleton.UpdateEntitialFramesFromLocalFrames();
 
                 MatrixFrame rootAfter = root >= 0
-                    ? skeleton.GetBoneEntitialFrameWithIndex(root)
+                    ? skeleton.SafeGetBoneEntitialFrameWithIndex(root)
                     : MatrixFrame.Identity;
                 MatrixFrame headAfter = head >= 0
-                    ? skeleton.GetBoneEntitialFrameWithIndex(head)
+                    ? skeleton.SafeGetBoneEntitialFrameWithIndex(head)
                     : MatrixFrame.Identity;
 
                 // Put it back before anyone else reads the skeleton. The rebuild
@@ -704,19 +793,22 @@ namespace BannerlordVR.VR
         private static bool Drive(Agent agent, MBAgentVisuals visuals, BvrInputState input,
                                   Skeleton skeleton, MatrixFrame agentGlobal, VrHandSlot slot)
         {
-            if (!slot.Valid || !TryController(input, slot, out MatrixFrame world))
+            if (!slot.Valid)
                 return false;
+            HandRole calib = VrHandSlots.Side(slot.Role);
+            if (!TryController(input, slot, out MatrixFrame world))
+                return !VrHandCalibration.SamplingFor(calib) && HoldPose(skeleton, slot);
 
-            if (VrHandCalibration.SamplingFor(slot.Role))
+            if (VrHandCalibration.SamplingFor(calib))
             {
                 // Left on its animation on purpose - that is the thing being
                 // measured. One frame of the hand where the game put it is not
                 // something anyone can see; two seconds of it is the price of a
                 // calibration that does not disagree with itself.
                 MatrixFrame animated = agentGlobal.TransformToParent(
-                    skeleton.GetBoneEntitialFrameWithIndex(slot.Bone));
+                    skeleton.SafeGetBoneEntitialFrameWithIndex(slot.Bone));
 
-                VrHandCalibration.Observe(slot.Role, world, animated);
+                VrHandCalibration.Observe(calib, world, animated);
 
                 // The same window is the only chance to measure where the weapon
                 // sits relative to the bone: after this the weapon's frame is ours
@@ -729,7 +821,7 @@ namespace BannerlordVR.VR
             // Posing through a default grip would snap the hand to the controller
             // with an arbitrary rotation, which looks like a bug and is one - the
             // grip is not "no rotation", it is "not yet known".
-            if (!VrHandCalibration.TryGrip(slot.Role, out MatrixFrame grip))
+            if (!VrHandCalibration.TryGrip(calib, out MatrixFrame grip))
                 return false;
 
             // THE MESH BINDING, MEASURED HERE RATHER THAN IN THE CALIBRATION WINDOW.
@@ -753,44 +845,58 @@ namespace BannerlordVR.VR
             if (!VrWeaponEntity.HasBinding(slot.Role))
             {
                 MatrixFrame animatedBone = agentGlobal.TransformToParent(
-                    skeleton.GetBoneEntitialFrameWithIndex(slot.Bone));
+                    skeleton.SafeGetBoneEntitialFrameWithIndex(slot.Bone));
 
                 ObserveBinding(agent, slot, animatedBone);
             }
 
+            VrBow.LockController(slot.Controller, ref world);     // TEST 1250: drawing, the hand's turn is locked
             MatrixFrame controller = world;
             world = Calibrated(world, grip, slot.Role);
 
-            // TEST 309: the hand trails the controller by what it holds - before
-            // the two-hand steer, so the frame VrTwoHand latches is the one the
-            // weapon is drawn from.
+            // TEST 1240: a held arrow's old controller spot, in the hand bone's frame -
+            // through the grip calibration only. Not via `world`: its body offset
+            // (grip_adjust_*) is in the BODY's axes, so it turned against the hand and
+            // slid the arrow a few cm along the fist as the hand rotated (1240b).
+            BvrHandState pad = slot.Controller == VrHand.Left ? input.Left : input.Right;
+            _ammoInHand[(int)slot.Controller] = grip.TransformToLocalNonOrthogonal(
+                VrAmmoPose.DefaultInGrip(controller, VrCameraDriver.StageToHand(pad.AimOrientation, pad.AimPosition)));
             VrWeight.Follow(slot.Role, ref world);
 
-            // TEST 304: a weapon held in both hands. The main hand turns so the
-            // blade runs through the off hand; the off fist goes onto the shaft.
+            // Keep the grab pose and both fists on the same weighted weapon frame.
             if (slot.Role == HandRole.Main)
                 VrTwoHand.AdjustMain(ref world);
             else
                 VrTwoHand.AdjustOff(ref world, controller);
 
-            // TEST 375: the right hand on a two-handed crossbow stays where it took the stock.
+            // Interaction constraints follow weight; they define where a held object stops the hand.
             VrCrossbow.AdjustHand(slot.Role, ref world);
-
-            // TEST 465: at full draw the string hand stays where the string stopped.
             VrBow.AdjustHand(slot.Controller, ref world);
-
-            // TEST 473b: the hand on the tiller stays on its handle.
-            VrHelm.AdjustHand(slot.Controller, ref world);
-
-            // TEST 511/512: a hand on a ladder or a siege machine stays on it.
+            VrHelm.AdjustHand(slot.Controller, ref world, controller);
             VrLadder.AdjustHand(slot.Controller, ref world);
+            VrNet.AdjustHand(slot.Controller, ref world);
             VrSiege.AdjustHand(slot.Controller, ref world);
-
-            // TEST 316/317: an enemy's shield or body stops the weapon - the hand
-            // you see stays with it while the controller carries on. The off fist
-            // on a two-handed shaft follows the corrected weapon.
-            if (VrCollide.Resolve(slot.Role, ref world) && slot.Role == HandRole.Main)
+            bool moved = VrCollide.Resolve(slot.Role, ref world);
+            // TEST 831/832: the world is solid - last, so nothing drawn is ever inside it.
+            moved |= VrWorldCollide.Resolve(slot, ref world);
+            if (moved && slot.Role == HandRole.Main)
                 VrTwoHand.Redrawn(world);
+            VrCollide.Settle(slot.Role, world);
+
+            // TEST 960: the held-hand pose turns the hand drawn on the weapon, last,
+            // so nothing physical sees it; DriveOneWeapon takes it back off the
+            // bones it places the weapon from.
+            int side = (int)slot.Role;
+            MatrixFrame weaponWorld = world;
+            _shifted[side] = false;
+            MatrixFrame handPose = MatrixFrame.Identity;
+            if ((_holds[side] >= 0 && VrSkinnedWeapon.TryHandPose(slot.Role, (HandRole)_holds[side], out handPose))
+                || VrAmmoPose.TryHandPose(slot.Controller, out handPose))     // TEST 1240: holding an arrow or bolt
+            {
+                world = world.TransformToParent(handPose);
+                _shifted[side] = true;
+                _shiftPose[(int)slot.Controller] = handPose;
+            }
 
             // world -> agent entity. Entitial space is where the arm is solved, and
             // it is also the space SetBoneLocalFrame's parent walk starts from.
@@ -811,6 +917,7 @@ namespace BannerlordVR.VR
             // two errors partly cancelled. Drawing the arm is what took the cancel
             // away.
             MatrixFrame inAgent = agentGlobal.TransformToLocalNonOrthogonal(world);
+            VrWorldCollide.AgentFrame = agentGlobal;   // TEST 858: the arm solve's space, for its world check
 
             // And the rotation comes back carrying 1/scale, which is an artifact
             // rather than anything real.
@@ -843,9 +950,12 @@ namespace BannerlordVR.VR
 
             if (!solved)
             {
+                if (chain.Valid)
+                    inAgent = VrArmIk.WristTarget(inAgent, chain);
+
                 // Same correction as above: a bone frame carries scale too, so the
                 // transpose is not its inverse.
-                MatrixFrame parentFrame = skeleton.GetBoneEntitialFrameWithIndex(slot.Parent);
+                MatrixFrame parentFrame = skeleton.SafeGetBoneEntitialFrameWithIndex(slot.Parent);
                 MatrixFrame local = parentFrame.TransformToLocalNonOrthogonal(inAgent);
 
                 skeleton.SetBoneLocalFrame(slot.Bone, local);
@@ -857,7 +967,7 @@ namespace BannerlordVR.VR
             if (_pendingCount < _pendingBone.Length)
             {
                 _pendingBone[_pendingCount] = slot.Bone;
-                _pendingWanted[_pendingCount] = inAgent;
+                _pendingWanted[_pendingCount] = solved ? VrArmIk.WristTarget(inAgent, chain) : inAgent;
                 _pendingWorld[_pendingCount] = world;
 
                 // The bone that is supposed to end up ON the controller. Once the
@@ -865,7 +975,7 @@ namespace BannerlordVR.VR
                 // the hand - measuring the hand against the controller would now
                 // report the offset itself as an error.
                 _pendingGripBone[_pendingCount] =
-                    (solved && chain.Item >= 0) ? chain.Item : slot.Bone;
+                    (chain.Valid && chain.Item >= 0) ? chain.Item : slot.Bone;
 
                 _pendingCount++;
             }
@@ -875,8 +985,48 @@ namespace BannerlordVR.VR
             // only reads this frame's pose once that has run. All that happens
             // here is remembering the hand as posed, and the frame the entity
             // drive would use if the skinning declines.
-            _posed[(int)slot.Role] = true;
-            _posedWorld[(int)slot.Role] = world;
+            _posed[side] = true;
+            _posedWorld[side] = weaponWorld;
+            _shownWorld[side] = world;
+            _solved[side] = true;
+            return true;
+        }
+
+        internal static void RememberPose(Skeleton skeleton, VrHandSlot slot, VrArmChain chain)
+        {
+            int side = (int)slot.Role;
+            _heldBones[side, 0] = chain.Valid ? chain.Clavicle : (sbyte)-1;
+            _heldBones[side, 1] = chain.Valid ? chain.Upper : (sbyte)-1;
+            _heldBones[side, 2] = chain.Valid ? chain.UpperTwist : (sbyte)-1;
+            _heldBones[side, 3] = chain.Valid ? chain.Fore : (sbyte)-1;
+            _heldBones[side, 4] = chain.Valid ? chain.ForeTwist : (sbyte)-1;
+            _heldBones[side, 5] = slot.Bone;
+            for (int i = 0; i < 6; i++)
+            {
+                sbyte bone = _heldBones[side, i];
+                if (bone < 0) continue;
+                sbyte parent = skeleton.GetParentBoneIndex(bone);
+                MatrixFrame frame = skeleton.SafeGetBoneEntitialFrameWithIndex(bone);
+                _heldLocal[side, i] = parent < 0 ? frame
+                    : skeleton.SafeGetBoneEntitialFrameWithIndex(parent).TransformToLocalNonOrthogonal(frame);
+                _heldLocal[side, i].rotation.Orthonormalize();
+            }
+            _heldSkeleton[side] = skeleton.Pointer;
+            _heldSlot[side] = slot;
+            _haveHeld[side] = true;
+        }
+
+        internal static bool HoldPose(Skeleton skeleton, VrHandSlot slot)
+        {
+            int side = (int)slot.Role;
+            if (!_haveHeld[side] || _heldSkeleton[side] != skeleton.Pointer
+                || _heldSlot[side].Bone != slot.Bone || _heldSlot[side].Controller != slot.Controller)
+                return false;
+            // Reapply the last solved joints; returning to animation or re-solving inferred tracking can flip the arm.
+            for (int i = 0; i < 6; i++)
+                if (_heldBones[side, i] >= 0)
+                    skeleton.SetBoneLocalFrame(_heldBones[side, i], _heldLocal[side, i]);
+            _posed[side] = true;
             return true;
         }
 
@@ -923,7 +1073,7 @@ namespace BannerlordVR.VR
                 for (int i = 0; i < _pendingCount; i++)
                 {
                     MatrixFrame landed = agentGlobal.TransformToParent(
-                        skeleton.GetBoneEntitialFrameWithIndex(_pendingGripBone[i]));
+                        skeleton.SafeGetBoneEntitialFrameWithIndex(_pendingGripBone[i]));
 
                     Vec3 miss = body.TransformToLocal(landed.origin - _pendingWorld[i].origin);
 
@@ -955,7 +1105,7 @@ namespace BannerlordVR.VR
             if (slot.Equipment == EquipmentIndex.None)
                 return;
 
-            WeakGameEntity weapon = agent.GetWeaponEntityFromEquipmentSlot(slot.Equipment);
+            WeakGameEntity weapon = agent.SafeGetWeaponEntityFromEquipmentSlot(slot.Equipment);
             if (!weapon.IsValid)
                 return;
 
@@ -978,7 +1128,7 @@ namespace BannerlordVR.VR
         {
             MatrixFrame world = controller.TransformToParent(grip);
 
-            Vec3 bodyOffset = VrHandCalibration.BodyOffset(role);
+            Vec3 bodyOffset = VrHandCalibration.BodyOffset(VrHandSlots.Side(role));
             if (bodyOffset.LengthSquared > 1e-8f)
                 world.origin += VrCameraDriver.Anchor.rotation.TransformToParent(bodyOffset);
 
@@ -990,17 +1140,31 @@ namespace BannerlordVR.VR
         /// present and read here from whichever buffer it wrote last; the threads
         /// run in parallel, so a game frame could get the last one's sample again
         /// and the next jump two. Now located once per game frame on this thread.
-        /// hand_latch = 0 goes back; hand_lead_frames is how far ahead of this
-        /// moment (display periods) - a game frame is drawn a frame after it poses.</summary>
+        /// hand_latch = 0 goes back; zero lead requests the controller's current
+        /// pose rather than predicting a flick beyond the real hand.</summary>
+        /// <summary>TEST 827: "at low fps a flick overshoots". The runtime's display
+        /// prediction extrapolates each controller over the whole frame latency;
+        /// a hand holding something is capped at hand_predict_ms past now, a bare
+        /// hand at hand_predict_bare_ms (below 0 = the full prediction, as before).</summary>
+        private static void SendPrediction()
+        {
+            bool mainHolds = VrWeight.Holds(HandRole.Main), offHolds = VrWeight.Holds(HandRole.Off);
+            bool leftHolds = VrHandSlots.MainController == VrHand.Left ? mainHolds : offHolds;
+            bool rightHolds = VrHandSlots.MainController == VrHand.Right ? mainHolds : offHolds;
+            NativeMethods.bvr_set_hand_predict(leftHolds ? PredictHeldMs : PredictBareMs,
+                                               rightHolds ? PredictHeldMs : PredictBareMs);
+        }
+
+        private static readonly float PredictHeldMs = VrConfig.Float("hand_predict_ms", 10f);
+        private static readonly float PredictBareMs = VrConfig.Float("hand_predict_bare_ms", -1f);
+
         internal static void LatchInput()
         {
             if (HandLatch)
-                NativeMethods.bvr_latch_input(HandLeadFrames);
+                NativeMethods.bvr_latch_input(0f);
         }
 
         private static readonly bool HandLatch = VrConfig.Bool("hand_latch", true);
-        private static readonly float HandLeadFrames =
-            Math.Max(0f, Math.Min(3f, VrConfig.Float("hand_lead_frames", 1f)));
 
         /// <summary>TEST 318: where this controller's hand is drawn - the calibrated
         /// palm the arm is driven to - for the body zones (holsters, the quiver).
@@ -1013,7 +1177,7 @@ namespace BannerlordVR.VR
             MatrixFrame world = VrCameraDriver.StageToHand(state.GripOrientation, state.GripPosition);
             HandRole role = controller == VrHandSlots.MainController ? HandRole.Main : HandRole.Off;
 
-            return VrHandCalibration.TryGrip(role, out MatrixFrame grip)
+            return VrHandCalibration.TryGrip(VrHandSlots.Side(role), out MatrixFrame grip)
                 ? Calibrated(world, grip, role).origin
                 : world.origin;
         }
@@ -1023,7 +1187,7 @@ namespace BannerlordVR.VR
         internal static bool TryTarget(BvrInputState input, VrHandSlot slot, out MatrixFrame world)
         {
             if (!slot.Valid || !TryController(input, slot, out world)
-                || !VrHandCalibration.TryGrip(slot.Role, out MatrixFrame grip))
+                || !VrHandCalibration.TryGrip(VrHandSlots.Side(slot.Role), out MatrixFrame grip))
             {
                 world = MatrixFrame.Identity;
                 return false;
@@ -1071,7 +1235,7 @@ namespace BannerlordVR.VR
             {
                 line.Length = 0;
                 line.Append("  [").Append(i).Append("] ")
-                    .Append(skeleton.GetBoneName(i) ?? "?")
+                    .Append(skeleton.SafeGetBoneName(i) ?? "?")
                     .Append("  parent ").Append(skeleton.GetParentBoneIndex(i));
 
                 VrLog.Info(line.ToString());
@@ -1093,16 +1257,75 @@ namespace BannerlordVR.VR
                                          MatrixFrame agentGlobal, VrHandSlot main, VrHandSlot off)
         {
             _droveWeapons = true;
+            Shift(skeleton, agentGlobal, main);
+            Shift(skeleton, agentGlobal, off);
 
             // A bow is a main-hand ITEM carried on the off (left) hand - TEST 231.
+            bool offCarries = main.Carrier == HandRole.Off;
             DriveOneWeapon(agent, visuals, skeleton, agentGlobal, main,
-                           main.Carrier == HandRole.Off ? off : main);
-            DriveOneWeapon(agent, visuals, skeleton, agentGlobal, off, off);
+                           offCarries ? off : main, offCarries ? main : off);
+            DriveOneWeapon(agent, visuals, skeleton, agentGlobal, off, off, main);
+
+            // TEST 1690: a weapon let go at its holster got the engine's meshes back
+            // after this frame's holster pass ran, so the vanilla double was drawn for
+            // one frame. The pass runs again now and takes them off before the render.
+            if (VrSkinnedWeapon.TakeGaveBackSheathed())
+                VrHolsterView.Learn(agent, visuals, skeleton);
+        }
+
+        /// <summary>TEST 961: this hand's shift for the finger bake, from the bones
+        /// as drawn this frame.</summary>
+        private static void Shift(Skeleton skeleton, MatrixFrame agentGlobal, VrHandSlot slot)
+        {
+            int r = (int)slot.Role, c = (int)slot.Controller;
+            bool drawn = slot.Valid && slot.Bone >= 0 && _posed[r];
+            bool solved = drawn && _solved[r];
+            _solved[r] = false;
+            _hasShift[c] = drawn && _shifted[r];
+            if (!_hasShift[c] && !solved)
+                return;
+
+            MatrixFrame shown = agentGlobal.TransformToParent(skeleton.SafeGetBoneEntitialFrameWithIndex(slot.Bone));
+            if (_hasShift[c])
+                _handShift[c] = shown.TransformToLocalNonOrthogonal(Unshift(_posedWorld[r], _shownWorld[r], shown));
+
+            // TEST 962: an arm out of reach leaves the bone short of its target -
+            // not a measurement.
+            MatrixFrame boneInTarget = _shownWorld[r].TransformToLocalNonOrthogonal(shown);
+            if (solved && boneInTarget.origin.Length < 0.25f)
+            {
+                _boneInTarget[r] = boneInTarget;
+                _haveBoneInTarget[r] = true;
+            }
+        }
+
+        // TEST 1240: per controller, the held arrow's default nock frame in the hand bone's frame.
+        private static readonly MatrixFrame[] _ammoInHand = { MatrixFrame.Identity, MatrixFrame.Identity };
+
+        /// <summary>TEST 1240: a held arrow or bolt on the drawn hand bone, as it is
+        /// drawn this frame - placed like the weapons, from the hand without its
+        /// held-hand pose, so it cannot slide against the hand.</summary>
+        private static void PlaceHeldAmmo(Skeleton skeleton, MatrixFrame agentGlobal, VrHandSlot main, VrHandSlot off)
+        {
+            VrHand? by = VrAmmoPose.HeldBy;
+            if (by == null)
+                return;
+
+            VrHandSlot slot = main.Controller == by.Value ? main : off;
+            int r = (int)slot.Role;
+            if (!slot.Valid || slot.Bone < 0 || slot.Controller != by.Value || !_posed[r])
+                return;
+
+            MatrixFrame hand = agentGlobal.TransformToParent(skeleton.SafeGetBoneEntitialFrameWithIndex(slot.Bone));
+            if (_shifted[r])
+                hand = Unshift(_posedWorld[r], _shownWorld[r], hand);
+            hand.rotation.Orthonormalize();     // the agent's scale is not the arrow's
+            VrBow.PlaceHeld(VrAmmoPose.Place(hand, _ammoInHand[(int)by.Value]));
         }
 
         private static void DriveOneWeapon(Agent agent, MBAgentVisuals visuals, Skeleton skeleton,
                                            MatrixFrame agentGlobal, VrHandSlot slot,
-                                           VrHandSlot carrier)
+                                           VrHandSlot carrier, VrHandSlot other)
         {
             if (!slot.Valid || !carrier.Valid || carrier.Bone < 0 || !_posed[(int)carrier.Role])
             {
@@ -1121,12 +1344,37 @@ namespace BannerlordVR.VR
                 itemBone = chain.Item;
 
             MatrixFrame itemWorld = agentGlobal.TransformToParent(
-                skeleton.GetBoneEntitialFrameWithIndex(itemBone));
+                skeleton.SafeGetBoneEntitialFrameWithIndex(itemBone));
             MatrixFrame handWorld = agentGlobal.TransformToParent(
-                skeleton.GetBoneEntitialFrameWithIndex(carrier.Bone));
+                skeleton.SafeGetBoneEntitialFrameWithIndex(carrier.Bone));
 
-            if (!VrSkinnedWeapon.Drive(agent, slot, handWorld, itemWorld))
-                VrWeaponEntity.Drive(agent, slot, _posedWorld[(int)slot.Role]);
+            // TEST 960: from the hand as it would be without its held-hand pose.
+            int c = (int)carrier.Role;
+            if (_shifted[c])
+            {
+                itemWorld = Unshift(_posedWorld[c], _shownWorld[c], itemWorld);
+                handWorld = Unshift(_posedWorld[c], _shownWorld[c], handWorld);
+            }
+
+            // Left-handed: the engine still animates its right-handed hold, on the
+            // OTHER hand's bones - the grip is read there and mirrored into this hand.
+            var mirror = default(VrSkinnedWeapon.Mirror);
+            if (other.Valid && other.Bone >= 0
+                && VrHandSlots.TryMirror(carrier.Role, out MatrixFrame q, out Vec3 normal))
+            {
+                sbyte otherItem = other.Bone;
+                if (VrArmBones.TryChainForHand(agent, visuals, skeleton, other.Bone, out VrArmChain otherChain)
+                    && otherChain.Valid && otherChain.Item >= 0)
+                    otherItem = otherChain.Item;
+
+                MatrixFrame grip = skeleton.SafeGetBoneEntitialFrameWithIndex(other.Bone)
+                    .TransformToLocalNonOrthogonal(skeleton.SafeGetBoneEntitialFrameWithIndex(otherItem));
+                mirror = new VrSkinnedWeapon.Mirror { On = true, Q = q, Normal = normal };
+                itemWorld = handWorld.TransformToParent(q).TransformToParent(grip);
+            }
+
+            if (!VrSkinnedWeapon.Drive(agent, slot, handWorld, itemWorld, mirror))
+                VrWeaponEntity.Drive(agent, slot, _posedWorld[(int)carrier.Role]);
         }
 
         /// <summary>
@@ -1196,12 +1444,31 @@ namespace BannerlordVR.VR
                        + "aftertick goes back.");
         }
 
+        /// <summary>VrHandSlots swapped the hand roles: what each role remembered
+        /// about its hand belongs to the other arm now.</summary>
+        internal static void HandsSwapped()
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                _posedLast[i] = _haveHeld[i] = _haveBoneInTarget[i] = _shifted[i] = _solved[i] = false;
+                _holds[i] = -1;
+            }
+
+            // Not VrArmIk: its state is per ARM (chain side), and resetting it snapped
+            // the elbows on every swap (TEST 455 'arm snap' at each one, TEST 1013).
+            VrWeight.Reset();
+            VrCollide.Reset();
+            VrWorldCollide.Reset();
+            VrTwoHand.Drop();
+        }
+
         public static void Reset()
         {
             _loggedDriving = false;
             _loggedMounted = false;
             _loggedSeam = false;
             _pendingCount = 0;
+            _haveHeld[0] = _haveHeld[1] = false;
             _haveRoot = false;
             _root = -1;
             VrArmSeam.Reset();
@@ -1213,6 +1480,7 @@ namespace BannerlordVR.VR
             VrSkinnedWeapon.Reset();
             VrWeight.Reset();
             VrCollide.Reset();
+            VrWorldCollide.Reset();
         }
     }
 }

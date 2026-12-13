@@ -1,0 +1,149 @@
+<Prefab>
+  <Window>
+    <!-- BannerlordVR TEST 1560/1570: the frame behind the campaign hand palette.
+         VrWristHud sizes and places "Backdrop" in the left hand's bin; the map bar and
+         chat are moved inside it, and native crops the whole frame.
+         Fill (1570, back to 1565's approved colour): the status bar's own stone, tiles
+         cut from MapBar\mapbar_right_frame at 1.5x (sprite x 140-430, y 25-74: clear of
+         the left cap - its edge made 1565's pale seam stripe - the top rim and the bottom
+         edge, also when mirrored), every other column/row mirrored so neighbours meet on
+         the same pixels; bigger tiles = fewer repeats. Border on top: BvrPalette.Frame.
+         (1568/1569's seamless stone_texture_continuous read flat grey.) -->
+    <Widget WidthSizePolicy="StretchToParent" HeightSizePolicy="StretchToParent" DoNotAcceptEvents="true">
+      <Children>
+        <Widget Id="Backdrop" WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="10" SuggestedHeight="10" HorizontalAlignment="Left" VerticalAlignment="Top" DoNotAcceptEvents="true" IsVisible="false">
+          <Children>
+            <Widget WidthSizePolicy="StretchToParent" HeightSizePolicy="StretchToParent" ClipContents="true" DoNotAcceptEvents="true">
+              <Children>
+                <ListPanel WidthSizePolicy="CoverChildren" HeightSizePolicy="CoverChildren" StackLayout.LayoutMethod="VerticalTopToBottom" DoNotAcceptEvents="true">
+                  <Children>
+                    <ListPanel WidthSizePolicy="CoverChildren" HeightSizePolicy="CoverChildren" StackLayout.LayoutMethod="HorizontalLeftToRight" DoNotAcceptEvents="true">
+                      <Children>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="false" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="true" VerticalFlip="false" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="false" DoNotAcceptEvents="true" /></Children></Widget>
+                      </Children>
+                    </ListPanel>
+                    <ListPanel WidthSizePolicy="CoverChildren" HeightSizePolicy="CoverChildren" StackLayout.LayoutMethod="HorizontalLeftToRight" DoNotAcceptEvents="true">
+                      <Children>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="true" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="true" VerticalFlip="true" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="true" DoNotAcceptEvents="true" /></Children></Widget>
+                      </Children>
+                    </ListPanel>
+                    <ListPanel WidthSizePolicy="CoverChildren" HeightSizePolicy="CoverChildren" StackLayout.LayoutMethod="HorizontalLeftToRight" DoNotAcceptEvents="true">
+                      <Children>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="false" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="true" VerticalFlip="false" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="false" DoNotAcceptEvents="true" /></Children></Widget>
+                      </Children>
+                    </ListPanel>
+                    <ListPanel WidthSizePolicy="CoverChildren" HeightSizePolicy="CoverChildren" StackLayout.LayoutMethod="HorizontalLeftToRight" DoNotAcceptEvents="true">
+                      <Children>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="true" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="true" VerticalFlip="true" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="true" DoNotAcceptEvents="true" /></Children></Widget>
+                      </Children>
+                    </ListPanel>
+                    <ListPanel WidthSizePolicy="CoverChildren" HeightSizePolicy="CoverChildren" StackLayout.LayoutMethod="HorizontalLeftToRight" DoNotAcceptEvents="true">
+                      <Children>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="false" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="true" VerticalFlip="false" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="false" DoNotAcceptEvents="true" /></Children></Widget>
+                      </Children>
+                    </ListPanel>
+                    <ListPanel WidthSizePolicy="CoverChildren" HeightSizePolicy="CoverChildren" StackLayout.LayoutMethod="HorizontalLeftToRight" DoNotAcceptEvents="true">
+                      <Children>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="true" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="true" VerticalFlip="true" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="true" DoNotAcceptEvents="true" /></Children></Widget>
+                      </Children>
+                    </ListPanel>
+                    <ListPanel WidthSizePolicy="CoverChildren" HeightSizePolicy="CoverChildren" StackLayout.LayoutMethod="HorizontalLeftToRight" DoNotAcceptEvents="true">
+                      <Children>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="false" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="true" VerticalFlip="false" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="false" DoNotAcceptEvents="true" /></Children></Widget>
+                      </Children>
+                    </ListPanel>
+                    <ListPanel WidthSizePolicy="CoverChildren" HeightSizePolicy="CoverChildren" StackLayout.LayoutMethod="HorizontalLeftToRight" DoNotAcceptEvents="true">
+                      <Children>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="true" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="true" VerticalFlip="true" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="true" DoNotAcceptEvents="true" /></Children></Widget>
+                      </Children>
+                    </ListPanel>
+                    <ListPanel WidthSizePolicy="CoverChildren" HeightSizePolicy="CoverChildren" StackLayout.LayoutMethod="HorizontalLeftToRight" DoNotAcceptEvents="true">
+                      <Children>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="false" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="true" VerticalFlip="false" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="false" DoNotAcceptEvents="true" /></Children></Widget>
+                      </Children>
+                    </ListPanel>
+                    <ListPanel WidthSizePolicy="CoverChildren" HeightSizePolicy="CoverChildren" StackLayout.LayoutMethod="HorizontalLeftToRight" DoNotAcceptEvents="true">
+                      <Children>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="true" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="true" VerticalFlip="true" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="true" DoNotAcceptEvents="true" /></Children></Widget>
+                      </Children>
+                    </ListPanel>
+                    <ListPanel WidthSizePolicy="CoverChildren" HeightSizePolicy="CoverChildren" StackLayout.LayoutMethod="HorizontalLeftToRight" DoNotAcceptEvents="true">
+                      <Children>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="false" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="true" VerticalFlip="false" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="false" DoNotAcceptEvents="true" /></Children></Widget>
+                      </Children>
+                    </ListPanel>
+                    <ListPanel WidthSizePolicy="CoverChildren" HeightSizePolicy="CoverChildren" StackLayout.LayoutMethod="HorizontalLeftToRight" DoNotAcceptEvents="true">
+                      <Children>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="true" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="true" VerticalFlip="true" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="true" DoNotAcceptEvents="true" /></Children></Widget>
+                      </Children>
+                    </ListPanel>
+                    <ListPanel WidthSizePolicy="CoverChildren" HeightSizePolicy="CoverChildren" StackLayout.LayoutMethod="HorizontalLeftToRight" DoNotAcceptEvents="true">
+                      <Children>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="false" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="true" VerticalFlip="false" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="false" DoNotAcceptEvents="true" /></Children></Widget>
+                      </Children>
+                    </ListPanel>
+                    <ListPanel WidthSizePolicy="CoverChildren" HeightSizePolicy="CoverChildren" StackLayout.LayoutMethod="HorizontalLeftToRight" DoNotAcceptEvents="true">
+                      <Children>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="true" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="true" VerticalFlip="true" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="true" DoNotAcceptEvents="true" /></Children></Widget>
+                      </Children>
+                    </ListPanel>
+                    <ListPanel WidthSizePolicy="CoverChildren" HeightSizePolicy="CoverChildren" StackLayout.LayoutMethod="HorizontalLeftToRight" DoNotAcceptEvents="true">
+                      <Children>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="false" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="true" VerticalFlip="false" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="false" DoNotAcceptEvents="true" /></Children></Widget>
+                      </Children>
+                    </ListPanel>
+                    <ListPanel WidthSizePolicy="CoverChildren" HeightSizePolicy="CoverChildren" StackLayout.LayoutMethod="HorizontalLeftToRight" DoNotAcceptEvents="true">
+                      <Children>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="true" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="true" VerticalFlip="true" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="true" DoNotAcceptEvents="true" /></Children></Widget>
+                      </Children>
+                    </ListPanel>
+                    <ListPanel WidthSizePolicy="CoverChildren" HeightSizePolicy="CoverChildren" StackLayout.LayoutMethod="HorizontalLeftToRight" DoNotAcceptEvents="true">
+                      <Children>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="false" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="true" VerticalFlip="false" DoNotAcceptEvents="true" /></Children></Widget>
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="435" SuggestedHeight="73" ClipContents="true" DoNotAcceptEvents="true"><Children><Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="812" SuggestedHeight="149" PositionXOffset="-210" PositionYOffset="-37" Sprite="MapBar\mapbar_right_frame" HorizontalFlip="false" VerticalFlip="false" DoNotAcceptEvents="true" /></Children></Widget>
+                      </Children>
+                    </ListPanel>
+                  </Children>
+                </ListPanel>
+              </Children>
+            </Widget>
+            <BrushWidget WidthSizePolicy="StretchToParent" HeightSizePolicy="StretchToParent" Brush="BvrPalette.Frame" DoNotAcceptEvents="true" />
+          </Children>
+        </Widget>
+      </Children>
+    </Widget>
+  </Window>
+</Prefab>

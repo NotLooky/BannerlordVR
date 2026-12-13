@@ -289,6 +289,12 @@ namespace BannerlordVR.VR
         /// the two sides and low is the guard for a thrust.</summary>
         private static readonly float BlockSide = VrConfig.Float("block_side_m", 0.15f);
 
+        /// <summary>TEST 1523: bare hands guard (vanilla's fist block) with both
+        /// fists at least this high relative to the eyes and this far in front.</summary>
+        private static readonly bool FistGuard = VrConfig.Bool("block_fists", true);
+        private static readonly float FistUp = VrConfig.Float("block_fist_up_m", -0.15f);
+        private static readonly float FistForward = VrConfig.Float("block_fist_forward_m", 0.05f);
+
         /// <summary>Logs the guard pose and the direction it chose, on change and
         /// once a second while held.</summary>
         private static readonly bool BlockProbe = VrConfig.Bool("block_probe", true);
@@ -441,7 +447,12 @@ namespace BannerlordVR.VR
                 bool weapon = main != null && main.IsMeleeWeapon;
                 bool shield = off != null && off.IsShield;
 
-                if (!weapon && !shield)
+                // TEST 1523: both hands empty - vanilla's own fist guard
+                // (act_defend_fist_*) when both are raised to the forehead.
+                bool fists = FistGuard && main == null && off == null
+                             && !VrGrab.Holding(VrHand.Left) && !VrGrab.Holding(VrHand.Right);
+
+                if (!weapon && !shield && !fists)
                 {
                     Clear();
                     return;
@@ -460,7 +471,7 @@ namespace BannerlordVR.VR
                 if (weapon)
                     SwingPass(agent, VrHandSlots.MainController, now);
 
-                GuardPass(agent, input, weapon, shield, now);
+                GuardPass(agent, input, weapon, shield, fists, now);
             }
             catch (Exception ex)
             {
@@ -710,7 +721,7 @@ namespace BannerlordVR.VR
         /// and the sword stopped nothing. See ModelDirection.
         /// </summary>
         private static void GuardPass(Agent agent, BvrInputState input, bool weapon, bool shield,
-                                      long now)
+                                      bool fists, long now)
         {
             if (_attack != UsageDirection.None)
             {
@@ -765,6 +776,17 @@ namespace BannerlordVR.VR
             {
                 guard = GuardFor(shieldLocal);
                 local = shieldLocal;
+            }
+            else if (fists
+                     && Describe(input, VrHand.Left, out Vec3 leftLocal, out float leftSpeed)
+                     && Describe(input, VrHand.Right, out Vec3 rightLocal, out float rightSpeed)
+                     && leftSpeed < SwingSpeed && rightSpeed < SwingSpeed
+                     && FistsUp(leftLocal) && FistsUp(rightLocal))
+            {
+                // TEST 1523: both fists in front at the forehead - the engine's own
+                // unarmed guard, aimed like any other (GuardFor / AutoDirection).
+                local = (leftLocal + rightLocal) * 0.5f;
+                guard = GuardFor(local);
             }
             else if (weaponBladeContact)
             {
@@ -896,6 +918,13 @@ namespace BannerlordVR.VR
             local = Body(world.origin - VrCameraDriver.HeadFrame.origin);
             speed = _hands[(int)controller].Speed;
             return true;
+        }
+
+        /// <summary>TEST 1523: a fist at the forehead - in front of the head and
+        /// no lower than block_fist_up_m below the eyes.</summary>
+        private static bool FistsUp(Vec3 local)
+        {
+            return local.y >= FistForward && local.z >= FistUp;
         }
 
         /// <summary>Raised and in front, or not a guard at all.</summary>

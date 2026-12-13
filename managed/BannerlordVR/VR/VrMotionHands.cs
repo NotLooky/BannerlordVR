@@ -59,6 +59,21 @@ namespace BannerlordVR.VR
 
             if (!enabled)
             {
+                Release();
+
+                VrLog.Info("Motion-control hands off: head aiming and the gamepad are "
+                           + "untouched and the character animates itself again. Nothing "
+                           + "writes bones from here, so the game's own animation is the "
+                           + "only thing posing the body.");
+            }
+        }
+
+        /// <summary>Hands the body, the hands and the held weapons back to the
+        /// engine. Also VrFlatMode's, which stops posing without changing the
+        /// setting.</summary>
+        internal static void Release()
+        {
+            {
                 // FIRST, and before the resets, because this is the only half that
                 // touches the ENGINE rather than our own flags.
                 //
@@ -85,11 +100,6 @@ namespace BannerlordVR.VR
                 VrWeaponHands.Reset();
                 VrWeaponEntity.Reset();
                 VrWeaponAttach.Reset();
-
-                VrLog.Info("Motion-control hands off: head aiming and the gamepad are "
-                           + "untouched and the character animates itself again. Nothing "
-                           + "writes bones from here, so the game's own animation is the "
-                           + "only thing posing the body.");
             }
         }
 

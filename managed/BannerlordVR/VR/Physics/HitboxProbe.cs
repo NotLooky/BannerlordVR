@@ -73,7 +73,7 @@ namespace BannerlordVR.VR.Physics
             int count = skeleton.GetBoneCount();
             if (count < 2 || count > 64) return false;
             var rest = new Vec3[count];
-            for (sbyte b = 0; b < count; b++) rest[b] = skeleton.GetBoneEntitialRestFrame(b).origin;
+            for (sbyte b = 0; b < count; b++) rest[b] = skeleton.SafeGetBoneEntitialRestFrame(b).origin;
             sbyte pelvis = agent.Monster != null ? agent.Monster.PelvisBoneIndex : (sbyte)-1;
             capsules = new List<Capsule>();
             for (sbyte b = 1; b < count; b++)
@@ -83,7 +83,7 @@ namespace BannerlordVR.VR.Physics
                 BoneBodyPartType part = visuals.GetBoneTypeData(parent).BodyPartType;
                 if (part == BoneBodyPartType.None) { if (parent != pelvis) continue; part = BoneBodyPartType.Abdomen; }
                 capsules.Add(new Capsule { A = rest[parent], B = rest[b], Radius = PartRadius(part), Bone = parent, Part = part,
-                    Name = skeleton.GetBoneName(parent) + ">" + skeleton.GetBoneName(b) });
+                    Name = skeleton.SafeGetBoneName(parent) + ">" + skeleton.SafeGetBoneName(b) });
             }
             sbyte head = agent.Monster != null ? agent.Monster.HeadLookDirectionBoneIndex : (sbyte)-1;
             if (head >= 0 && head < count)

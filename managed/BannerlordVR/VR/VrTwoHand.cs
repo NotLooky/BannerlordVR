@@ -27,12 +27,30 @@ namespace BannerlordVR.VR
     internal static class VrTwoHand
     {
         private static readonly bool Enabled = VrConfig.Bool("twohand", true);
+        private static readonly bool OneHanded = VrConfig.Bool("twohand_one_handed", true);
 
         /// <summary>How close the off hand must be to the shaft to take hold of
         /// it, in metres. 0.20 (TEST 304b, was 0.15): grabs that worked landed
         /// at 0.11-0.15 on an axe and a lance, so the ones that did not were just
         /// past the edge.</summary>
         private static readonly float GrabM = Math.Max(0.02f, VrConfig.Float("twohand_grab_m", 0.20f));
+
+        /// <summary>TEST 920: how far past the pommel or the tip the off hand may
+        /// still take hold, in metres. GrabM alone was a 0.20 m ball round each end,
+        /// and the hand then held the shaft's LINE wherever it was - a fist in the
+        /// air behind a sword's pommel ("I can grab the weapon from the air").</summary>
+        private static readonly float EndM = Math.Max(0f, VrConfig.Float("twohand_end_m", 0.03f));
+
+        /// <summary>TEST 920: the off fist's centre stays this far inside either end,
+        /// so the whole fist is on the weapon - half a fist.</summary>
+        private const float FistHalfM = 0.04f;
+
+        /// <summary>TEST 925: how long after the press it may still take hold - a
+        /// press a hair before the hand arrives counts, a grip held on the way in
+        /// does not.</summary>
+        private static readonly float PressWindowS =
+            Math.Max(0f, VrConfig.Float("twohand_press_window_ms", 100f) * 0.001f);
+        private static long _pressAt;
 
         /// <summary>Trigger thresholds, with the hysteresis VrBow and VrHolster use.</summary>
         private const float Press = 0.7f;
@@ -46,6 +64,8 @@ namespace BannerlordVR.VR
         /// onto the shaft, and back, instead of snapping.</summary>
         private static readonly float BlendS =
             Math.Max(0.01f, VrConfig.Float("twohand_blend_ms", 150f) * 0.001f);
+        private static readonly float ReleaseS =
+            Math.Max(0.01f, VrConfig.Float("twohand_release_ms", 350f) * 0.001f);
 
         /// <summary>The controller holding the shaft, so VrHolster leaves its
         /// trigger alone; null when nothing is gripped.</summary>
@@ -132,6 +152,11 @@ namespace BannerlordVR.VR
         private static Vec3 _shaftInHand;
         private static float _side;
 
+        /// <summary>TEST 920: the weapon's butt and tip along the shaft from the
+        /// main fist, at the grab - the off hand is held between them.</summary>
+        private static float _buttAt;
+        private static float _tipAt;
+
         // This tick: the off hand's target, and whether the main hand steered
         // the weapon onto its line.
         private static bool _haveOff;
@@ -172,7 +197,10 @@ namespace BannerlordVR.VR
             _down = pressed;
 
             if (edge)
+            {
                 _missLogged = false;
+                _pressAt = now;
+            }
 
             if (VrWeaponHands.TryTarget(input, off, out MatrixFrame offTarget))
             {
@@ -194,7 +222,9 @@ namespace BannerlordVR.VR
             }
             else
             {
-                TryGrab(agent, main, off, item, pressed, skeleton);
+                TryGrab(agent, main, off, item,
+                        pressed && now - _pressAt <= (long)(PressWindowS * System.Diagnostics.Stopwatch.Frequency),
+                        skeleton);
             }
 
             // TEST 304g: a slid grip belongs to the weapon it was slid on.
@@ -214,8 +244,8 @@ namespace BannerlordVR.VR
             }
             else
             {
-                float step = dt / BlendS;
-                _blend = Gripping != null ? Math.Min(1f, _blend + step) : Math.Max(0f, _blend - step);
+                // TEST 1043: letting go eases back slower than taking hold ("it snaps").
+                _blend = Gripping != null ? Math.Min(1f, _blend + dt / BlendS) : Math.Max(0f, _blend - dt / ReleaseS);
             }
 
             if (_blend <= 0f && Gripping == null)
@@ -227,11 +257,15 @@ namespace BannerlordVR.VR
         private static void TryGrab(Agent agent, VrHandSlot main, VrHandSlot off, string item, bool pressed,
                                     Skeleton skeleton)
         {
-            // TEST 304b: while the trigger is HELD, not only on the press - a
-            // trigger squeezed on the way to the shaft takes hold when the hand
-            // gets there.
+            // TEST 925: only a press made at the shaft (twohand_press_window_ms after
+            // it). 304b took hold whenever the grip was HELD - an empty hand with its
+            // grip down took the weapon the moment it came near.
             if (!pressed || item == null || !_haveOff || !_haveLast || VrHandCalibration.Capturing
                 || VrBow.StringController != null)
+                return;
+
+            // TEST 1035: a press at the reins is theirs (VrGrab), not the shaft's.
+            if (VrRein.HeldBy == off.Controller || VrRein.InReach(agent, _off))
                 return;
 
             if (!VrBlade.TryGet(agent, main, out VrBlade.Segment blade))
@@ -277,22 +311,30 @@ namespace BannerlordVR.VR
                 axis = HaftAxis(axis, meshWorld.rotation.u, out tilt);
 
             Vec3 toOff = _off - haft;
-            float along = Math.Max(Vec3.DotProduct(grip - haft, axis),
-                                   Math.Min(Vec3.DotProduct(tip - haft, axis), Vec3.DotProduct(toOff, axis)));
+            float lo = Vec3.DotProduct(grip - haft, axis);
+            float hi = Vec3.DotProduct(tip - haft, axis);
+            float at = Vec3.DotProduct(toOff, axis);
+            float along = Math.Max(lo, Math.Min(hi, at));
             float gap = (toOff - axis * along).Length;
-            if (gap > GrabM)
+            // TEST 920: and not past either end - beside the weapon, not beyond it.
+            float past = Math.Max(lo - at, at - hi);
+            if (gap > GrabM || past > EndM)
             {
                 if (!_missLogged)
                 {
                     _missLogged = true;
                     VrLog.Info(string.Format(CultureInfo.InvariantCulture,
                         "TEST 304 no grip: the off trigger is held {0:F2} m from '{1}''s shaft "
-                        + "(twohand_grab_m {2:F2}) - it takes hold when the hand gets closer.",
-                        gap, item, GrabM));
+                        + "(twohand_grab_m {2:F2}), {3:F2} m past its end (twohand_end_m {4:F2}) - "
+                        + "it takes hold when the hand is on the weapon.",
+                        gap, item, GrabM, Math.Max(0f, past), EndM));
                 }
 
                 return;
             }
+
+            _buttAt = Vec3.DotProduct(grip - hand, axis);
+            _tipAt = Vec3.DotProduct(tip - hand, axis);
 
             _side = Vec3.DotProduct(_off - hand, axis) >= 0f ? 1f : -1f;
             _axisInHand = _lastMain.rotation.TransformToLocal(axis);
@@ -435,11 +477,11 @@ namespace BannerlordVR.VR
                     grip.rotation = VrArmIk.Aim(world.rotation, _offAxis, along);
 
                     Vec3 palm = world.origin + grip.rotation.TransformToParent(_offShaft);
-                    grip.origin = world.origin + (pivot + want * Vec3.DotProduct(palm - pivot, want) - palm);
+                    grip.origin = world.origin + (pivot + want * OnWeapon(Vec3.DotProduct(palm - pivot, want), _buttAt, _tipAt) - palm);
                 }
                 else
                 {
-                    grip.origin = pivot + want * Vec3.DotProduct(world.origin - pivot, want);
+                    grip.origin = pivot + want * OnWeapon(Vec3.DotProduct(world.origin - pivot, want), _buttAt, _tipAt);
 
                     // The raw controller's forward runs through the closed fist (pinky to
                     // thumb); whichever way along the shaft is nearer is the way it holds.
@@ -462,6 +504,15 @@ namespace BannerlordVR.VR
             float t = Ease(_blend);
             world.origin = world.origin + (held.origin - world.origin) * t;
             world.rotation = VrWeight.Blend(world.rotation, held.rotation, t);
+        }
+
+        /// <summary>TEST 920: a place along the shaft kept on the weapon - the fist
+        /// whole between butt and tip, or the middle when the weapon is shorter
+        /// than a fist. Pure, for the tests.</summary>
+        private static float OnWeapon(float at, float butt, float tip)
+        {
+            float lo = butt + FistHalfM, hi = tip - FistHalfM;
+            return lo > hi ? (butt + tip) * 0.5f : Math.Max(lo, Math.Min(hi, at));
         }
 
         /// <summary>The weapon's frame: the main hand's, moved along the shaft by
@@ -610,8 +661,8 @@ namespace BannerlordVR.VR
                     || !VrArmBones.TryChainForHand(agent, visuals, skeleton, off.Bone, out VrArmChain offChain))
                     return false;
 
-                Mat3 mainRest = Axes(skeleton.GetBoneEntitialRestFrame(main.Bone, false).rotation);
-                Mat3 offRest = Axes(skeleton.GetBoneEntitialRestFrame(off.Bone, false).rotation);
+                Mat3 mainRest = Axes(skeleton.SafeGetBoneEntitialRestFrame(main.Bone, false).rotation);
+                Mat3 offRest = Axes(skeleton.SafeGetBoneEntitialRestFrame(off.Bone, false).rotation);
 
                 axis = Mirror(mainRest, offRest, _axisInHand).NormalizedCopy();
                 shaft = Mirror(mainRest, offRest, mainChain.ItemLocal + _shaftInHand) - offChain.ItemLocal;
@@ -674,11 +725,23 @@ namespace BannerlordVR.VR
 
             MissionWeapon weapon = agent.Equipment[slot];
             WeaponComponentData usage = weapon.IsEmpty ? null : weapon.CurrentUsageItem;
+            // TEST 874: one-handed weapons too (twohand_one_handed) - the off hand takes
+            // a sword by its grip, guard, pommel or blade (a half-sword) and both hands
+            // steer it, as polearms always were.
             if (usage == null || !usage.IsMeleeWeapon || usage.IsShield
-                || !(usage.IsTwoHanded || usage.IsPolearm))
+                || !(usage.IsTwoHanded || usage.IsPolearm || OneHanded))
                 return false;
 
             return agent.WieldedOffhandWeapon.IsEmpty;
+        }
+
+        /// <summary>The hands traded roles (VrHandSlots): nothing of the grip carries
+        /// over - no ease out toward the hand that has the weapon now.</summary>
+        internal static void Drop()
+        {
+            Gripping = null;
+            _steered = _latched = _sliding = _haveLast = false;
+            _blend = _slide = 0f;
         }
 
         private static void Let(string why)

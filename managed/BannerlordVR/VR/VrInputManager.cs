@@ -60,6 +60,9 @@ namespace BannerlordVR.VR
         private static FieldInfo _field;
 
         private static float _lastTicks;
+
+        /// <summary>Last frame's real keyboard/mouse keys, for VR off's layout switch.</summary>
+        private static readonly bool[] KbmWas = new bool[256];
         private static bool _brokenLogged;
 
         private VrInputManager(IInputManager inner)
@@ -178,6 +181,28 @@ namespace BannerlordVR.VR
             }
 
             _inner.UpdateKeyData(keyData);
+
+            // A key or mouse button going down hands the layout to the keyboard
+            // (VrGamepad.HasPriority); with VR off the mouse moving does too. Read
+            // before the pad's keys are stamped in. In VR the laser and the stick
+            // pointer move the cursor, so movement never counts there; with VR off
+            // the stick pointer still does, so only while it is idle.
+            if (keyData != null)
+            {
+                bool kbm = VrFlatMode.On && !VrStickMouse.Active
+                           && Math.Abs(_inner.GetMouseMoveX()) + Math.Abs(_inner.GetMouseMoveY()) > 2f;
+                int n = Math.Min(keyData.Length, KbmWas.Length);
+                for (int i = 1; i < n; i++)
+                {
+                    // Keyboard 1..221, mouse buttons 224..228; 222/223 and 229+ are the pad's.
+                    bool real = i <= 221 || (i >= 224 && i <= 228);
+                    bool down = real && keyData[i] != 0;
+                    kbm |= down && !KbmWas[i];
+                    KbmWas[i] = down;
+                }
+                if (kbm)
+                    VrGamepad.NoteKeyboardMouse();
+            }
 
             // AFTER the inner call, which overwrites the array wholesale.
             if (!PanelOpen)

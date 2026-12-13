@@ -54,7 +54,7 @@ namespace BannerlordVR.Patches
             // VrHeadMovement owns every decision and guard, including its own
             // exception handling.
             Agent agent = Mission.Current?.MainAgent;
-            if (agent == null)
+            if (agent == null || VrFlatMode.On)
                 return;
 
             Vec2 value = agent.MovementInputVector;

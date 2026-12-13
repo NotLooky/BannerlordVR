@@ -1,0 +1,130 @@
+<Prefab>
+  <VisualDefinitions>
+    <VisualDefinition Name="TopPanel" EaseType="EaseOut" EaseFunction="Quint" TransitionDuration="0.45">
+      <VisualState PositionYOffset="0" State="Default" />
+    </VisualDefinition>
+    <VisualDefinition Name="BottomMenu" EaseType="EaseOut" EaseFunction="Quint" TransitionDuration="0.45">
+      <VisualState PositionYOffset="0" State="Default" />
+    </VisualDefinition>
+  </VisualDefinitions>
+  <Window>
+    <OptionsScreenWidget Id="Options" WidthSizePolicy="StretchToParent" HeightSizePolicy="StretchToParent" CurrentOptionDescriptionWidget="MainSectionListPanel\DescriptionsRightPanel\DescriptionsListPanel\CurrentOptionDescriptionWidget" CurrentOptionImageWidget="MainSectionListPanel\DescriptionsRightPanel\DescriptionsListPanel\CurrentOptionImageWidget" CurrentOptionNameWidget="MainSectionListPanel\DescriptionsRightPanel\DescriptionsListPanel\CurrentOptionNameWidget" CurrentOptionExtraInformationWidget="MainSectionListPanel\DescriptionsRightPanel\DescriptionsListPanel\CurrentOptionExtraInformationWidget" PerformanceTabToggle="TopPanel\TabToggleList\FirstTabToggle" VideoMemoryUsageWidget="MainSectionListPanel\DescriptionsRightPanel\VideoMemoryUsageWidget">
+      <Children>
+        <!-- BannerlordVR: the VR Settings window. The game's Options.xml with our seven
+             tabs (VrOptionsVM Tab0..Tab6) and no video/brightness extras. The widgets,
+             brushes and sprites are all the game's own. -->
+
+        <Standard.Background />
+
+        <ListPanel Id="MainSectionListPanel" WidthSizePolicy="StretchToParent" HeightSizePolicy="StretchToParent" MarginTop="164">
+          <Children>
+
+            <Widget Id="CenterPanel" WidthSizePolicy="StretchToParent" HeightSizePolicy="StretchToParent">
+              <Children>
+
+                <ScrollablePanel Id="ScrollablePanel" WidthSizePolicy="StretchToParent" HeightSizePolicy="StretchToParent" HorizontalAlignment="Center" VerticalAlignment="Center" AutoHideScrollBarHandle="true" AutoHideScrollBars="false" ClipRect="MyClipRect" InnerPanel="MyClipRect\TabControl" VerticalScrollbar="..\..\VerticalScrollbar">
+                  <Children>
+                    <Widget Id="MyClipRect" WidthSizePolicy="StretchToParent" HeightSizePolicy="StretchToParent" HorizontalAlignment="Center" ClipContents="true">
+                      <Children>
+                        <TabControl Id="TabControl" SelectedIndex="@CategoryIndex" WidthSizePolicy="StretchToParent" HeightSizePolicy="CoverChildren">
+                          <Children>
+                            <BvrOptionsGroupedPage Id="VrTab0" DataSource="{Tab0}" Parameter.ResetButtonScopeID="VrReset0" />
+                            <BvrOptionsGroupedPage Id="VrTab1" DataSource="{Tab1}" Parameter.ResetButtonScopeID="VrReset1" />
+                            <BvrOptionsGroupedPage Id="VrTab2" DataSource="{Tab2}" Parameter.ResetButtonScopeID="VrReset2" />
+                            <BvrOptionsGroupedPage Id="VrTab3" DataSource="{Tab3}" Parameter.ResetButtonScopeID="VrReset3" />
+                            <BvrOptionsGroupedPage Id="VrTab4" DataSource="{Tab4}" Parameter.ResetButtonScopeID="VrReset4" />
+                            <BvrOptionsGroupedPage Id="VrTab5" DataSource="{Tab5}" Parameter.ResetButtonScopeID="VrReset5" />
+                            <BvrOptionsGroupedPage Id="VrTab6" DataSource="{Tab6}" Parameter.ResetButtonScopeID="VrReset6" />
+                          </Children>
+                        </TabControl>
+                      </Children>
+                    </Widget>
+
+                    <Widget WidthSizePolicy="StretchToParent" HeightSizePolicy="Fixed" SuggestedHeight="150" VerticalAlignment="Bottom" Sprite="StdAssets\Popup\scrollable_field_gradient" IsEnabled="false" />
+
+                  </Children>
+                </ScrollablePanel>
+
+              </Children>
+            </Widget>
+
+            <ScrollbarWidget Id="VerticalScrollbar" WidthSizePolicy="Fixed" HeightSizePolicy="StretchToParent" SuggestedWidth="8" HorizontalAlignment="Right" VerticalAlignment="Center" MarginTop="26" MarginBottom="85" AlignmentAxis="Vertical" Handle="VerticalScrollbarHandle" MaxValue="100" MinValue="0">
+              <Children>
+                <Widget WidthSizePolicy="Fixed" HeightSizePolicy="StretchToParent" SuggestedWidth="4" HorizontalAlignment="Center" Sprite="MPLobby\CustomServer\lobby_slider_bed" AlphaFactor="0.4" />
+                <ImageWidget Id="VerticalScrollbarHandle" WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="8" SuggestedHeight="10" HorizontalAlignment="Center" Brush="FaceGen.Scrollbar.Handle" />
+              </Children>
+            </ScrollbarWidget>
+
+            <!-- The hovered setting's name and description, as in the game's Options. -->
+            <Widget Id="DescriptionsRightPanel" WidthSizePolicy="Fixed" HeightSizePolicy="StretchToParent" SuggestedWidth="650">
+              <Children>
+
+                <ListPanel Id="DescriptionsListPanel" WidthSizePolicy="StretchToParent" HeightSizePolicy="CoverChildren" MarginLeft="40" MarginRight="40" MarginTop="65" StackLayout.LayoutMethod="VerticalTopToBottom">
+                  <Children>
+                    <RichTextWidget Id="CurrentOptionNameWidget" WidthSizePolicy="StretchToParent" HeightSizePolicy="CoverChildren" Brush="SPOptions.Description.Title.Text" Text=" " />
+                    <RichTextWidget Id="CurrentOptionDescriptionWidget" WidthSizePolicy="StretchToParent" HeightSizePolicy="CoverChildren" MarginTop="25" Brush="SPOptions.Description.Text" Text=" " />
+                    <RichTextWidget Id="CurrentOptionExtraInformationWidget" WidthSizePolicy="StretchToParent" HeightSizePolicy="CoverChildren" MarginTop="25" Brush="SPOptions.ExtraInformation.Text" Brush.FontColor="#FF3B3BFF" Text=" " AutoHideIfEmpty="true" />
+                    <Widget Id="CurrentOptionImageWidget" WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="576" SuggestedHeight="324" MarginTop="35" />
+                  </Children>
+                </ListPanel>
+
+                <!-- Holsters tab: where each weapon hangs (BvrHolsterMap.xml, the same panel as the pause menu's). -->
+                <Widget WidthSizePolicy="StretchToParent" HeightSizePolicy="StretchToParent" IsVisible="@ShowHolsterMap" DoNotAcceptEvents="true">
+                  <Children>
+                    <BvrHolsterMap DataSource="{HolsterMap}" HorizontalAlignment="Center" VerticalAlignment="Bottom" MarginRight="0" MarginBottom="130" />
+                  </Children>
+                </Widget>
+
+                <!-- OptionsScreenWidget needs one; it only shows on a tab named PerformanceOptionsPage. -->
+                <Widget Id="VideoMemoryUsageWidget" WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="1" SuggestedHeight="1" IsVisible="false" />
+
+              </Children>
+            </Widget>
+
+          </Children>
+        </ListPanel>
+
+        <Standard.TopPanel Id="TopPanel" VisualDefinition="TopPanel" PositionYOffset="-196" Parameter.Title="@OptionsLbl">
+          <Children>
+            <ListPanel Id="TabToggleList" WidthSizePolicy="CoverChildren" HeightSizePolicy="Fixed" SuggestedHeight="128" HorizontalAlignment="Center" VerticalAlignment="Bottom" MarginBottom="2" StackLayout.LayoutMethod="HorizontalLeftToRight">
+              <Children>
+                <OptionsTabToggle Id="FirstTabToggle" DataSource="{Tab0}" Parameter.ButtonBrush="Header.Tab.Left" Parameter.Text.Top.Margin="4" Parameter.Text.Left.Margin="20" Parameter.Text.Right.Margin="10" Parameter.TabName="VrTab0" />
+                <OptionsTabToggle DataSource="{Tab1}" Parameter.ButtonBrush="Header.Tab.Center" PositionYOffset="2" Parameter.Text.Left.Margin="7" Parameter.Text.Right.Margin="7" Parameter.TabName="VrTab1" />
+                <OptionsTabToggle DataSource="{Tab2}" Parameter.ButtonBrush="Header.Tab.Center" PositionYOffset="2" Parameter.Text.Left.Margin="7" Parameter.Text.Right.Margin="7" Parameter.TabName="VrTab2" />
+                <OptionsTabToggle DataSource="{Tab3}" Parameter.ButtonBrush="Header.Tab.Center" PositionYOffset="2" Parameter.Text.Left.Margin="7" Parameter.Text.Right.Margin="7" Parameter.TabName="VrTab3" />
+                <OptionsTabToggle DataSource="{Tab4}" Parameter.ButtonBrush="Header.Tab.Center" PositionYOffset="2" Parameter.Text.Left.Margin="7" Parameter.Text.Right.Margin="7" Parameter.TabName="VrTab4" />
+                <OptionsTabToggle DataSource="{Tab5}" Parameter.ButtonBrush="Header.Tab.Center" PositionYOffset="2" Parameter.Text.Left.Margin="7" Parameter.Text.Right.Margin="7" Parameter.TabName="VrTab5" />
+                <OptionsTabToggle DataSource="{Tab6}" Parameter.ButtonBrush="Header.Tab.Right" Parameter.Text.Top.Margin="4" Parameter.Text.Left.Margin="10" Parameter.Text.Right.Margin="20" Parameter.TabName="VrTab6" />
+              </Children>
+            </ListPanel>
+          </Children>
+        </Standard.TopPanel>
+
+        <Standard.DialogCloseButtons VisualDefinition="BottomMenu" PositionYOffset="100" Parameter.CancelButtonAction="ExecuteCancel" Parameter.CancelButtonText="@CancelLbl" Parameter.DoneButtonAction="ExecuteDone" Parameter.DoneButtonText="@DoneLbl" />
+
+        <!-- Quad views warning: shown when quad views are turned on. Covers the window so
+             nothing under it takes clicks until OK. -->
+        <Widget WidthSizePolicy="StretchToParent" HeightSizePolicy="StretchToParent" IsVisible="@ShowQuadWarning" Sprite="BlankWhiteSquare_9" Color="#000000CC">
+          <Children>
+            <Widget WidthSizePolicy="Fixed" HeightSizePolicy="CoverChildren" SuggestedWidth="900" HorizontalAlignment="Center" VerticalAlignment="Center" Sprite="StdAssets\Popup\canvas">
+              <Children>
+                <ListPanel WidthSizePolicy="StretchToParent" HeightSizePolicy="CoverChildren" MarginLeft="50" MarginRight="50" MarginTop="40" MarginBottom="40" StackLayout.LayoutMethod="VerticalTopToBottom">
+                  <Children>
+                    <RichTextWidget WidthSizePolicy="StretchToParent" HeightSizePolicy="CoverChildren" Brush="Popup.Title.Text" Text="@QuadWarningTitle" />
+                    <RichTextWidget WidthSizePolicy="StretchToParent" HeightSizePolicy="CoverChildren" MarginTop="30" Brush="Popup.Description.Text" Brush.FontColor="#FF3B3BFF" Text="@QuadWarningText" />
+                    <ButtonWidget DoNotPassEventsToChildren="true" WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="250" SuggestedHeight="64" HorizontalAlignment="Center" MarginTop="40" Brush="Popup.Done.Button.NineGrid" Command.Click="ExecuteCloseQuadWarning" UpdateChildrenStates="true">
+                      <Children>
+                        <TextWidget WidthSizePolicy="CoverChildren" HeightSizePolicy="StretchToParent" HorizontalAlignment="Center" VerticalAlignment="Center" Brush="Popup.Button.Text" Text="@QuadWarningOk" />
+                      </Children>
+                    </ButtonWidget>
+                  </Children>
+                </ListPanel>
+              </Children>
+            </Widget>
+          </Children>
+        </Widget>
+
+      </Children>
+    </OptionsScreenWidget>
+  </Window>
+</Prefab>

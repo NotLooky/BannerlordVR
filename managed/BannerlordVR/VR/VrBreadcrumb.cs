@@ -56,6 +56,41 @@ namespace BannerlordVR.VR
 
         private static bool _broken;
 
+        private static readonly string[] Names =
+        {
+            "Idle", "AppTick", "CameraPatch", "AfrTick", "MissionTick", "SceneRender", "StereoCreate",
+            "WeaponHands (+grab, holster view, reins, wrist HUD, throw)", "BodyHide", "EngineAim", "HeadAim",
+            "Melee", "PhysCombat", "Bow (+crossbow, helm, siege)", "Holster", "Roomscale",
+        };
+
+        /// <summary>TEST 910: a gap this long between two crumbs is logged with both
+        /// names - the span is ours or the engine's between those two points.</summary>
+        private static readonly long HitchTicks =
+            (long)(Math.Max(5f, VrConfig.Float("hitch_log_ms", 40f)) * 0.001 * System.Diagnostics.Stopwatch.Frequency);
+        private const int MaxHitchLogs = 60;
+        private static long _at;
+        private static int _current;
+        private static int _hitchLogs;
+
+        private static string Name(int id) => id >= 0 && id < Names.Length ? Names[id] : id.ToString();
+
+        private static void Time(int id)
+        {
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            long gap = now - _at;
+            if (_at != 0 && gap >= HitchTicks && gap < 5 * System.Diagnostics.Stopwatch.Frequency
+                && _hitchLogs < MaxHitchLogs
+                && TaleWorlds.MountAndBlade.Mission.Current?.CurrentState == TaleWorlds.MountAndBlade.Mission.State.Continuing)
+            {
+                _hitchLogs++;
+                VrLog.Info("TEST 910 hitch: " + (gap * 1000L / System.Diagnostics.Stopwatch.Frequency) + " ms between '"
+                           + Name(_current) + "' and '" + Name(id) + "' (hitch_log_ms; " + (MaxHitchLogs - _hitchLogs)
+                           + " more will be logged).");
+            }
+            _at = now;
+            _current = id;
+        }
+
         /// <summary>
         /// Stamps the crumb. Never throws: this exists to explain a crash, so it
         /// must not become one - and it is called from inside patches whose whole
@@ -69,6 +104,7 @@ namespace BannerlordVR.VR
 
             try
             {
+                Time(id);
                 NativeMethods.bvr_breadcrumb(id);
             }
             catch (Exception)

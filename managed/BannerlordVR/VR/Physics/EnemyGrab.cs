@@ -21,14 +21,14 @@ namespace BannerlordVR.VR.Physics
         {
             Body = body; Point = point;
             // Anchor the contact in the bone's space, so it follows rotation.
-            MatrixFrame world = body.Frame.TransformToParent(body.Skeleton.GetBoneEntitialFrameWithIndex(body.Points[point].Bone));
+            MatrixFrame world = body.Frame.TransformToParent(body.Skeleton.SafeGetBoneEntitialFrameWithIndex(body.Points[point].Bone));
             _localOffset = world.TransformToLocalNonOrthogonal(hand);
             _lastTarget = hand; _waking = 0; _wakeLogged = false; _gate.Reset();
             bool native = EnemyPhysicsRuntime.BeginLivingGrab(body);
             if (!body.IsCorpse && !native)
             {
                 BodyPoint p = body.Points[point];
-                string name = body.Skeleton.GetBoneName(p.Bone) ?? "";
+                string name = body.Skeleton.SafeGetBoneName(p.Bone) ?? "";
                 if ((p.Part != TaleWorlds.MountAndBlade.BoneBodyPartType.Head &&
                      p.Part != TaleWorlds.MountAndBlade.BoneBodyPartType.Neck && !name.EndsWith("hand")) ||
                     body.Skeleton.GetCurrentRagdollState() != RagdollState.Disabled) Release();
@@ -61,7 +61,7 @@ namespace BannerlordVR.VR.Physics
             if (!Held) return;
             EnemyPhysicsRuntime.MaintainLivingGrab(Body);
             BodyPoint p = Body.Points[Point];
-            MatrixFrame boneWorld = Body.Frame.TransformToParent(Body.Skeleton.GetBoneEntitialFrameWithIndex(p.Bone));
+            MatrixFrame boneWorld = Body.Frame.TransformToParent(Body.Skeleton.SafeGetBoneEntitialFrameWithIndex(p.Bone));
             Vec3 anchor = boneWorld.TransformToParent(_localOffset);
             Vec3 error = hand.origin - anchor;
             // Pulled well past the grabbed point, a rider leaves the saddle.
@@ -88,7 +88,7 @@ namespace BannerlordVR.VR.Physics
                 // living one (spring 5000, max 3000 N), one force per PhysX step.
                 long steps = EnemyPhysicsRuntime.PhysicsSteps;
                 if (steps >= 0 && !_gate.CanApply(steps)) return;
-                float mass = PartMass(Body.Skeleton.GetBoneName(p.Bone) ?? "");
+                float mass = PartMass(Body.Skeleton.SafeGetBoneName(p.Bone) ?? "");
                 float k = Math.Min(RagdollPinDrive.HandSpring, mass * RagdollPinDrive.HandNaturalFrequency * RagdollPinDrive.HandNaturalFrequency);
                 float c = Math.Min(RagdollPinDrive.HandDamper * 4, mass * RagdollPinDrive.HandDampingRate);
                 Vec3 force = InteractionMath.ClampMagnitude(error * k - (p.Velocity - targetVelocity) * c, RagdollPinDrive.HandMaxForce);
@@ -125,7 +125,7 @@ namespace BannerlordVR.VR.Physics
                 MatrixFrame target = Body.Frame.TransformToLocalNonOrthogonal(hand);
                 target.rotation.Orthonormalize();
                 target.origin = Body.Frame.TransformToLocalNonOrthogonal(boneWorld.origin + error);
-                string name = Body.Skeleton.GetBoneName(p.Bone) ?? "";
+                string name = Body.Skeleton.SafeGetBoneName(p.Bone) ?? "";
                 if (name.EndsWith("hand"))
                     CompliantPose.Arm(Body.Skeleton, p.Bone, target, name.StartsWith("l_")
                         ? Body.Agent.Monster.LeftUpperArmBoneIndex : Body.Agent.Monster.RightUpperArmBoneIndex);

@@ -167,7 +167,7 @@ namespace BannerlordVR.VR.Physics
             else
             {
                 EnemyPhysicsRuntime.ApplyLivingImpact(body, point, velocity, push, 1 + Math.Min(6, item.Weight));
-                Disarm.ArmStab(body.Agent, point.Bone, point.Part, body.Skeleton.GetBoneName(point.Bone));
+                Disarm.ArmStab(body.Agent, point.Bone, point.Part, body.Skeleton.SafeGetBoneName(point.Bone));
             }
         }
 
@@ -178,7 +178,7 @@ namespace BannerlordVR.VR.Physics
         // Live or a filed corpse (whose visuals no longer hand out a skeleton).
         private static MatrixFrame BoneWorld(Agent agent, sbyte bone) =>
             CorpseVisuals.Pose(agent, out MatrixFrame frame, out TaleWorlds.Engine.Skeleton skeleton) && bone < skeleton.GetBoneCount()
-                ? frame.TransformToParent(skeleton.GetBoneEntitialFrameWithIndex(bone)) : new MatrixFrame(Mat3.Identity, new Vec3(float.NaN, 0, 0));
+                ? frame.TransformToParent(skeleton.SafeGetBoneEntitialFrameWithIndex(bone)) : new MatrixFrame(Mat3.Identity, new Vec3(float.NaN, 0, 0));
 
         // A planted blade follows its bone and never rests long enough to
         // glide home; drawing the weapon again ends its flight in VrThrow.

@@ -97,8 +97,8 @@ namespace BannerlordVR.VR
         /// along the body's heading: up and forward. Added to the anchor after the
         /// recentre, so a recentre does not cancel it; the hands share the anchor
         /// and move with it. Live: the VR tab sets them.</summary>
-        /// <summary>TEST 352d: the head offset the anchor was moved by this frame,
-        /// world; the saddle body puts its head where the camera really is.</summary>
+        /// <summary>The rendered anchor's camera adjustment in world metres;
+        /// body tracking subtracts it so calibration does not move the torso.</summary>
         public static Vec3 HeadOffsetWorld { get; private set; }
 
         public static float HeadOffsetUp { get; set; } = ClampOffset(VrConfig.Float("head_offset_up_m", 0f));
@@ -114,10 +114,15 @@ namespace BannerlordVR.VR
         public static float HeadOffsetMountedUp { get; set; } =
             ClampOffset(VrConfig.Float("head_offset_mounted_up_m", 0.10f));
 
-        /// <summary>TEST 307: added to HeadOffsetForward only while the player
-        /// rides, in metres; negative is back. The user asked for 0.10 back.</summary>
-        private static readonly float MountedForward =
+        /// <summary>The saddle's independent forward/back camera adjustment,
+        /// in metres; negative is back. The VR tab sets it live.</summary>
+        public static float HeadOffsetMountedForward { get; set; } =
             ClampOffset(VrConfig.Float("head_offset_mounted_forward_m", -0.10f));
+
+        internal static Vec3 HeadCameraOffset(Mat3 heading, bool riding) =>
+            heading.TransformToParent(new Vec3(0f,
+                riding ? HeadOffsetMountedForward : HeadOffsetForward,
+                riding ? HeadOffsetMountedUp : HeadOffsetUp, -1f));
 
         /// <summary>Applies a new world scale, clamped. Returns what was actually
         /// set, which is what a caller should display.</summary>
@@ -336,6 +341,18 @@ namespace BannerlordVR.VR
         private static float _heightZ;
         private static bool _haveHeightZ;
 
+        // TEST 1430: "every time I mount or spawn on a horse I should be in the same
+        // place; only a manual recentre recentres". The headset's zero is set by the
+        // first Ready of the session and by F10 / the panel / the controller - and
+        // kept for the rest of the session. Spawns, the saddle settle and the
+        // mission's first pose re-zero the room state around it but do not move it.
+        private static bool _haveZero;
+        private static bool _keepZero;
+        // TEST 1431: Ready still faces you along the spawn (as before 1430) - only the
+        // zero's POSITION is kept; a held yaw twisted the body against the look.
+        private static bool _rezeroYaw;
+        private static Vec3 _zeroEye;
+
         /// <summary>
         /// TEST 661: "after pre-battle I sometimes spawn in the wrong position on the
         /// horse" - and the logs show the left stick held for a recentre 8-10 s after
@@ -350,6 +367,7 @@ namespace BannerlordVR.VR
         /// </summary>
         private static readonly float SaddleSettleS = VrConfig.Float("mounted_spawn_settle_s", 1.0f);
         private static long _settleAt;
+        private const float SettleWaitS = 5f;
         private static bool _keepYaw;
 
         // TEST 356: an explicit recentre (F10, the panel) also measures the
@@ -396,6 +414,41 @@ namespace BannerlordVR.VR
         /// Body axes are the entitial ones - X right, Y forward, Z up - so this
         /// feeds VrRoomscale and VrBodyIk without a conversion.</summary>
         public static Vec3 RoomOffset { get; private set; }
+
+        private static readonly float MountedLeanScale = Math.Max(0f, Math.Min(1f, VrConfig.Float("mounted_lean_scale", 0.5f)));
+        private static readonly float MountedCameraLimit = Math.Max(0f, VrConfig.Float("mounted_camera_limit_m", 0.2032f));
+        internal static bool MountedCameraLimited { get; set; } = VrConfig.Bool("mounted_camera_limit_enabled", true);
+        private static bool _vanillaMountedLimit;
+        private static Vec3 _mountedRoomNeutral;
+        private static bool _haveMountedRoomNeutral;
+        private static Vec3 _mountedShift;      // TEST 822: last frame's limit shift, world
+
+        internal static Vec3 MountedRoomOffset(Vec3 offset, Vec3 eyeSwing, bool vanilla)
+        {
+            if (!_haveMountedRoomNeutral)
+            {
+                _mountedRoomNeutral = offset - eyeSwing;
+                _haveMountedRoomNeutral = true;
+            }
+            if (!MountedCameraLimited)
+                return offset;
+            // Keep the unlimited stance and eye motion around the neck pivot; limit only leaning.
+            Vec3 neutral = _mountedRoomNeutral + eyeSwing;
+            offset = (offset - neutral) * MountedLeanScale;
+            if (vanilla)
+            {
+                // Allow a little more reach over the saddle without widening side or backward travel.
+                offset = new Vec3(Math.Max(-MountedCameraLimit, Math.Min(MountedCameraLimit, offset.x)),
+                    Math.Max(-MountedCameraLimit, Math.Min(MountedCameraLimit * 1.25f, offset.y)),
+                    Math.Max(-MountedCameraLimit * 1.25f, Math.Min(MountedCameraLimit, offset.z)), -1f);
+                Vec3 towardHorse = new Vec3(0f, Math.Max(0f, offset.y), Math.Min(0f, offset.z), -1f);
+                float distance = towardHorse.Length;
+                float limit = MountedCameraLimit * 1.25f;
+                if (distance > limit)
+                    offset += towardHorse * (limit / distance - 1f);
+            }
+            return neutral + offset;
+        }
 
         /// <summary>The raw head velocity in body axes, metres per second,
         /// smoothed. The feed-forward term in VrRoomscale: the player's own
@@ -545,7 +598,11 @@ namespace BannerlordVR.VR
 
             Vec3 d = Vec3.Zero;
             Agent agent = Mission.Current?.MainAgent;
-            if (FinishOn && _leadOn && AnchorAgentValid && agent != null && agent.IsActive())
+            // TEST 1460: on a moving deck the finish runs standing (and seated at a
+            // machine) too. Without it the view stood a tick behind the deck's carry
+            // while the body was drawn where the deck took it: the view swam against
+            // the ship and the body bent to reach a stale head.
+            if (FinishOn && (_leadOn || VrPlatform.OnMovingDeck) &&AnchorAgentValid && agent != null && agent.IsActive())
             {
                 Vec3 miss = agent.Position - AnchorAgentPosition - Lead;
                 if (agent == _finishSaddleRider && agent.MountAgent == _finishSaddleMount
@@ -572,7 +629,7 @@ namespace BannerlordVR.VR
 
             // TEST 514: the view's height on stairs, after the miss so it smooths the
             // height actually rendered.
-            StairShift = StairDz(agent, Anchor.origin.z + d.z);
+            StairShift = StairDz(agent, Anchor.origin + d);
             d.z += StairShift;
 
             ViewFinish = d;
@@ -628,19 +685,37 @@ namespace BannerlordVR.VR
         /// hitch or a teleport: exact, from there. Returns the shift to add to the
         /// view's z.
         /// </summary>
-        private static float StairDz(Agent agent, float rawZ)
+        private static float StairDz(Agent agent, Vec3 view)
         {
             long now = Stopwatch.GetTimestamp();
             float dt = _stairAt == 0L ? 0f : (float)((now - _stairAt) / (double)Stopwatch.Frequency);
             _stairAt = now;
 
             Vec3 pos = agent != null ? agent.Position : Vec3.Zero;
+            // TEST 1460 turned the fit off on a heaving deck (it read the waves' rise
+            // as steps), so ship stairs snapped every step. TEST 1680: on a deck the fit
+            // runs in the ship's frame - its stairs are there, its waves are not. The
+            // shift comes out along the deck's up, ~world z at a ship's roll.
+            bool deck = VrPlatform.OnMovingDeck;
+            if (deck && VrPlatform.TryDeckFrame(out MatrixFrame deckFrame))
+            {
+                pos = deckFrame.TransformToLocalNonOrthogonal(pos);
+                view = deckFrame.TransformToLocalNonOrthogonal(view);
+            }
+            else
+            {
+                deck = false;
+            }
+            float rawZ = view.z;
             float dx = pos.x - _stairPos.x, dy = pos.y - _stairPos.y;
             float step = (float)Math.Sqrt(dx * dx + dy * dy);
             _stairPos = pos;
+            bool sameFrame = deck == _stairDeck;
+            _stairDeck = deck;
 
             // A ship carrying a machine user is not a staircase.
             if (StairWindowM <= 0f || agent == null || !agent.IsActive() || agent.HasMount || agent.IsUsingGameObject || !AnchorAgentValid
+                || !sameFrame
                 || dt <= 0f || dt > 0.25f || !_haveStair || step > 1f || Math.Abs(rawZ - _stairLastZ) > 1.5f
                 || Airborne(agent) || VrLadder.Climbing(agent))
             {
@@ -727,7 +802,7 @@ namespace BannerlordVR.VR
         private static float _stairLastZ, _stairTravel, _stairWeight;
         private static int _stairN;
         private static readonly float[] _stairPath = new float[128], _stairHeight = new float[128];
-        private static bool _haveStair;
+        private static bool _haveStair, _stairDeck;
 
         /// <summary>TEST 446: this frame's finish (zero when none), for VrHeadBody's
         /// probe and the re-publish in VrAfrRenderer.AimEngineCamera.</summary>
@@ -1191,6 +1266,7 @@ namespace BannerlordVR.VR
             _manualRecentre = true;
             _measureHeight |= measureHeight;
             _keepHeight = keepHeight && !measureHeight;
+            _keepZero = false;      // TEST 1430: the one thing that moves the zero
 
             VrLog.Info("Recentre requested: the view will move to the character and the "
                        + "physical offset will start again from zero.");
@@ -1200,6 +1276,104 @@ namespace BannerlordVR.VR
             // IS the thing in front of them - so a screen left somewhere awkward
             // is fixable without restarting the game.
             VrFlatScreen.RequestRepin();
+        }
+
+        private static int _spaceChanges = -1;
+        private static long _runtimeRecentreAt;
+        private static bool _noSpaceChanges;
+
+        /// <summary>The headset's own recentre (Meta / SteamVR button) moves the tracking
+        /// space under the kept zero (TEST 1430), so every later spawn landed off by that
+        /// shift. Taken as a manual recentre (height kept: the STAGE floor stays), once the
+        /// runtime's new space is in effect, and the zero is taken again from it.</summary>
+        internal static void PollRuntimeRecentre()
+        {
+            if (_noSpaceChanges)
+                return;
+            int n;
+            try { n = NativeMethods.bvr_reference_space_changes(); }
+            catch (EntryPointNotFoundException) { _noSpaceChanges = true; return; }
+
+            long now = Stopwatch.GetTimestamp();
+            if (_spaceChanges < 0)
+                _spaceChanges = n;
+            else if (n != _spaceChanges)
+            {
+                _spaceChanges = n;
+                _runtimeRecentreAt = now + Stopwatch.Frequency / 2;   // the change takes effect at its changeTime
+            }
+
+            if (_runtimeRecentreAt != 0 && now >= _runtimeRecentreAt)
+            {
+                _runtimeRecentreAt = 0;
+                _haveZero = false;   // the map's recentre places the table only; the next Ready re-zeroes
+                VrLog.Info("Headset recentre (runtime button): recentring the view and taking the zero again.");
+                RequestRecentre(keepHeight: true);
+            }
+        }
+
+        /// <summary>VR off (VrFlatMode): Update returns before it can see the look
+        /// change hands, so the next VR frame takes control afresh from the game's
+        /// own look - where the player was facing on the monitor.</summary>
+        internal static void ForgetLookControl() => _wasDrivingLook = false;
+
+        private static void BeginPlayerControl(MatrixFrame headStage, Vec3 look, Vec2 facing)
+        {
+            VrEngineAim.BeginControl(look, facing);
+            VrHeadBody.Recapture();
+            _wasDrivingLook = true;
+            _recentreRequested = _manualRecentre = true;
+            _keepHeight = _keepYaw = false;
+            // TEST 1430: the session's first Ready sets the zero; later ones keep it
+            // (and its height), so a spawn lands where the last manual recentre put you.
+            _keepZero = _rezeroYaw = true;
+            if (!_haveZero)
+            {
+                _heightZ = LevelEye(headStage).z;
+                _haveHeightZ = true;
+            }
+            _settleAt = SaddleSettleS > 0f
+                ? Stopwatch.GetTimestamp() + (long)(SaddleSettleS * Stopwatch.Frequency) : 0L;
+            _facingCheckUntil = Stopwatch.GetTimestamp() + (long)(1.5 * Stopwatch.Frequency);
+            VrLog.Info("Taking control of the mission: centered on the current stance and spawn facing; "
+                       + "deployment position and heading discarded.");
+        }
+
+        private static long _facingCheckUntil;
+
+        /// <summary>TEST 824: "the spawn with wrong position and direction still
+        /// happens". On some spawns the takeover frame reads the agents before the
+        /// end of deployment places them: the seed said 0.0 deg for the horse AND the
+        /// look (defaults), then the rider sat 89 deg off the anchor, chest at its
+        /// -90 cap. For 1.5 s, if the horse ends up more than 30 deg from the body
+        /// heading, the heading is put on it - once. Never continuously: head aim can
+        /// steer the horse, and following it would feed back.</summary>
+        private static void CheckSpawnFacing(Agent player)
+        {
+            if (_facingCheckUntil == 0L)
+                return;
+            if (Stopwatch.GetTimestamp() >= _facingCheckUntil || player == null || !player.IsActive())
+            {
+                _facingCheckUntil = 0L;
+                return;
+            }
+            if (player.MountAgent == null)
+                return;
+
+            Vec2 f = VrEngineAim.SpawnFacing(player);
+            if (f.LengthSquared < 1e-6f)
+                return;
+            float horse = (float)Math.Atan2(f.x, f.y);
+            float off = horse - VrEngineAim.BodyYaw;
+            off = (float)Math.Atan2(Math.Sin(off), Math.Cos(off));
+            if (Math.Abs(off) < 30f * (float)(Math.PI / 180.0))
+                return;
+
+            VrEngineAim.TurnBody(-off);
+            _facingCheckUntil = 0L;
+            VrLog.Info(string.Format(CultureInfo.InvariantCulture,
+                "TEST 824: the horse was placed after control was taken - body heading moved {0:F1} deg onto it ({1:F1} deg).",
+                off * 57.2957795f, horse * 57.2957795f));
         }
 
         /// <summary>
@@ -1218,40 +1392,6 @@ namespace BannerlordVR.VR
             // VrMissionPhase.
             if (!VrMissionPhase.VrOwnsCamera)
                 return false;
-
-            // TAKING CONTROL RECENTRES ONCE.
-            //
-            // The session's automatic recentre happens with the main menu up - at
-            // a desk, in a chair, wherever the headset was when the game started.
-            // Everything after it is measured from that pose, so a player who then
-            // stands up and walks to the middle of their room arrives in the battle
-            // physically offset from their character, with nothing to say so. One
-            // recentre at the moment the mission becomes theirs puts the character
-            // under them and starts the offset from there.
-            if (VrMissionPhase.VrDrivesLook)
-            {
-                if (!_wasDrivingLook)
-                {
-                    _wasDrivingLook = true;
-
-                    if (Mission.Current?.MainAgent != null)
-                    {
-                        _recentreRequested = true;
-                        _manualRecentre = true;
-                        _keepHeight = true;     // TEST 389: automatic - the F10 height stands
-                        _settleAt = SaddleSettleS > 0f
-                            ? Stopwatch.GetTimestamp() + (long)(SaddleSettleS * Stopwatch.Frequency)
-                            : 0L;
-                        VrLog.Info("Taking control of the mission: recentring once, so the "
-                                   + "character starts under you rather than wherever the "
-                                   + "game was launched from.");
-                    }
-                }
-            }
-            else
-            {
-                _wasDrivingLook = false;
-            }
 
             Camera combat = screen.CombatCamera;
             if (combat == null)
@@ -1293,8 +1433,25 @@ namespace BannerlordVR.VR
 
             LogCameraConvention(combat);
 
+            MatrixFrame headStage = VrMath.ToBannerlord(
+                Views[0].Orientation,
+                Scale(VrMath.Midpoint(Views[0].Position, Views[1].Position)));
+            // Wait for a usable pose and the new screen's reset before consuming the handoff.
+            Agent player = Mission.Current?.MainAgent;
+            bool takingControl = VrMissionPhase.VrDrivesLook && !_wasDrivingLook
+                && player != null && player.IsActive();
+            if (takingControl)
+                BeginPlayerControl(headStage, player.LookDirection, VrEngineAim.SpawnFacing(player));
+            else if (!VrMissionPhase.VrDrivesLook)
+                _wasDrivingLook = false;
+
+            if (!takingControl)
+                CheckSpawnFacing(player);
+
             // ---- body anchor -----------------------------------------------
             MatrixFrame body = ResolveAnchor(combat);
+            if (takingControl)
+                body.rotation = VrEngineAim.BodyHeading();
 
             Agent anchorAgent = Mission.Current?.MainAgent;
             AnchorAgentValid = anchorAgent != null && anchorAgent.IsActive();
@@ -1313,17 +1470,15 @@ namespace BannerlordVR.VR
             if (AnchorAgentValid)
                 body.origin.z += VrCrouch.Lift(anchorAgent, body.origin.z - anchorAgent.Position.z);
 
+            // TEST 1000: "camera doesn't crouch with the crouch button". On foot the
+            // anchor is the head-driven body's upright eye (key 1), which no game
+            // crouch lowers; the formula (key 2) and the game camera (key 0) do.
+            float keyDrop = AnchorAgentValid ? VrCrouch.KeyDrop(anchorAgent) : 0f;
+            if (_anchorKey == 1)
+                body.origin.z -= keyDrop;
+
             // TEST 391: walking, ahead by one tick's travel - see WalkLead.
             body.origin += WalkLead(anchorAgent);
-
-            // ---- head pose in stage space ----------------------------------
-            // Midpoint of the two eye positions. Orientation is taken from the
-            // left eye: OpenXR runtimes report both eyes with the same
-            // orientation in every case that matters, and averaging quaternions
-            // properly is more machinery than the difference justifies.
-            MatrixFrame headStage = VrMath.ToBannerlord(
-                Views[0].Orientation,
-                Scale(VrMath.Midpoint(Views[0].Position, Views[1].Position)));
 
             if (_heightMeasureRequested)
             {
@@ -1331,15 +1486,26 @@ namespace BannerlordVR.VR
                 VrBodyHeight.Measure(headStage, "Measure my height");
             }
 
-            if (_settleAt != 0L && Stopwatch.GetTimestamp() >= _settleAt)
+            // TEST 973: "spawned on my mount, my character is bent down - I always
+            // need to recentre". The settle fired at 1 s on the eye formula; the
+            // saddle camera took over ~0.8 s later (a 0.33 m seam) and the saddle
+            // pose after that, so it calibrated against an anchor about to move.
+            // It now waits for the saddle anchor, its pose and the seam to finish
+            // (at most SettleWaitS more).
+            bool settleReady = (_anchorKey == 0 || _anchorKey == 3) && VrHeadBody.SaddleCaptured
+                               && _seamNow.LengthSquared < 1e-4f;
+            if (_settleAt != 0L && Stopwatch.GetTimestamp() >= _settleAt
+                && (settleReady || Stopwatch.GetTimestamp() >= _settleAt + (long)(SettleWaitS * Stopwatch.Frequency)))
             {
                 _settleAt = 0L;
                 if (Mission.Current?.MainAgent?.HasMount == true)
                 {
-                    _recentreRequested = _manualRecentre = _keepHeight = _keepYaw = true;
+                    _recentreRequested = _manualRecentre = _keepHeight = _keepYaw = _keepZero = true;
                     VrHeadBody.Recapture();
                     VrLog.Info("TEST 661: mounted spawn settled - recentred once more (position and saddle "
-                               + "offset; the yaw stays the spawn's). mounted_spawn_settle_s = 0 turns it off.");
+                               + "offset; the yaw stays the spawn's). mounted_spawn_settle_s = 0 turns it off. TEST 973: "
+                               + (settleReady ? "on the saddle anchor, its pose taken." : "the saddle anchor never "
+                               + "settled (source " + _anchorKey + ") - recentred anyway after " + SettleWaitS + " s more."));
                 }
             }
 
@@ -1352,9 +1518,49 @@ namespace BannerlordVR.VR
                 // looking down set the standing height low and the body could not
                 // reach the head standing straight ("head missed by 0.093 m").
                 bool keep = _keepHeight && _haveHeightZ;
-                _recentre = ComputeRecentre(headStage, keep ? _heightZ : (float?)null,
-                                            _keepYaw ? _recentre.rotation : (Mat3?)null);
-                _keepHeight = _keepYaw = false;
+                // TEST 1430: automatic recentres (Ready after the first, the saddle
+                // settle, a mission's first pose) keep the zero; only manual ones move it.
+                bool keepZero = _haveZero && (_keepZero || !_manualRecentre);
+                float viewYaw = Yaw(body.rotation) + Yaw(_recentre.rotation);
+                if (!keepZero)
+                {
+                    _recentre = ComputeRecentre(headStage, keep ? _heightZ : (float?)null,
+                                                _keepYaw ? _recentre.rotation : (Mat3?)null);
+                    if (_manualRecentre)
+                    {
+                        _haveZero = true;
+                        _zeroEye = LevelEye(headStage);
+                        if (keep)
+                            _zeroEye.z = _heightZ;
+                    }
+                }
+                else if (_rezeroYaw)
+                    _recentre = ComputeRecentre(headStage, keepEye: _zeroEye);
+
+                // TEST 1430: a recentre on a horse faces the horse - looking straight
+                // ahead is the horse's forward, whatever the body heading drifted to.
+                Agent seated = Mission.Current?.MainAgent;
+                if (!keepZero && !_keepYaw && seated?.MountAgent != null)
+                {
+                    Vec2 hf = VrEngineAim.SpawnFacing(seated);
+                    if (hf.LengthSquared > 1e-6f)
+                    {
+                        VrEngineAim.TurnBody(-WrapPi((float)Math.Atan2(hf.x, hf.y) - VrEngineAim.BodyYaw));
+                        if (VrEngineAim.AnchorMustIgnoreLook)
+                            body.rotation = VrEngineAim.BodyHeading();
+                    }
+                }
+                else if (!keepZero && !_keepYaw && !VrHeadBody.Saddled(seated) && VrEngineAim.AnchorMustIgnoreLook)
+                {
+                    // TEST 1431: "on ground don't change the camera direction". The body
+                    // turns to face where you look instead of the world turning to put
+                    // your look on the body - the view keeps its direction, and the glide
+                    // is position only (a glided turn swung the chest 30-45 deg behind).
+                    VrEngineAim.TurnBody(-WrapPi(viewYaw - Yaw(_recentre.rotation) - Yaw(body.rotation)));
+                    body.rotation = VrEngineAim.BodyHeading();
+                }
+                _keepHeight = _keepYaw = _keepZero = _rezeroYaw = false;
+                _glideArm = true;   // TEST 1430: the view eases to the new zero, never snaps
 
                 if (_measureHeight)
                 {
@@ -1379,6 +1585,7 @@ namespace BannerlordVR.VR
                 _roomShift = Vec3.Zero;
                 _roomVelocity = Vec3.Zero;
                 _haveRoomRaw = false;
+                _haveMountedRoomNeutral = false;
 
                 if (_manualRecentre)
                 {
@@ -1407,6 +1614,7 @@ namespace BannerlordVR.VR
                 _anchorHoldStill = false;
 
                 VrBodyIk.ForgetOffset();
+                VrBodyHide.ArmShoulderProbe();      // TEST 825
                 VrHeadAim.SnapBody();   // TEST 291d
 
                 Agent recentred = Mission.Current?.MainAgent;
@@ -1437,26 +1645,31 @@ namespace BannerlordVR.VR
             MatrixFrame anchor = body.TransformToParent(_recentre);
 
             // TEST 293: the VR tab's head offset, along the body's heading.
-            // TEST 298/307: plus head_offset_mounted_forward_m while riding; TEST 442:
-            // the saddle's own height instead of the on-foot one.
+            // The saddle has its own height and forward/back adjustment.
             // TEST 449: Saddled - the saddle's offsets hold until the dismount is done.
             bool riding = VrHeadBody.Saddled(Mission.Current?.MainAgent);
-            float headUp = riding ? HeadOffsetMountedUp : HeadOffsetUp;
-            float headForward = HeadOffsetForward + (riding ? MountedForward : 0f);
-            HeadOffsetWorld = body.rotation.TransformToParent(new Vec3(0f, headForward, headUp, -1f));
-            if (headUp != 0f || headForward != 0f)
-                anchor.origin += HeadOffsetWorld;
+            HeadOffsetWorld = HeadCameraOffset(body.rotation, riding);
+            anchor.origin += HeadOffsetWorld;
 
             // TEST 449: where the anchor comes from changing (the saddle's animated
             // eye <-> the standing body's eye, on a mount or a dismount's hand-over)
             // glides over anchor_seam_s instead of jumping the view.
-            anchor.origin += AnchorSeam(anchor.origin);
+            anchor.origin += AnchorSeam(anchor.origin, riding);
+
+            // TEST 1435: off the mount's side with the body through a mount/dismount.
+            anchor.origin += TransitPush(AnchorAgentValid ? anchorAgent : null, _seamDt);
 
             // Room scale, before the pair is latched: the consumed shift moves the
             // anchor the world over so a physical step the avatar has walked out is
             // not counted twice, and both eyes of the pair must be drawn from the
             // one room origin this produces. See UpdateRoomScale.
             UpdateRoomScale(body, headStage, ref anchor);
+
+            // TEST 1430: a recentre eases over recentre_glide_s instead of snapping.
+            anchor = RecentreGlide(anchor, headStage.origin);
+
+            // TEST 1589: at a ship's helm the view rolls and pitches with the deck.
+            anchor = VrHelm.Tilt(anchor);
 
             // Both eyes of a pair must come from ONE CAMERA as well as one world.
             //
@@ -1883,6 +2096,7 @@ namespace BannerlordVR.VR
         /// released rather than abandoned.</summary>
         public static void Reset()
         {
+            _wasDrivingLook = false;
             _finishArmed = false;
             _finishSaddleRider = _finishSaddleMount = null;
             // The eye cameras deliberately SURVIVE a mission change.
@@ -1925,6 +2139,8 @@ namespace BannerlordVR.VR
             _roomVelocity = Vec3.Zero;
             _roomStamp = 0L;
             RoomOffset = Vec3.Zero;
+            _vanillaMountedLimit = false;
+            _haveMountedRoomNeutral = false;
 
             // Body yaw and the input-sign calibration belong to one mission.
             VrEngineAim.Reset();
@@ -1949,6 +2165,7 @@ namespace BannerlordVR.VR
 
             VrWeaponHands.Reset();
             VrBow.Forget();
+            VrSling.Forget();
             VrBodyHide.Reset();
             VrWeaponEntity.Reset();
             VrWeaponAttach.Reset();
@@ -1959,9 +2176,26 @@ namespace BannerlordVR.VR
             VrCrouch.Reset();
             _anchorSource = AnchorSource.None;
             _settleAt = 0L;     // TEST 661: not into the next mission
+            _facingCheckUntil = 0L;
             _anchorKey = _seamKey = -1;
-            _seam = Vec3.Zero;
+            _seamFrom = _seamNow = _mountedShift = Vec3.Zero;
+            _seamT = 0f;
+            _seamRiding = false;
             _seamStamp = 0L;
+            _haveGlideLast = _glideArm = false;     // TEST 1430: nothing to glide from in a new mission
+            _glideT = float.MaxValue;
+            _glideStamp = 0L;
+            _anchorSig = _seamSig = 0;     // TEST 1432
+            _seamCarry = _seamVel = Vec3.Zero;
+            _haveSeamOut = _haveSeamWorld = _transitOn = false;     // TEST 1433/1434
+            _pushW = 0f;                                            // TEST 1435
+            _pushMount = null;
+            _pushBase = Vec3.Zero;                                  // TEST 1437
+            _pushSide = 0;
+            _pushDismount = _haveLat = false;
+            _pushProg = 0f;
+            TransitPushWorld = Vec3.Zero;
+            _seamMinS = SeamS;
             _loggedCameraConvention = false;
 
             // Cameras survive a mission change, so their projections do too.
@@ -2017,7 +2251,8 @@ namespace BannerlordVR.VR
         /// which sign convention RotateAboutUp uses - a guess that fails as
         /// "recentre turns me 180 degrees the wrong way".
         /// </summary>
-        private static MatrixFrame ComputeRecentre(MatrixFrame head, float? keepZ = null, Mat3? keepYaw = null)
+        private static MatrixFrame ComputeRecentre(MatrixFrame head, float? keepZ = null, Mat3? keepYaw = null,
+                                                   Vec3? keepEye = null)
         {
             // TEST 661: keepYaw - a recentre's own rotation (flat transposed) kept;
             // transposed back it is that recentre's flat.
@@ -2028,7 +2263,7 @@ namespace BannerlordVR.VR
 
             // TEST 389: from where the eyes would be with the head LEVEL on the same
             // neck pivot - a recentre taken looking down sat ~0.1 m low.
-            Vec3 eye = LevelEye(head);
+            Vec3 eye = keepEye ?? LevelEye(head);   // TEST 1431: the kept zero's point
             if (keepZ.HasValue)
                 eye.z = keepZ.Value;
 
@@ -2141,6 +2376,36 @@ namespace BannerlordVR.VR
 
             if (_roomShift.LengthSquared > 0f)
                 anchor.origin = anchor.origin - body.rotation.TransformToParent(_roomShift);
+
+            Agent rider = Mission.Current?.MainAgent;
+            bool riding = VrMissionPhase.VrDrivesLook && VrHeadBody.Saddled(rider);
+            if (rider?.HasMount == true)
+            {
+                string monster = rider.MountAgent?.Monster?.StringId;
+                _vanillaMountedLimit = monster == "horse" || monster == "camel";
+            }
+            else if (!riding)
+                _vanillaMountedLimit = false;
+            if (riding)
+            {
+                Vec3 rawOffset = RoomOffset;
+                Vec3 eyeSwing = _recentre.rotation.TransformToParent(headStage.origin - LevelEye(headStage));
+                RoomOffset = MountedRoomOffset(rawOffset, eyeSwing, _vanillaMountedLimit);
+                // One shift for both eyes, the hands and the rider; keep stereo offsets intact.
+                _mountedShift = body.rotation.TransformToParent(RoomOffset - rawOffset);
+                anchor.origin += _mountedShift;
+            }
+            else
+            {
+                _haveMountedRoomNeutral = false;
+                // TEST 822: the limit's shift ends with the ride - eased out, not dropped.
+                if (_mountedShift.LengthSquared > 0f && SeamS > 1e-4f)
+                {
+                    anchor.origin += _mountedShift;
+                    SeamKick(_mountedShift);
+                }
+                _mountedShift = Vec3.Zero;
+            }
         }
 
         // --- rotation-gain instrumentation -----------------------------------
@@ -2440,50 +2705,400 @@ namespace BannerlordVR.VR
         // Which branch of ResolveAnchor's agent path built the anchor: 0 the game's
         // camera (the saddle, an attack hold or its melt), 1 the standing body's
         // held eye, 2 the stable formula, 3 the camel's calibrated saddle; -1 no agent.
-        private static int _anchorKey = -1, _seamKey = -1;
-        private static Vec3 _seam, _seamLast;
+        private static int _anchorKey = -1, _seamKey = -1, _seamNeutral;
+        private static Vec3 _seamFrom, _seamLast, _seamNow;
+        private static float _seamT;
+        private static bool _seamRiding;
         private static long _seamStamp;
-        private static readonly float SeamS = Math.Max(0f, VrConfig.Float("anchor_seam_s", 0.3f));
+        private static readonly float SeamS = Math.Max(0f, VrConfig.Float("anchor_seam_s", 0.45f));   // TEST 1432: was 0.3
+
+        // TEST 822: a long hand-over (Y mounts: 1.3-1.5 m) eases out over up to
+        // anchor_seam_max_s at no more than anchor_seam_speed_mps at its fastest.
+        private static readonly float SeamSpeed = Math.Max(0.1f, VrConfig.Float("anchor_seam_speed_mps", 2.0f));
+        private static readonly float SeamMaxS = Math.Max(0f, VrConfig.Float("anchor_seam_max_s", 1.5f));
 
         /// <summary>TEST 449: the glide for this frame's anchor. Measured against
         /// the agent, so the travel of the frame the source changed on is not taken
         /// for a jump.</summary>
-        private static Vec3 AnchorSeam(Vec3 origin)
+        private static Vec3 AnchorSeam(Vec3 origin, bool riding)
         {
             int key = AnchorAgentValid ? _anchorKey : -1;
             Vec3 rel = AnchorAgentValid ? origin - AnchorAgentPosition : origin;
-            bool changed = key >= 0 && _seamKey >= 0 && key != _seamKey;
+            // TEST 822: the saddle's head offsets switching on or off is a seam too.
+            bool changed = key >= 0 && _seamKey >= 0 && (key != _seamKey || riding != _seamRiding);
+            // TEST 1431: a new standing point (after a dismount, a recentre) moves the
+            // standing-body anchor in one frame - eased like a source change.
+            int neutral = VrHeadBody.NeutralVersion;
+            changed |= key == 1 && _seamKey == 1 && neutral != _seamNeutral;
+            _seamNeutral = neutral;
+            // TEST 1432: and every other on/off term of the saddle anchor - the
+            // centreline seat, the saddle-lean correction (it dropped out in one frame
+            // when HasMount fell at the dismount's start) - goes through the seam.
+            changed |= key >= 0 && _seamKey >= 0 && _anchorSig != _seamSig;
+            _seamSig = _anchorSig;
+            // TEST 1445: riding a dismount's drawn head (key 4), a one-frame jump of the
+            // animation (0.36-0.46 m on its first frame with the head turned 90 deg)
+            // glides from where the view was, like the edges into and out of key 4.
+            Agent seamAgent = Mission.Current?.MainAgent;
+            bool pop = key == 4 && _seamKey == 4 && _haveSeamWorld
+                       && (origin - _seamOrigin).Length > 0.30f
+                       && seamAgent != null && VrHeadBody.DismountPlaying(seamAgent);
+            if (pop)
+                VrLog.Info(string.Format(CultureInfo.InvariantCulture,
+                    "TEST 1445: the dismount animation jumped {0:F2} m in a frame - the view glides over it.",
+                    (origin - _seamOrigin).Length));
+            changed |= pop;
+            _seamOrigin = origin;
             if (key < 0)
-                _seam = Vec3.Zero;
+                _seamFrom = _seamCarry = _seamVel = Vec3.Zero;
 
             long now = Stopwatch.GetTimestamp();
             float dt = _seamStamp == 0L ? 1f / 90f : (float)((now - _seamStamp) / (double)Stopwatch.Frequency);
             _seamStamp = now;
             if (dt <= 0f || dt > 0.25f)
                 dt = 1f / 90f;
+            _seamDt = dt;
 
             Vec3 jump = _seamLast - rel;
-            Vec3 seam = Glide(ref _seam, ref _seamLast, rel, changed, dt, SeamS);
+            // TEST 1433/1434: into or out of a mount/dismount (key 4) the glide starts
+            // from where the view WAS in the world, not against the agent - the engine
+            // moves (and at the ends may place) the rider then - carrying its speed.
+            bool edge = key == 4 || _seamKey == 4;
+            // TEST 1435: and lasts at least mount_transition_glide_s - fixed for the
+            // whole glide, since its duration is recomputed every frame.
+            if (changed)
+                _seamMinS = edge ? Math.Max(SeamS, TransitGlideS) : SeamS;
+            Vec3 seam = GlideCarry(ref _seamFrom, ref _seamCarry, ref _seamT, ref _seamLast, rel, changed, dt, _seamMinS, _seamVel);
+            if (changed && edge && _haveSeamWorld)
+            {
+                _seamFrom = _seamWorld - origin + _seamCarry * dt;
+                seam = _seamFrom;
+                jump = _seamFrom;
+            }
             if (changed)
                 VrLog.Info(string.Format(CultureInfo.InvariantCulture,
-                    "TEST 449: the anchor's source changed ({0} -> {1}; 0 saddle/game camera, 1 standing body, "
-                    + "2 eye formula, 3 camel saddle); the view glides {2:F3} m over {3:F2} s instead of jumping.",
-                    _seamKey, key, jump.Length, SeamS));
+                    "TEST 449: the anchor's source changed ({0} -> {1}, saddle offsets {2}, seat/lean {5}; 0 saddle/game camera, "
+                    + "1 standing body, 2 eye formula, 3 camel saddle); the view eases {3:F3} m over {4:F2} s instead of jumping, "
+                    + "carrying its {6:F2} m/s (TEST 1432).",
+                    _seamKey, key, riding ? "on" : "off", jump.Length, SeamDuration(_seamFrom.Length, _seamMinS), _anchorSig,
+                    _seamCarry.Length));
+
+            // TEST 1432: the view's own velocity against the agent, so the next
+            // hand-over continues it instead of stopping dead where the animation was.
+            Vec3 outRel = rel + seam;
+            if (key >= 0 && _haveSeamOut)
+            {
+                Vec3 v = (outRel - _seamOut) * (1f / dt);
+                if (v.Length > 4f)
+                    v = Vec3.Zero;      // a teleport, not motion
+                _seamVel += (v - _seamVel) * (1f - (float)Math.Exp(-dt / 0.03f));
+            }
+            _seamOut = outRel;
+            _haveSeamOut = key >= 0;
+            _seamWorld = origin + seam;
+            _haveSeamWorld = key >= 0;
             _seamKey = key;
+            _seamRiding = riding;
+            _seamNow = seam;
             return seam;
         }
 
-        /// <summary>TEST 449: a source change's jump goes into the seam, which then
-        /// decays over tau - so the output does not move on the frame the source
-        /// changes, then eases onto the new one. Pure; the math tests call it.</summary>
-        internal static Vec3 Glide(ref Vec3 seam, ref Vec3 last, Vec3 now, bool changed, float dt, float tau)
+        /// <summary>TEST 1438: no anchor glide under way - the view is where its source
+        /// is. Anything that takes a reference against the view waits for this.</summary>
+        internal static bool SeamSettled => _seamT >= SeamDuration(_seamFrom.Length, _seamMinS);
+
+        private static int _anchorSig, _seamSig;
+        private static float _seamDt = 1f / 90f, _seamMinS = 0.3f;
+        private static Vec3 _seamCarry, _seamVel, _seamOut, _seamWorld, _seamOrigin;
+        private static bool _haveSeamOut, _haveSeamWorld;
+
+        /// <summary>TEST 1432: Glide that also carries the view's velocity across the
+        /// change ("at the end of each transition there is a snap"): the old source
+        /// was moving (the dismount riding the animation down) and the plain glide
+        /// starts at rest, so the view stopped dead and then eased. The carried
+        /// velocity fades by k(1-k)^2 - it starts at the old speed and ends at rest,
+        /// with the same duration. Zero velocity is exactly Glide. Pure; the math
+        /// tests call it.</summary>
+        internal static Vec3 GlideCarry(ref Vec3 from, ref Vec3 carry, ref float t, ref Vec3 last, Vec3 now, bool changed,
+                                        float dt, float minS, Vec3 velocity)
         {
-            seam *= tau > 1e-4f ? (float)Math.Exp(-dt / tau) : 0f;
-            if (changed && tau > 1e-4f)
-                seam += last - now;
+            // The carried term as the running glide has it this frame (its duration).
+            float dur = SeamDuration(from.Length, minS);
+            float k = dur > 1e-4f ? Math.Min(1f, (t + dt) / dur) : 1f;
+            Vec3 carried = carry * (dur * k * (1f - k) * (1f - k));
+
+            Vec3 seam = Glide(ref from, ref t, ref last, now, changed, dt, minS);
+            if (changed)
+            {
+                // Where the view would have been: the old glide's rest, carried part
+                // included, and one frame of its motion - then that motion fades out.
+                float speed = velocity.Length;
+                carry = speed > 3f ? velocity * (3f / speed) : velocity;
+                from += carried + carry * dt;
+                return from;
+            }
+            if (k >= 1f)
+                carry = Vec3.Zero;
+            return seam + carried;
+        }
+
+        /// <summary>TEST 822: a jump the room scale makes (the mounted limit's shift
+        /// ending with the ride) eases out through the same seam.</summary>
+        private static void SeamKick(Vec3 jump)
+        {
+            _seamFrom = _seamNow + jump;    // _seamNow holds the carried part too
+            _seamCarry = Vec3.Zero;
+            _seamT = 0f;
+            _seamNow = _seamFrom;
+        }
+
+        /// <summary>TEST 449/822: a source change's jump goes into the seam, which
+        /// then eases to zero - so the output does not move on the frame the source
+        /// changes. TEST 822: smootherstep, not an exponential: that moved fastest on
+        /// its first frame (a 1.5 m Y-mount at 5 m/s, "strong stutter"); this starts
+        /// and ends at rest and takes longer the farther it goes. A change mid-glide
+        /// carries the rest of the old one. Pure; the math tests call it.</summary>
+        internal static Vec3 Glide(ref Vec3 from, ref float t, ref Vec3 last, Vec3 now, bool changed, float dt, float minS)
+        {
+            t += dt;
+            float dur = SeamDuration(from.Length, minS);
+            float k = dur > 1e-4f ? Math.Min(1f, t / dur) : 1f;
+            Vec3 seam = from * (1f - k * k * k * (k * (k * 6f - 15f) + 10f));
+            if (changed && minS > 1e-4f)
+            {
+                from = seam + (last - now);
+                t = 0f;
+                seam = from;
+            }
             last = now;
             return seam;
         }
+
+        // ---- TEST 1430: the seat on the horse's centreline ------------------------
+        // "base the horse recentre on the centre of the horse, no left or right". The
+        // saddle anchor is the rider's camera less its calibrated lean, and that
+        // calibration (taken with the head-driven body already leaning after the
+        // headset) left the seat a few cm to one side - a different few cm each
+        // spawn. In the saddle the anchor's sideways offset from the mount's spine
+        // is dropped once the mount animation is done (and kept again for the
+        // dismount). TEST 1432: switched, not faded - the switch is a seam change
+        // (_anchorSig), so the anchor seam eases it with the view's own velocity, in
+        // one glide with whatever else changes on that frame.
+        private static readonly bool SeatCentre = VrConfig.Bool("mounted_seat_centre", true);
+
+        // TEST 1434: the transition follows the drawn head (see ResolveAnchor).
+        private static readonly bool TransitionFollow = VrConfig.Bool("mount_transition_follow", true);
+        private static bool _transitOn;
+
+        // TEST 1435: a mount/dismount hand-over (key 4 edges) glides at least this
+        // long - the shipped anchor_seam_s 0.3 read as a snap on landing.
+        private static readonly float TransitGlideS = Math.Max(0f, VrConfig.Float("mount_transition_glide_s", 0.6f));
+
+        // ---- TEST 1435: the transition push ------------------------------------
+        // "move the body and camera away from the mount 0.30 when mounting and
+        // dismounting". Body and view move together, sideways off the mount's spine,
+        // by up to mount_transition_push_m - scaled by how far to the side the drawn
+        // head is (full from 0.15 m), so a rider in the saddle is not pushed. Eased in
+        // over 0.3 s as the animation starts and out over 1 s after it ends.
+        // VrHeadBody moves the whole drawn body by TransitPushWorld (hips, spine,
+        // feet) and takes it back out of the head target, so nothing stretches.
+        private static readonly float TransitPushM = Math.Max(0f, VrConfig.Float("mount_transition_push_m", 0.30f));
+        private static float _pushW;
+        private static Agent _pushMount;
+
+        /// <summary>TEST 1435: this frame's sideways push of the view and body, world metres.</summary>
+        internal static Vec3 TransitPushWorld { get; private set; }
+
+        private static Vec3 TransitPush(Agent agent, float dt)
+        {
+            if (agent?.MountAgent != null)
+                _pushMount = agent.MountAgent;
+            if (!_transitOn)
+            {
+                _pushSide = 0;
+                _haveLat = false;
+                _pushProg = 0f;
+            }
+
+            // While the animation plays the push is rebuilt every frame; after it, the
+            // last one fades out (over 1 s) - so nothing jumps when it ends.
+            if (_transitOn && TransitPushM > 0f && agent != null && _pushMount != null && _pushMount.IsActive()
+                && VrHeadBody.TryAnimEyeWorld(agent, out Vec3 eye))
+            {
+                Mat3 spine = VrMath.YawOnly(_pushMount.Frame.rotation);
+                float lat = Vec3.DotProduct(eye - _pushMount.Position, spine.s);
+                int side = TransitSide(agent, out bool dismount, out float progress);
+                if (side != 0 && _pushSide == 0)
+                {
+                    _pushSide = side;
+                    VrLog.Info("TEST 1437: " + (dismount ? "dismount to the " : "mount from the ") + (side > 0 ? "right" : "left")
+                               + (dismount ? " - body and view move only that way, pushed " + TransitPushM.ToString("F2", CultureInfo.InvariantCulture)
+                                  + " m out as the animation goes." : "."));
+                }
+                // The dismount action, or the hold after it until the feet are down.
+                _pushDismount = dismount || (VrHeadBody.Saddled(agent) && !agent.HasMount);
+
+                if (_pushDismount && _pushSide != 0)
+                {
+                    // TEST 1437: "when I dismount from the right my body and camera move
+                    // and descend to the right - no left movement then right". The side
+                    // is the action's own (act_dismount_*_to_right/left), from its first
+                    // frame. The drawn head leans the other way first; its sideways place
+                    // off the mount's spine may only grow toward that side (held while
+                    // the animation leans back), and the push grows with the progress.
+                    if (!_haveLat)
+                    {
+                        _latCam = lat;
+                        _haveLat = true;
+                    }
+                    _pushProg = dismount ? Math.Max(_pushProg, Math.Max(0f, Math.Min(1f, progress))) : 1f;   // 1: landing
+                    _pushBase = spine.s * DismountShift(ref _latCam, lat, _pushSide, TransitPushM, _pushProg);
+                    _pushW = 1f;
+                }
+                else
+                {
+                    // Mounting (TEST 1435, liked as is): full push while beside the
+                    // mount, none in the saddle.
+                    float f = Math.Max(-1f, Math.Min(1f, lat / 0.15f));
+                    _pushBase = spine.s * (TransitPushM * f);
+                    _pushW = Math.Min(1f, _pushW + dt / 0.3f);
+                }
+            }
+            else
+                _pushW = Math.Max(0f, _pushW - dt / 1.0f);
+
+            float w = _pushW * _pushW * (3f - 2f * _pushW);
+            return TransitPushWorld = _pushBase * w;
+        }
+
+        /// <summary>TEST 1437: the sideways shift (along the mount's right) that keeps a
+        /// dismount moving one way: the drawn head's place off the spine
+        /// (<paramref name="lat"/>) only ever grows toward <paramref name="side"/> -
+        /// latCam holds the farthest yet - plus the push, grown with the action's
+        /// progress (0-1, never shrinking). Drawn place + shift is monotonic. Pure;
+        /// the math tests call it.</summary>
+        internal static float DismountShift(ref float latCam, float lat, int side, float pushM, float progress)
+        {
+            latCam = side > 0 ? Math.Max(latCam, lat) : Math.Min(latCam, lat);
+            float grow = progress * progress * (3f - 2f * progress);
+            return latCam - lat + side * pushM * grow;
+        }
+
+        /// <summary>TEST 1437: +1 right / -1 left from the playing mount or dismount
+        /// action's name (act_mount_*_from_right, act_dismount_*_to_left, ...), 0 when
+        /// none or a name without a side; with the action's progress.</summary>
+        private static int TransitSide(Agent agent, out bool dismount, out float progress)
+        {
+            dismount = false;
+            progress = 1f;
+            for (int ch = 0; ch < 2; ch++)
+            {
+                try
+                {
+                    Agent.ActionCodeType type = agent.GetCurrentActionType(ch);
+                    if (type != Agent.ActionCodeType.Mount && type != Agent.ActionCodeType.Dismount)
+                        continue;
+                    dismount = type == Agent.ActionCodeType.Dismount;
+                    progress = agent.GetCurrentActionProgress(ch);
+                    string name = agent.GetCurrentAction(ch).GetName() ?? "";
+                    return name.Contains("right") ? 1 : name.Contains("left") ? -1 : 0;
+                }
+                catch (Exception)
+                {
+                    // an unreadable action is no side
+                }
+            }
+            return 0;
+        }
+
+        private static int _pushSide;
+        private static bool _haveLat;
+        private static bool _pushDismount;
+        private static float _latCam, _pushProg;
+        private static Vec3 _pushBase;
+
+        private static Vec3 SeatOnCentreline(Agent agent, Vec3 eye)
+        {
+            Agent mount = agent.MountAgent;
+            if (!SeatCentre || mount == null || !mount.IsActive() || VrHeadBody.MountingNow(agent))
+                return eye;
+            _anchorSig |= 1;
+            Mat3 spine = VrMath.YawOnly(mount.Frame.rotation);
+            return eye - spine.s * Vec3.DotProduct(eye - mount.Position, spine.s);
+        }
+
+        // ---- TEST 1430: the recentre glide ----------------------------------------
+        // "make it very fast smooth recentre, no snap". A recentre (F10, the panel,
+        // a spawn, a dismount, the saddle settle) moves and turns the whole view at
+        // once; this keeps the view where it was on that frame and eases it onto the
+        // new one - turning about the head, so nothing swings - in recentre_glide_s.
+        private static readonly float RecentreGlideS = Math.Max(0f, VrConfig.Float("recentre_glide_s", 0.12f));
+        private static bool _glideArm, _haveGlideLast;
+        private static MatrixFrame _glideLast;
+        private static Vec3 _glideLastAgent, _glideMove;
+        private static float _glideYaw, _glideT = float.MaxValue;
+        private static long _glideStamp;
+
+        private static MatrixFrame RecentreGlide(MatrixFrame anchor, Vec3 headStage)
+        {
+            long now = Stopwatch.GetTimestamp();
+            float dt = _glideStamp == 0L ? 1f / 90f : (float)((now - _glideStamp) / (double)Stopwatch.Frequency);
+            _glideStamp = now;
+            if (dt <= 0f || dt > 0.25f)
+                dt = 1f / 90f;
+
+            Vec3 agentAt = AnchorAgentValid ? AnchorAgentPosition : Vec3.Zero;
+            if (_glideArm && _haveGlideLast && RecentreGlideS > 1e-3f)
+            {
+                // Against the agent, so a galloping horse's one frame of travel is
+                // not taken for part of the jump.
+                Vec3 move = (_glideLast.TransformToParent(headStage) - _glideLastAgent)
+                            - (anchor.TransformToParent(headStage) - agentAt);
+                if (move.Length < 3f)   // farther is a teleport (deployment's free camera), not a recentre
+                {
+                    _glideMove = move;
+                    _glideYaw = WrapPi(Yaw(_glideLast.rotation) - Yaw(anchor.rotation));
+                    _glideT = 0f;
+                }
+            }
+            _glideArm = false;
+
+            MatrixFrame shown = GlideFrame(anchor, anchor.TransformToParent(headStage), _glideMove, _glideYaw,
+                                           RecentreGlideS > 1e-3f ? _glideT / RecentreGlideS : 1f);
+            _glideT += dt;
+            _glideLast = shown;
+            _glideLastAgent = agentAt;
+            _haveGlideLast = true;
+            return shown;
+        }
+
+        /// <summary>TEST 1430: <paramref name="to"/> with the rest of a glide still on
+        /// it at progress <paramref name="k"/> (0 = all of it, 1 = none): turned by
+        /// the remaining yaw about the head, then moved by the remaining offset.
+        /// Smootherstep, so it starts and ends at rest. Pure; the math tests call it.</summary>
+        internal static MatrixFrame GlideFrame(MatrixFrame to, Vec3 head, Vec3 move, float yaw, float k)
+        {
+            if (k >= 1f)
+                return to;
+            k = Math.Max(0f, k);
+            float w = 1f - k * k * k * (k * (k * 6f - 15f) + 10f);
+            float a = yaw * w;
+            Mat3 r = default;
+            r.f = new Vec3((float)Math.Sin(a), (float)Math.Cos(a), 0f, -1f);
+            r.u = new Vec3(0f, 0f, 1f, -1f);
+            r.s = Vec3.CrossProduct(r.f, r.u);
+            MatrixFrame shown = new MatrixFrame(r, head).TransformToParent(new MatrixFrame(to.rotation, to.origin - head));
+            shown.origin += move * w;
+            return shown;
+        }
+
+        /// <summary>Heading angle, the BodyHeading convention: f = (sin, cos).</summary>
+        private static float Yaw(Mat3 m) => (float)Math.Atan2(m.f.x, m.f.y);
+
+        /// <summary>TEST 822: at least anchor_seam_s; longer for a long jump, so its
+        /// fastest moment (1.875x the average) stays at anchor_seam_speed_mps.</summary>
+        internal static float SeamDuration(float jump, float minS) =>
+            Math.Max(minS, Math.Min(SeamMaxS, jump * 1.875f / SeamSpeed));
 
         /// <summary>
         /// anchor = camera keeps the body anchored to the engine camera even after
@@ -2664,6 +3279,7 @@ namespace BannerlordVR.VR
                     dt = 0.1f;
 
                 _anchorKey = 0;     // TEST 449: the game's camera, unless a branch below says otherwise
+                _anchorSig = 0;     // TEST 1432: set by the seat and the saddle lean below
 
                 bool haveGameEye = VrGameCamera.TryGetEyeOrigin(out Vec3 animated);
                 if (VrHeadBody.TryCamelSaddleEye(agent, out Vec3 saddleEye))
@@ -2782,9 +3398,42 @@ namespace BannerlordVR.VR
                     // with a shield up, onto the upright head (TEST 295). TEST 414/415:
                     // in the saddle, less the lean this camera itself carries against
                     // the hips - the rider's head target drops its own (SaddleLean).
+                    bool lean = agent.HasMount && VrBodyIk.HeadDrives;
                     frame.origin = animated + VrUpperBody.HeadShiftWorld
-                                   - (agent.HasMount && VrBodyIk.HeadDrives ? VrHeadBody.CameraLean(agent, animated) : Vec3.Zero);
+                                   - (lean ? VrHeadBody.CameraLean(agent, animated) : Vec3.Zero);
+                    if (lean && VrHeadBody.SaddleCaptured)
+                        _anchorSig |= 2;    // TEST 1432: its drop at the dismount is a seam change
                 }
+
+                frame.origin = SeatOnCentreline(agent, frame.origin);
+
+                // TEST 1434: "my camera and character are inside the horse mid
+                // transition, then it snaps out" - and holding the view instead (1433)
+                // was rejected: "the camera needs to move with the body". Through the
+                // mount and dismount animations the view rides the character's DRAWN
+                // head (the animation's eye, root lift included), not the engine's
+                // camera (~0.9 m low on a rider, inside the horse, TEST 206). Body and
+                // view move together; only the hand-overs at the ends are eased.
+                // TEST 1444: not once a dismount is handed over to the standing body - the
+                // Dismount action can still play then (its pop is what handed it over).
+                bool transit = TransitionFollow
+                               && (VrHeadBody.Saddled(agent)
+                                   ? !agent.HasMount || VrHeadBody.MountingNow(agent)
+                                   : VrHeadBody.MountingNow(agent) && !VrHeadBody.DismountPlaying(agent));
+                if (transit && VrHeadBody.TryAnimEyeWorld(agent, out Vec3 drawnEye))
+                {
+                    if (!_transitOn)
+                    {
+                        _transitOn = true;
+                        VrLog.Info("TEST 1434: mount/dismount animation - the view rides the character's drawn head "
+                                   + "until it ends (mount_transition_follow = 0 rides the engine's camera).");
+                    }
+                    frame.origin = drawnEye;
+                    _anchorKey = 4;
+                    _anchorSig = 0;
+                }
+                else
+                    _transitOn = false;
 
                 // THE FEEDBACK CUT. Once VrEngineAim is steering the engine camera
                 // at the head, the agent turns to follow it, so LookDirection now
@@ -3363,6 +4012,7 @@ namespace BannerlordVR.VR
         private static readonly BvrEyeView[] PairView = new BvrEyeView[2];
         private static MatrixFrame _pairAnchor;
         private static MatrixFrame _pairHeadStage;
+        private static Vec3 _pairHeadOffsetWorld;
         private static int _pairGeneration = int.MinValue;
         private static bool _havePairLatch;
         private static bool _loggedLatch;
@@ -3424,6 +4074,7 @@ namespace BannerlordVR.VR
                 _pairGeneration = generation;
                 _pairAnchor = anchor;
                 _pairHeadStage = headStage;
+                _pairHeadOffsetWorld = HeadOffsetWorld;
                 PairEyeStage[0] = EyeStage[0];
                 PairEyeStage[1] = EyeStage[1];
 
@@ -3454,6 +4105,7 @@ namespace BannerlordVR.VR
             // Second frame of the pair. Render it from where the first one was.
             anchor = _pairAnchor;
             headStage = _pairHeadStage;
+            HeadOffsetWorld = _pairHeadOffsetWorld;
             EyeStage[0] = PairEyeStage[0];
             EyeStage[1] = PairEyeStage[1];
         }

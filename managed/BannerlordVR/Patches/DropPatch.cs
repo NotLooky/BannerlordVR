@@ -38,8 +38,29 @@ namespace BannerlordVR.Patches
             return AccessTools.Method(typeof(Mission), "SpawnWeaponAsDropFromAgentAux");
         }
 
+        // TEST 1125: a VR let-go of an item the engine drops instead of sheathing (a
+        // torch). VrGrab pends it just before the drop; the prefix gives the drop
+        // the hand's velocity and arms the frame, which ThrowFromHand puts on the
+        // ground item once the engine has placed the slot entity itself.
+        private static bool _pending;
+        private static long _pendingAt;
+        private static MatrixFrame? _pendFrame;
+        private static Vec3 _pendVelocity, _pendSpin;
+        internal static bool Armed;
+        internal static MatrixFrame? ArmedFrame;
+
+        internal static void PendThrow(MatrixFrame? frame, Vec3 velocity, Vec3 spin)
+        {
+            _pending = true;
+            _pendingAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            _pendFrame = frame;
+            _pendVelocity = velocity;
+            _pendSpin = spin;
+        }
+
         [HarmonyPrefix]
-        private static void Prefix(Agent agent, EquipmentIndex equipmentIndex, out WeakGameEntity __state)
+        private static void Prefix(Agent agent, EquipmentIndex equipmentIndex, ref Vec3 globalVelocity,
+                                   ref Vec3 globalAngularVelocity, out WeakGameEntity __state)
         {
             __state = WeakGameEntity.Invalid;
             try
@@ -47,7 +68,17 @@ namespace BannerlordVR.Patches
                 if (agent == null || !agent.IsMainAgent)
                     return;
 
-                __state = agent.GetWeaponEntityFromEquipmentSlot(equipmentIndex);
+                if (_pending && System.Diagnostics.Stopwatch.GetTimestamp() - _pendingAt
+                    < System.Diagnostics.Stopwatch.Frequency / 2)
+                {
+                    globalVelocity = _pendVelocity;
+                    globalAngularVelocity = _pendSpin;
+                    Armed = true;
+                    ArmedFrame = _pendFrame;
+                }
+                _pending = false;
+
+                __state = agent.SafeGetWeaponEntityFromEquipmentSlot(equipmentIndex);
 
                 // TEST 336: a holstered weapon's own meshes are off while our copy
                 // hangs; they go back on before the slot entity becomes the item.
@@ -68,6 +99,8 @@ namespace BannerlordVR.Patches
         private static void Postfix(Agent agent, ref Vec3 globalVelocity, Mission.WeaponSpawnFlags spawnFlags,
                                     WeakGameEntity __state)
         {
+            Armed = false;     // TEST 1125: used by ThrowFromHand or not at all
+            ArmedFrame = null;
             try
             {
                 if (agent == null || !agent.IsMainAgent || !__state.IsValid)
@@ -166,7 +199,7 @@ namespace BannerlordVR.Patches
             int children = e.ChildCount;
             for (int c = 0; c < children && c < 16; c++)
             {
-                WeakGameEntity child = e.GetChild(c);
+                WeakGameEntity child = e.SafeGetChild(c);
                 if (child.IsValid)
                     Collect(child, metas);
             }
@@ -176,7 +209,7 @@ namespace BannerlordVR.Patches
                 int n = meta.MeshCount;
                 for (int i = 0; i < n && i < 32; i++)
                 {
-                    Mesh mesh = meta.GetMeshAtIndex(i);
+                    Mesh mesh = meta.SafeGetMeshAtIndex(i);
                     if (mesh != null && ((uint)mesh.VisibilityMask & 1u) != 0)
                         return 0;
                 }
@@ -188,7 +221,7 @@ namespace BannerlordVR.Patches
                 int n = meta.MeshCount;
                 for (int i = 0; i < n && i < 32; i++)
                 {
-                    Mesh mesh = meta.GetMeshAtIndex(i);
+                    Mesh mesh = meta.SafeGetMeshAtIndex(i);
                     if (mesh == null)
                         continue;
                     mesh.SetVisibilityMask((VisibilityMaskFlags)33);
@@ -221,5 +254,43 @@ namespace BannerlordVR.Patches
         }
 
         private static string F(float v) => v.ToString("F2", CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
+    /// TEST 1125: the ground item made by an armed DropPatch drop starts where the
+    /// VR hand showed it. SpawnedItemEntity.Initialize runs after the engine has
+    /// placed the slot entity at the animation's hand and before its physics body
+    /// is made, so the body is born here with the drop's velocity.
+    /// </summary>
+    [HarmonyPatch]
+    public static class DropThrowPatch
+    {
+        private static MethodBase TargetMethod()
+        {
+            return AccessTools.Method(typeof(SpawnedItemEntity), "Initialize");
+        }
+
+        [HarmonyPostfix]
+        private static void Postfix(SpawnedItemEntity __instance)
+        {
+            try
+            {
+                if (!DropPatch.Armed)
+                    return;
+
+                DropPatch.Armed = false;
+                if (DropPatch.ArmedFrame is MatrixFrame frame)
+                {
+                    __instance.GameEntity.SetGlobalFrame(in frame);
+                    VrLog.Info("TEST 1125 drop: '" + __instance.WeaponCopy.Item?.StringId
+                               + "' leaves from where the hand showed it.");
+                }
+                DropPatch.ArmedFrame = null;
+            }
+            catch (Exception ex)
+            {
+                VrLog.Error("TEST 1125: placing a thrown item at the hand failed; it drops at the animation's hand.", ex);
+            }
+        }
     }
 }

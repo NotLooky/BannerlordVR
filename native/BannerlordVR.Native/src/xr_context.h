@@ -102,6 +102,7 @@ float xr_get_periods_per_frame();
 /* Whether a mission exists, as distinct from whether the stereo path is live.
    Drives the window mirror and the backbuffer clear. */
 int32_t xr_set_in_mission(int32_t active);
+int32_t xr_set_flat_game(int32_t active);
 
 /* Size and distance of the keyed interface layer, in metres. */
 int32_t xr_set_ui_geometry(float width, float distance);
@@ -130,10 +131,31 @@ void xr_set_fov_crop(float left, float right, float up, float down, bool outerOn
 
 bool    xr_recommended_size(uint32_t* width, uint32_t* height);
 
+/* TEST 1266: quad views outer resolution (fraction of the eye), taken at the next
+   rescale; xr_quad_running = quad views 2 was on at launch. */
+void    xr_set_quad_scale(float scale);
+bool    xr_quad_running();
+float   xr_quad_outer_scale();   /* TEST 1290 */
+bool    xr_depth_layer_ready();  /* TEST 1502: crash lines */
+/* TEST 1284: quad views on/off without a restart. True = taken by the next
+   rescale (the caller requests it); false = no session, applied now. */
+bool    xr_set_quad_on(bool on);
+
+/* TEST 1300: Monitor View - eye 0 left / 1 right, aspect 0 16:9 / 1 square,
+   zoom >= 1, smooth = follow time constant in s (0 locked), screens = menu screens
+   as in VR (1) or flat (0, TEST 1304). Live. fromPanel marks the change for
+   managed to save; poll returns true once per such change. */
+void    xr_get_monitor_view(int32_t* eye, int32_t* aspect, float* zoom, float* smooth, int32_t* screens);
+void    xr_set_monitor_view(int32_t eye, int32_t aspect, float zoom, float smooth, int32_t screens,
+                            bool fromPanel);
+bool    xr_poll_monitor_view(int32_t* eye, int32_t* aspect, float* zoom, float* smooth, int32_t* screens);
+
 /* The per-eye size a render scale and fov crop would build, by the rebuild's
    own rule - for the VR panel's readout. False before the first enumeration. */
 bool    xr_eye_size_at(float scale, float left, float right, float up, float down, uint32_t* width, uint32_t* height);
+
 int32_t xr_session_state();
+int32_t xr_reference_space_changes();
 bool    xr_instance_ready();
 
 /* Managed thread. Names the eye the engine is about to render, for AFR.

@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using TaleWorlds.Engine.GauntletUI;
+using TaleWorlds.GauntletUI;
+using TaleWorlds.GauntletUI.Data;
 using TaleWorlds.GauntletUI.BaseTypes;
 using TaleWorlds.MountAndBlade;
 using TaleWorlds.ScreenSystem;
@@ -52,6 +54,8 @@ namespace BannerlordVR.VR
             // The game's own machinery.
             "QueryManager", "CameraFade", "LoadingWindow", "Tooltip", "GamepadCusor",
             "TutorialScreen", "MissionEscapeMenu", "MissionOptions", "MissionPhotoMode",
+            // Our own first-run tutorial pages (VrTutorial).
+            "BannerlordVRTutorial",
         };
 
         private static readonly HashSet<GauntletLayer> Faded = new HashSet<GauntletLayer>();
@@ -126,11 +130,29 @@ namespace BannerlordVR.VR
         /// ("..._AgentFocus__DependendPrefab"), so they are matched by name.</summary>
         private static void HidePromptsIn(GauntletLayer layer)
         {
-            if (!ReferenceEquals(layer, _hudLayer))
+            // TEST 1210: with RoT loaded (towns, "press Y to talk") the prompt was
+            // never found - the movie had no generated "_AgentFocus__" class, and
+            // the miss was kept for the layer's life. Now, for any overhaul: a miss
+            // or a widget its movie dropped looks again (every 30 ticks), and the
+            // prompt is the box bound to the HUD's InteractionInterface (every
+            // XML-loaded movie, whatever its prefab), else the generated class
+            // (vanilla), else the native prefab's shape.
+            bool lost = _focus == null || _focus.ParentWidget == null;
+            if (!ReferenceEquals(layer, _hudLayer) || (lost && ++_retry % 30 == 0))
             {
                 _hudLayer = layer;
                 Widget root = layer.UIContext.Root;
-                _focus = First(root, "_AgentFocus__");
+                string how = "binding";
+                _focus = FirstWhere(root, IsBoundToInteraction);
+                if (_focus == null && (_focus = First(root, "_AgentFocus__")) != null)
+                    how = "generated class";
+                if (_focus == null && (_focus = FirstWhere(root, IsFocusShape)) != null)
+                    how = "shape";
+                if (_focus != null && how != _loggedHow)
+                {
+                    _loggedHow = how;
+                    VrLog.Info($"Head HUD (TEST 1210): the interaction prompt found by its {how} ({_focus.GetType().Name}).");
+                }
                 _taken = First(root, "_AgentTakenDamage__");
             }
 
@@ -159,6 +181,38 @@ namespace BannerlordVR.VR
             _hudLayer = null;
             _focus = null;
             _taken = null;
+        }
+
+        private static int _retry;
+        private static string _loggedHow;
+
+        /// <summary>The topmost widget whose data source is MissionAgentStatusVM's
+        /// InteractionInterface (AgentFocus.xml's DataSource="{InteractionInterface}").
+        /// Generated prefabs carry no GauntletView, so this only finds XML movies.</summary>
+        private static bool IsBoundToInteraction(Widget w) =>
+            w.GetComponent<GauntletView>()?.ViewModelPath?.LastNode == "InteractionInterface";
+
+        /// <summary>Native AgentFocus.xml's root: a full-window box that takes no
+        /// events and passes none on, its first child the bottom-centred ListPanel
+        /// of messages. Nothing else in MainAgentHUD has that shape.</summary>
+        private static bool IsFocusShape(Widget w) =>
+            w.DoNotAcceptEvents && w.DoNotPassEventsToChildren && w.ChildCount > 0 &&
+            w.GetChild(0) is ListPanel list && list.VerticalAlignment == VerticalAlignment.Bottom &&
+            list.HorizontalAlignment == HorizontalAlignment.Center;
+
+        private static Widget FirstWhere(Widget w, Func<Widget, bool> match)
+        {
+            if (w == null)
+                return null;
+            if (match(w))
+                return w;
+            for (int i = 0; i < w.ChildCount; i++)
+            {
+                Widget hit = FirstWhere(w.GetChild(i), match);
+                if (hit != null)
+                    return hit;
+            }
+            return null;
         }
 
         private static Widget First(Widget w, string typeNamePart)

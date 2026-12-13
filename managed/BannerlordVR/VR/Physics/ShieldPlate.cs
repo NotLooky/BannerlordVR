@@ -31,7 +31,7 @@ namespace BannerlordVR.VR.Physics
             if (slot == EquipmentIndex.None || agent.Equipment[slot].IsEmpty) return false;
             WeaponComponentData usage = agent.Equipment[slot].CurrentUsageItem;
             if (usage == null || !usage.IsShield) return false;
-            WeakGameEntity entity = agent.GetWeaponEntityFromEquipmentSlot(slot);
+            WeakGameEntity entity = agent.SafeGetWeaponEntityFromEquipmentSlot(slot);
             if (!entity.IsValid) return false;
             BoundingBox box = entity.GetLocalBoundingBox();
             if (!InteractionMath.IsFinite(box.min) || !InteractionMath.IsFinite(box.max) || (box.max - box.min).LengthSquared < 1e-4f) return false;

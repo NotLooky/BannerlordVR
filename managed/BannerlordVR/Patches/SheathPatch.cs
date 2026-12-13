@@ -54,14 +54,18 @@ namespace BannerlordVR.Patches
         {
             try
             {
-                if (!VrSystem.IsActive || !VrHolsterView.Enabled || __instance == null
+                // TEST 1671: VR off, VrHolsterView hangs nothing - a nulled sheath left the
+                // bare flail (its skinned chain unposed while sheathed) hanging in the air.
+                if (!VrSystem.IsActive || VrFlatMode.On || !VrHolsterView.Enabled || __instance == null
                     || __instance.Controller != AgentControllerType.Player
                     || equipmentSlot < EquipmentIndex.WeaponItemBeginSlot || equipmentSlot > EquipmentIndex.Weapon3
                     || (weaponData.HolsterMesh == null && weaponData.HolsterMeshWithWeapon == null))
                     return;
 
+                // TEST 1102: a throwing weapon's bundle too ("delete the vanilla throwing
+                // holster") - one weapon of ours hangs instead, the whole stack in one pose.
                 ItemObject item = __instance.Equipment[equipmentSlot].Item;
-                if (!VrHolsterView.OwnsSheath(item))
+                if (!VrHolsterView.OwnsSheath(item) && !VrHolsterView.OwnsBundle(item))
                     return;
 
                 if (_logged.Add(item.StringId))

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using TaleWorlds.Engine;
 using TaleWorlds.Library;
 
@@ -27,11 +27,12 @@ namespace BannerlordVR.VR
     /// Choosing y is VrArmBend's job. This file owns the triangle, the bones and
     /// the writing; that one owns the anatomy.
     ///
-    /// STRETCH, NOT CLAMP
+    /// SHARED GEOMETRY
     ///
-    /// When the target is further than a + b, both segments lengthen proportionally
+    /// The pure helpers below also serve the spine and legs. Beyond a + b they lengthen proportionally
     /// so they sum to d. The cosine law then returns cos A = 1, sin A = 0, and the
-    /// arm is exactly straight with the wrist on the target.
+    /// limb is exactly straight with its end on the target. The live arm path
+    /// bounds its wrist target first, so its segments do not stretch.
     ///
     /// The obvious alternative - clamp d to just under a + b - has a specific
     /// failure worth naming, because it is the more natural thing to write: the
@@ -50,11 +51,10 @@ namespace BannerlordVR.VR
     {
         public static bool Enabled { get; } = VrConfig.Bool("arm_ik", true);
 
-        /// <summary>TEST 450: the arms' length against the character's own, 0.80 to
-        /// 1.30 - "my arm to hands are shorter than my real life body". Each bone is
-        /// lengthened ALONG ITSELF (Stretch), so the sleeve and the skin lengthen
-        /// evenly; moving the joints apart alone (the old arm_length_m, retired)
-        /// would thin the elbow and wrist. The VR panel sets it live.</summary>
+        /// <summary>TEST 450: the arms' base length against the character's own, 0.80 to
+        /// 1.30. Changes the solved joint positions; bone rotations stay unit
+        /// length because SetBoneLocalFrame stores a quaternion, not scale.
+        /// The VR panel sets it live.</summary>
         public static float ArmScale
         {
             get { return _armScale; }
@@ -62,6 +62,14 @@ namespace BannerlordVR.VR
         }
 
         private static float _armScale = Math.Max(0.8f, Math.Min(1.3f, VrConfig.Float("arm_length_scale", 1f)));
+        public static bool DynamicLength { get; set; } = VrConfig.Bool("arm_length_dynamic", true);
+        private static readonly float TwistForeShare = VrConfig.Float("arm_twist_fore_share", -1f);
+        private static bool _improvedIk = VrConfig.Bool("arm_ik_improved", true);
+        public static bool ImprovedIk
+        {
+            get { return _improvedIk; }
+            set { if (_improvedIk != value) { _improvedIk = value; Reset(); } }
+        }
 
         /// <summary>How strongly the elbow swings out when the hand crosses the
         /// body's midline. 0 leaves the other constraints in place.</summary>
@@ -81,13 +89,9 @@ namespace BannerlordVR.VR
         private static readonly float GripAtItem =
             Clamp01(VrConfig.Float("arm_ik_grip_at_item", 1f));
 
-        /// <summary>How far past the arm's own length a target may sit before it is
-        /// treated as wrong rather than as a reach. 2.0 lets a fully extended arm
-        /// stretch by its own length again, which is generous, and still rejects
-        /// the metres-away targets that turn the mesh into shards.</summary>
-        private static readonly float StretchLimit =
-            VrConfig.Float("arm_ik_stretch_limit", 2.0f);
-
+        /// <summary>TEST 823: a target this many metres from the shoulder is wrong,
+        /// not a reach - improved IK follows any real one with the shoulder.</summary>
+        private static readonly float RejectM = VrConfig.Float("arm_ik_reject_m", 3.0f);
         private static int _stretchReports;
 
         /// <summary>TEST 381. The last fraction of every two-bone reach (arms,
@@ -149,10 +153,6 @@ namespace BannerlordVR.VR
         /// elbow only past the limit.</summary>
         private static readonly float TwistElbowShare = VrConfig.Float("arm_twist_elbow_share", 0.3f);
 
-        /// <summary>The forearm helper's share of the wrist's roll. Negative uses where
-        /// the rig puts it (VrArmChain.ForeTwistFrac).</summary>
-        private static readonly float TwistForeShare = VrConfig.Float("arm_twist_fore_share", -1f);
-
         // The elbow hinge's axis in each bone's own frame, per side, measured once.
         private static readonly Vec3[] _hingeUpper = new Vec3[2];
         private static readonly Vec3[] _hingeFore = new Vec3[2];
@@ -161,6 +161,11 @@ namespace BannerlordVR.VR
         // TEST 270. The hand-local axis that lay on the hinge normal when measured:
         // what "neutral wrist" means on this arm.
         private static readonly Vec3[] _hingeHand = new Vec3[2];
+        private static readonly Vec3[] _foreHand = new Vec3[2];
+        private static readonly Mat3[] _handInFore = new Mat3[2];
+        private static readonly Mat3[] _upperHelperInUpper = new Mat3[2], _foreHelperInFore = new Mat3[2];
+        private static readonly float[] _trackedRoll = new float[2], _appliedRoll = new float[2];
+        private static readonly bool[] _haveArmRoll = new bool[2];
         private static bool _loggedNoHelper;
 
         private static float _rollUpperMax;
@@ -340,10 +345,20 @@ namespace BannerlordVR.VR
         }
 
         /// <summary>
-        /// Solves one arm and writes the upper arm, forearm and hand.
+        /// Shared by IK and the direct hand write, so toggling IK cannot shift the palm.
+        /// </summary>
+        internal static MatrixFrame WristTarget(MatrixFrame grip, VrArmChain chain)
+        {
+            grip.origin -= grip.rotation.TransformToParent(chain.ItemLocal) * GripAtItem;
+            return grip;
+        }
+
+        /// <summary>
+        /// Solves one arm and writes the upper arm, helpers and hand.
         ///
         /// targetEntitial is the wrist target in the agent entity's frame: origin
-        /// where the controller is, rotation the calibrated grip. Returns false if
+        /// where the controller is, rotation the calibrated grip. The controller
+        /// pose is authoritative and is never changed by IK. Returns false if
         /// it wrote nothing, in which case the caller poses the hand as before.
         /// </summary>
         public static bool Solve(Skeleton skeleton, VrArmChain chain, MatrixFrame targetEntitial,
@@ -359,12 +374,12 @@ namespace BannerlordVR.VR
                 // because the entitial frames do not reflect our writes until
                 // UpdateEntitialFramesFromLocalFrames runs and a mid-solve read
                 // would quietly return last frame's values.
-                MatrixFrame oldUpper = skeleton.GetBoneEntitialFrameWithIndex(chain.Upper);
-                MatrixFrame oldFore  = skeleton.GetBoneEntitialFrameWithIndex(chain.Fore);
-                MatrixFrame oldHand  = skeleton.GetBoneEntitialFrameWithIndex(chain.Hand);
+                MatrixFrame oldUpper = skeleton.SafeGetBoneEntitialFrameWithIndex(chain.Upper);
+                MatrixFrame oldFore  = skeleton.SafeGetBoneEntitialFrameWithIndex(chain.Fore);
+                MatrixFrame oldHand  = skeleton.SafeGetBoneEntitialFrameWithIndex(chain.Hand);
 
                 Vec3 s = oldUpper.origin;
-                Vec3 t = targetEntitial.origin;
+                Vec3 t = WristTarget(targetEntitial, chain).origin;
 
                 // PIN THE GRIP, NOT THE WRIST.
                 //
@@ -380,51 +395,66 @@ namespace BannerlordVR.VR
                 // hand's orientation, so it follows the wrist round rather than
                 // being a fixed offset in the body frame that is only right for one
                 // pose.
-                if (GripAtItem > 0f && chain.ItemLocal.LengthSquared > 1e-8f)
+                float armScale = ArmScale * AdaptiveArmFactor(s, targetEntitial.origin, chain.Reach);
+                float a = chain.UpperLen * armScale;
+                float b = chain.ForeLen * armScale;
+                bool improved = ImprovedIk;
+                float soft = improved ? 0f : Soft;
+
+                // Reject invalid tracking data before writing any part of the skeleton.
+                if (!Finite(targetEntitial.origin) || !Finite(targetEntitial.rotation.s)
+                    || !Finite(targetEntitial.rotation.f) || !Finite(targetEntitial.rotation.u))
                 {
-                    Mat3 handRot = targetEntitial.rotation;
-                    Vec3 shift = handRot.TransformToParent(chain.ItemLocal);
-                    t = t - shift * GripAtItem;
+                    return false;
                 }
 
-                // TEST 450: the player's arm length.
-                float a = chain.UpperLen * ArmScale;
-                float b = chain.ForeLen * ArmScale;
-
-                // A TARGET THAT IS NOT A PLACE A HAND CAN BE.
-                //
-                // Stretching rather than clamping is right for an arm reaching a
-                // little past its length, and wrong for a target that has gone
-                // wild: the solve happily produces a forearm hundreds of metres
-                // long and the mesh becomes the black shards the player
-                // screenshotted while paused. VrArmSeam already records one
-                // measured case of the target sitting 136 m away before the anchor
-                // settled, so this is not hypothetical.
-                //
-                // Paused is the reliable way to see it. The controller poses and
-                // the anchor stop agreeing while the game is not ticking, the
-                // target leaves the room, and the arm follows it. Skipping the pose
-                // leaves the hand wherever it was, which reads as a frozen arm -
-                // an obviously-wrong pose that stays a pose, rather than a smear
-                // across the sky.
+                // TEST 823: A TARGET THAT IS NOT A PLACE A HAND CAN BE - restored.
+                // Paused, or before the anchor settles, the target can sit metres off
+                // (VrArmSeam measured 136 m); the shoulder follow below would drag
+                // the clavicle there and the mesh turns to shards. Skip the pose: a
+                // frozen arm stays a pose.
                 float span = (t - s).Length;
-                float limit = StretchLimit * (a + b);
-
-                if (limit > 0f && span > limit)
+                if (RejectM > 0f && span > RejectM)
                 {
                     if (_stretchReports < 4)
                     {
                         _stretchReports++;
                         VrLog.Warn(string.Format(
-                            "Arm IK {0}: target is {1:F2} m from the shoulder against a {2:F2} m "
-                            + "arm - {3:F0}x reach. Not posing this frame; the hand stays where "
-                            + "it was. A target this far out is the anchor or the controller "
-                            + "pose being wrong, not a reach, and stretching to it is what turns "
-                            + "the arm into shards. arm_ik_stretch_limit raises the bar.",
-                            chain.IsLeft ? "L" : "R", span, a + b, span / (a + b)));
+                            "Arm IK {0}: target is {1:F2} m from the shoulder against a {2:F2} m arm - not posing "
+                            + "this frame (arm_ik_reject_m {3:F1}).", chain.IsLeft ? "L" : "R", span, a + b, RejectM));
                     }
-
                     return false;
+                }
+
+                MatrixFrame shoulderParent = ParentFrame(skeleton, chain.Upper);
+                MatrixFrame movedShoulder = shoulderParent;
+                float crossWeight = improved ? VrArmBend.CrossBodyReachWeight(s, t, chain.Reach, chain.IsLeft) : 0f;
+                bool hasClavicle = chain.Clavicle >= 0
+                    && skeleton.GetParentBoneIndex(chain.Upper) == chain.Clavicle;
+                if (hasClavicle && improved)
+                {
+                    Vec3 shifted = ShoulderTarget(shoulderParent.origin, s, t, a + b);
+                    Vec3 lever = s - shoulderParent.origin;
+                    if (lever.LengthSquared > 1e-8f)
+                    {
+                        float turn = (chain.IsLeft ? -1f : 1f) * (float)(Math.PI * 25.0 / 180.0);
+                        Vec3 forward = Rotate(Mat3.Identity, VrArmBend.Up, (float)Math.Cos(turn), (float)Math.Sin(turn))
+                            .TransformToParent(lever);
+                        shifted = shoulderParent.origin + ((shifted - shoulderParent.origin) * (1f - crossWeight)
+                            + forward * crossWeight).NormalizedCopy() * lever.Length;
+                        movedShoulder.rotation = Aim(shoulderParent.rotation,
+                            shoulderParent.rotation.TransformToLocal(lever.NormalizedCopy()), shifted - shoulderParent.origin);
+                    }
+                    s = shifted;
+                }
+
+                // Move the shoulder to satisfy reach and elbow folding, never the tracked hand.
+                if (improved)
+                {
+                    Vec3 follow = t - ReachTarget(s, t, a, b);
+                    s += follow;
+                    if (hasClavicle)
+                        movedShoulder.origin += follow;
                 }
 
                 // The elbow direction is chosen inside the solve, because the
@@ -433,24 +463,51 @@ namespace BannerlordVR.VR
                 // the target, which is the load-bearing part and not a style note.
                 float poleWeight;
                 Vec3 pole = BowPole(role, chain.IsLeft, s, t, a + b, out poleWeight);
+                // Cross-body draws need the elbow in front of the torso.
+                Vec3 outward = chain.IsLeft ? -VrArmBend.Right : VrArmBend.Right;
+                pole = pole * (1f - crossWeight) + (VrArmBend.Forward + outward * 0.3f) * crossWeight;
+                poleWeight += (1f - poleWeight) * crossWeight;
+
+                int side = chain.IsLeft ? 1 : 0;
+                Mat3 handTarget = targetEntitial.rotation;
+                if (!_haveHinge[side])
+                    MeasureHinge(side, skeleton, chain);
+                if (improved && _haveHinge[side])
+                {
+                    float backWeight = VrArmBend.Ramp((s.y - t.y) / chain.Reach, 0.02f, 0.30f)
+                        * (1f - VrArmBend.Ramp((t.z - s.z) / chain.Reach, -0.15f, 0.10f));
+                    Vec3 wristFore = handTarget.TransformToParent(_foreHand[side]);
+                    // Fade the hint when the wrist points along the shoulder axis and cannot define an elbow plane.
+                    float closeWeight = (1f - VrArmBend.Ramp((t - s).Length / chain.Reach, 0.25f, 0.55f))
+                        * VrArmBend.Ramp(Vec3.CrossProduct(wristFore, (t - s).NormalizedCopy()).Length, 0.15f, 0.4f);
+                    float wristWeight = Math.Max(backWeight, closeWeight);
+                    float liftPose = closeWeight * (1f - VrArmBend.Ramp(Math.Abs(wristFore.z), 0.2f, 0.65f))
+                        * VrArmBend.Ramp((t.z - s.z) / chain.Reach, -0.35f, -0.10f);
+                    // Close to the shoulder, wrist direction determines how the elbow folds underneath it.
+                    pole = pole * (1f - wristWeight)
+                        - wristFore * wristWeight + VrArmBend.Up * (0.45f * liftPose);
+                    poleWeight += (1f - poleWeight) * wristWeight;
+                }
+
+                // TEST 858: an arm against a wall swings its elbow away from it.
+                if (VrWorldCollide.ArmPole(side, s, t, out Vec3 wallPole, out float wallWeight))
+                {
+                    pole = pole * (1f - wallWeight) + wallPole * wallWeight;
+                    poleWeight += (1f - poleWeight) * wallWeight;
+                }
 
                 Vec3 elbow, bend;
                 float usedA, usedB;
-                int side = chain.IsLeft ? 1 : 0;
 
                 // TEST 453: last frame's elbow, so a tie between two far-apart elbows
                 // does not flip it.
                 if (!SolveElbow(s, t, a, b, chain.IsLeft, SwingGain,
-                                out elbow, out usedA, out usedB, out bend, 0f, pole, poleWeight, Soft,
-                                _prevBest[side]))
+                                out elbow, out usedA, out usedB, out bend, 0f, pole, poleWeight, soft,
+                                _prevBest[side], improvedRules: improved))
                     return false;
                 Vec3 unrolled = bend;
 
                 Vec3 axis = (t - s).NormalizedCopy();
-                Mat3 handTarget = targetEntitial.rotation;
-
-                if (!_haveHinge[side] && (RollPin || Twist))
-                    MeasureHinge(side, skeleton, chain);
 
                 // TEST 270. THE ELBOW FOLLOWS THE HAND'S ROLL.
                 //
@@ -486,7 +543,7 @@ namespace BannerlordVR.VR
                     if (Math.Abs(roll) > 1e-4f
                         && SolveElbow(s, t, a, b, chain.IsLeft, SwingGain,
                                       out rolledElbow, out ra, out rb, out rolledBend, roll,
-                                      pole, poleWeight, Soft, _prevBest[side], _prevRolled[side]))
+                                      pole, poleWeight, soft, _prevBest[side], _prevRolled[side], improved))
                     {
                         elbow = rolledElbow;
                         bend = rolledBend;
@@ -502,15 +559,18 @@ namespace BannerlordVR.VR
                 // direction. The filter's own state never re-enters the choice of
                 // direction above - only the placement below - so the solve stays a
                 // function of the target and cannot settle into two poses.
+                float dt = Dt(side);
                 Vec3 eased = VrArmBend.Smooth(_prevBend[side], _hasPrevBend[side], bend, axis,
-                                              Dt(side), SmoothSeconds, RateCapDegPerSec);
+                                              dt, SmoothSeconds, RateCapDegPerSec, improved);
 
                 _prevBend[side] = eased;
                 _hasPrevBend[side] = true;
 
                 if (eased.LengthSquared > 1e-8f
-                    && !SolveElbowWithBend(s, t, eased, a, b, out elbow, out usedA, out usedB, Soft))
+                    && !SolveElbowWithBend(s, t, eased, a, b, out elbow, out usedA, out usedB, soft))
                     return false;
+
+                VrWorldCollide.ArmSolved(side, elbow);   // TEST 858: next tick's arm against the world
 
                 float d = (t - s).Length;
 
@@ -558,30 +618,36 @@ namespace BannerlordVR.VR
                     }
                 }
 
-                // TEST 450: each bone as long as the solve placed the joints - the
-                // rig's own along/across ratio times ArmScale, SET rather than
-                // multiplied: a paused skeleton hands back last frame's stretched
-                // bone and Aim keeps its scale, so a multiplier would compound.
-                // TEST 456: UNIFORM by default. Stretched along the bone alone, the
-                // skinning snapped at certain arm angles whenever the length was not
-                // x1.00 - the user: "at 1 it doesn't snap at all", both eyes - while
-                // every solved bone was smooth (TEST 455 saw nothing). A renderer
-                // that turns bone matrices into rotations cannot take a one-axis
-                // stretch; the engine's own character scale is uniform. So the
-                // bone is scaled evenly to ArmScale x its own length (6% thicker at
-                // x1.06). arm_length_uniform = 0 is the along-the-bone stretch.
-                if (LengthUniform)
-                {
-                    upperRot = ScaleTo(upperRot, chain.UpperAxis, ArmScale * chain.UpperAlong);
-                    foreRot = ScaleTo(foreRot, chain.ForeAxis, ArmScale * chain.ForeAlong);
-                }
-                else
-                {
-                    upperRot = Stretch(upperRot, chain.UpperAxis, ArmScale * chain.UpperRatio);
-                    foreRot = Stretch(foreRot, chain.ForeAxis, ArmScale * chain.ForeRatio);
-                }
+                // SetBoneLocalFrame extracts a quaternion without removing scale;
+                // scaled matrices jump at its extraction branches. Length is in the joint positions.
+                upperRot.Orthonormalize();
+                foreRot.Orthonormalize();
 
+                bool upperHelper = chain.UpperTwist >= 0
+                    && skeleton.GetParentBoneIndex(chain.Fore) == chain.UpperTwist
+                    && skeleton.GetParentBoneIndex(chain.UpperTwist) == chain.Upper;
+                float armRoll = 0f;
+                float continuous = 0f;
+                if (improved && Twist && _haveHinge[side])
+                {
+                    float raw = WristRoll(foreRot.TransformToParent(_handInFore[side]), handTarget, _foreHand[side]);
+                    continuous = _haveArmRoll[side] ? UnwrapRoll(_trackedRoll[side], raw) : raw;
+                    // Settle the arm mesh independently; the hand keeps the full controller rotation.
+                    float step = (float)(Math.PI * 4.0) * Math.Max(0f, Math.Min(0.25f, dt));
+                    armRoll = _haveArmRoll[side]
+                        ? _appliedRoll[side] + Math.Max(-step, Math.Min(step, continuous - _appliedRoll[side]))
+                        : continuous;
+                }
+                Mat3 upperHelperRot = upperRot.TransformToParent(_upperHelperInUpper[side]);
+                float upperRoll = TwistShare(armRoll, 0.2f);
+                upperHelperRot = Rotate(upperHelperRot, wantUpperDir,
+                    (float)Math.Cos(upperRoll), (float)Math.Sin(upperRoll));
+                upperRot = Rotate(upperRot, wantUpperDir,
+                    (float)Math.Cos(upperRoll), (float)Math.Sin(upperRoll));
+                float foreRoll = TwistShare(armRoll, 0.75f);
+                foreRot = Rotate(foreRot, wantForeDir, (float)Math.Cos(foreRoll), (float)Math.Sin(foreRoll));
                 MatrixFrame newUpper = oldUpper;
+                newUpper.origin = s;
                 newUpper.rotation = upperRot;
 
                 MatrixFrame newFore = oldFore;
@@ -589,55 +655,54 @@ namespace BannerlordVR.VR
                 newFore.origin = elbow;
 
                 MatrixFrame newHand = oldHand;
-                newHand.rotation = targetEntitial.rotation;
-                newHand.origin = t;              // the pin: the wrist IS the controller
+                newHand.rotation = handTarget;
+                newHand.origin = t;
 
                 // ---- write, each local to its own parent's NEW frame --------------------
                 //
-                // The twist helpers sit between the solved joints, so the forearm's
-                // parent is not the upper arm and the hand's parent is not the
-                // forearm. Their local frames are left as the animation set them
-                // and recomposed onto our new joints, which is both correct and the
-                // reason the helpers do not need writing at all in this stage.
+                // Helpers keep their bind proportions along the solved segments,
+                // so changing arm length does not concentrate stretch at a joint.
 
-                if (!Write(skeleton, chain.Upper, oldUpper, newUpper, ParentFrame(skeleton, chain.Upper)))
+                if (improved && hasClavicle && !Write(skeleton, chain.Clavicle, shoulderParent, movedShoulder,
+                    ParentFrame(skeleton, chain.Clavicle)))
+                    return false;
+                if (!Write(skeleton, chain.Upper, oldUpper, newUpper, movedShoulder))
                     return false;
 
                 MatrixFrame foreParent = Recompose(skeleton, chain.Upper, newUpper, chain.Fore);
+                if (upperHelper)
+                {
+                    foreParent.origin = s + (elbow - s) * chain.UpperTwistFrac;
+                    if (improved)
+                        foreParent.rotation = upperHelperRot;
+                    if (!Write(skeleton, chain.UpperTwist, foreParent, foreParent, newUpper))
+                        return false;
+                }
                 if (!Write(skeleton, chain.Fore, oldFore, newFore, foreParent))
                     return false;
 
                 MatrixFrame handParent = Recompose(skeleton, chain.Fore, newFore, chain.Hand);
 
-                // TEST 270. THE FOREARM CARRIES ITS SHARE OF THE ROLL.
-                //
-                // The helper between elbow and wrist is put back to its rest frame
-                // every tick (VrUpperBody), so it never rolled, and every degree of
-                // pronation landed in one ring of vertices at the wrist - the wrung
-                // candy-wrapper look. A real forearm spreads the roll from the elbow
-                // (none) to the wrist (all), so the helper takes the share its
-                // position along the bone says it should. The hand is still written
-                // with the controller's full rotation below, so the wrist takes only
-                // what is left and the weapon does not move.
-                float residual = 0f;
-                if (Twist && _haveHinge[side])
+                float legacyTwist = 0f;
+                if (!improved && Twist && _haveHinge[side])
                 {
-                    float conf;
-                    residual = VrArmBend.WristTwist(handTarget, _hingeHand[side], wantForeDir,
-                                                    HingeNormal(wantUpperDir, wantForeDir, axis, planeBend),
-                                                    out conf);
-                    residual *= VrArmBend.TwistWeight(residual, conf);   // TEST 290
-
-                    if (!TwistHelper(skeleton, chain, newFore, wantForeDir, residual, ref handParent))
-                        return false;
+                    legacyTwist = VrArmBend.WristTwist(handTarget, _hingeHand[side], wantForeDir,
+                        HingeNormal(wantUpperDir, wantForeDir, axis, planeBend), out float confidence);
+                    legacyTwist *= VrArmBend.TwistWeight(legacyTwist, confidence);
                 }
+                if (!PoseForeHelper(skeleton, chain, newFore, t, side, ref handParent, improved, legacyTwist))
+                    return false;
 
                 if (!Write(skeleton, chain.Hand, oldHand, newHand, handParent))
                     return false;
 
+                _trackedRoll[side] = continuous;
+                _appliedRoll[side] = armRoll;
+                _haveArmRoll[side] = improved;
+
                 LogOnce();
-                Trace(chain, s, elbow, t, d, a + b, twist, roll, residual);
-                ProbeSnap(side, upperRot, foreRot, elbow, t, s, d / (a + b), twist, residual, rawTurn,
+                Trace(chain, s, elbow, t, d, a + b, twist, roll, armRoll);
+                ProbeSnap(side, upperRot, foreRot, elbow, t, s, d / (a + b), twist, armRoll, rawTurn,
                           eased.LengthSquared > 1e-8f ? eased : bend);
                 return true;
             }
@@ -686,7 +751,7 @@ namespace BannerlordVR.VR
                                       out Vec3 bendUsed, float rollRad = 0f,
                                       Vec3 pole = default(Vec3), float poleWeight = 0f,
                                       float soft = 0f, Vec3 prefer = default(Vec3),
-                                      Vec3 preferRolled = default(Vec3))
+                                      Vec3 preferRolled = default(Vec3), bool improvedRules = true)
         {
             elbow = Vec3.Zero;
             usedUpper = upperLen;
@@ -737,7 +802,7 @@ namespace BannerlordVR.VR
 
             bendUsed = VrArmBend.Direction(shoulder, target, upperLen + foreLen, isLeft,
                                            swingGain, cosA, sinA, a, rollRad, pole, poleWeight,
-                                           prefer, preferRolled);
+                                           prefer, preferRolled, improvedRules);
             if (bendUsed.LengthSquared < 1e-8f)
                 return false;
 
@@ -883,13 +948,13 @@ namespace BannerlordVR.VR
         }
 
         /// <summary>
-        /// Rolls the forearm helper about the forearm by its share of the wrist's
-        /// roll and writes it, and hands back its new frame as the hand's parent.
+        /// Keeps the forearm helper aligned with the forearm and resizes its offset,
+        /// handing back its new frame as the hand's parent.
         /// Leaves everything alone on a rig where the helper is not the bone between
         /// the elbow and the hand.
         /// </summary>
-        private static bool TwistHelper(Skeleton skeleton, VrArmChain chain, MatrixFrame newFore,
-                                        Vec3 foreDir, float residual, ref MatrixFrame handParent)
+        private static bool PoseForeHelper(Skeleton skeleton, VrArmChain chain, MatrixFrame newFore,
+                                           Vec3 wrist, int side, ref MatrixFrame handParent, bool improved, float legacyTwist)
         {
             if (chain.ForeTwist < 0
                 || skeleton.GetParentBoneIndex(chain.Hand) != chain.ForeTwist
@@ -898,29 +963,105 @@ namespace BannerlordVR.VR
                 if (!_loggedNoHelper)
                 {
                     _loggedNoHelper = true;
-                    VrLog.Info("TEST 270: the forearm twist helper is not the bone between the elbow "
-                               + "and the hand on this rig, so the forearm does not twist and the "
-                               + "wrist takes all of the roll. The elbow still follows it.");
+                    VrLog.Info("The forearm helper is not between the elbow and hand on this rig; "
+                               + "the forearm and hand still turn together without a helper.");
                 }
                 return true;
             }
 
-            float share = TwistForeShare >= 0f ? Math.Min(1f, TwistForeShare) : chain.ForeTwistFrac;
-            float angle = share * Math.Max(-TwistLimit, Math.Min(TwistLimit, residual));
-            if (Math.Abs(angle) < 1e-4f)
-                return true;
-
-            // handParent is the helper's new frame, from Recompose: rest local on the
-            // solved forearm. Rodrigues on the basis keeps its scale.
             MatrixFrame helper = handParent;
-            helper.rotation = Rotate(helper.rotation, foreDir,
-                                     (float)Math.Cos(angle), (float)Math.Sin(angle));
+            helper.origin = newFore.origin + (wrist - newFore.origin) * chain.ForeTwistFrac;
+            if (improved)
+                helper.rotation = newFore.rotation.TransformToParent(_foreHelperInFore[side]);
+            else
+            {
+                float share = TwistForeShare >= 0f ? Math.Min(1f, TwistForeShare) : chain.ForeTwistFrac;
+                float angle = share * Math.Max(-TwistLimit, Math.Min(TwistLimit, legacyTwist));
+                helper.rotation = Rotate(helper.rotation, (wrist - newFore.origin).NormalizedCopy(),
+                    (float)Math.Cos(angle), (float)Math.Sin(angle));
+            }
 
             if (!Write(skeleton, chain.ForeTwist, helper, helper, newFore))
                 return false;
 
             handParent = helper;
             return true;
+        }
+
+        internal static float AdaptiveArmFactor(Vec3 shoulder, Vec3 grip, float reach)
+        {
+            if (!DynamicLength)
+                return 1f;
+            float height = (grip.z - shoulder.z) / reach;
+            // Spread the levels across lowered and raised hands, not just below the chest.
+            float level = 13f * VrArmBend.Ramp(height, -0.8f, 0.8f);
+            float whole = (float)Math.Floor(level);
+            float blend = VrArmBend.Ramp(level - whole, 0.25f, 0.75f);
+            blend = blend * blend * (3f - 2f * blend);
+            return 0.9f + 0.01f * (whole + blend);
+        }
+
+        /// <summary>Use the clavicle's rotation for missing reach, keeping its length
+        /// and the relaxed shoulder position instead of lengthening the arm.</summary>
+        internal static Vec3 ShoulderTarget(Vec3 pivot, Vec3 shoulder, Vec3 target, float reach)
+        {
+            Vec3 lever = shoulder - pivot, toTarget = target - pivot;
+            float radius = lever.Length, distance = toTarget.Length;
+            if ((target - shoulder).Length <= reach || radius < 1e-4f || distance < 1e-4f)
+                return shoulder;
+            Vec3 from = lever * (1f / radius), toward = toTarget * (1f / distance);
+            float dot = Math.Max(-1f, Math.Min(1f, Vec3.DotProduct(from, toward)));
+            float needed = (radius * radius + distance * distance - reach * reach) / (2f * radius * distance);
+            float angle = Math.Max(0f, Math.Min((float)(Math.PI * 35.0 / 180.0),
+                (float)Math.Acos(dot) - (float)Math.Acos(Math.Max(-1f, Math.Min(1f, needed)))));
+            // Directly across the clavicle's pivot there is no unique rotation plane.
+            angle *= Math.Min(1f, (toward - from * dot).Length / 0.1f);
+            Vec3 bend = Perpendicular(toward, from);
+            if (bend.LengthSquared < 1e-8f)
+                bend = Perpendicular(VrArmBend.Forward, from);
+            if (bend.LengthSquared < 1e-8f)
+                bend = Perpendicular(VrArmBend.Up, from);
+            return pivot + (from * (float)Math.Cos(angle) + bend * (float)Math.Sin(angle)) * radius;
+        }
+
+        internal static Vec3 ReachTarget(Vec3 shoulder, Vec3 target, float upper, float fore)
+        {
+            Vec3 offset = target - shoulder;
+            float distance = offset.Length;
+            float min = (float)Math.Sqrt(upper * upper + fore * fore + 2f * upper * fore * Math.Cos(155.0 * Math.PI / 180.0));
+            float bounded = Math.Max(min, Math.Min(upper + fore, distance));
+            Vec3 axis = distance > 1e-6f ? offset * (1f / distance) : -VrArmBend.Up;
+            return shoulder + axis * bounded;
+        }
+
+        internal static float TwistShare(float roll, float share)
+        {
+            // Keep the normal split, then carry extreme turns together so fractions cannot wind up the skin.
+            float angle = (float)Math.Atan2(Math.Sin(roll), Math.Cos(roll));
+            float split = 1f - VrArmBend.Ramp(Math.Abs(angle), (float)Math.PI / 2f, (float)Math.PI);
+            split = split * split * (3f - 2f * split);
+            return roll - angle * (1f - share) * split;
+        }
+
+        internal static float UnwrapRoll(float previous, float raw)
+        {
+            float delta = raw - previous;
+            delta -= (float)(Math.Round(delta / (2.0 * Math.PI)) * (2.0 * Math.PI));
+            return previous + delta;
+        }
+
+        internal static float WristRoll(Mat3 neutralHand, Mat3 hand, Vec3 foreInHand)
+        {
+            // Swing-twist decomposition keeps wrist bending out of forearm roll.
+            Quaternion q = neutralHand.TransformToLocal(hand).ToQuaternion();
+            float projection = q.X * foreInHand.x + q.Y * foreInHand.y + q.Z * foreInHand.z;
+            // A 180-degree wrist bend has no defined roll.
+            if (projection * projection + q.W * q.W < 1e-8f)
+                return 0f;
+            float angle = 2f * (float)Math.Atan2(projection, q.W);
+            if (angle > Math.PI) angle -= 2f * (float)Math.PI;
+            if (angle < -Math.PI) angle += 2f * (float)Math.PI;
+            return angle;
         }
 
         /// <summary>
@@ -1050,9 +1191,9 @@ namespace BannerlordVR.VR
         /// </summary>
         private static void MeasureHinge(int side, Skeleton skeleton, VrArmChain chain)
         {
-            MatrixFrame upper = skeleton.GetBoneEntitialRestFrame(chain.Upper, false);
-            MatrixFrame fore = skeleton.GetBoneEntitialRestFrame(chain.Fore, false);
-            MatrixFrame hand = skeleton.GetBoneEntitialRestFrame(chain.Hand, false);
+            MatrixFrame upper = skeleton.SafeGetBoneEntitialRestFrame(chain.Upper, false);
+            MatrixFrame fore = skeleton.SafeGetBoneEntitialRestFrame(chain.Fore, false);
+            MatrixFrame hand = skeleton.SafeGetBoneEntitialRestFrame(chain.Hand, false);
 
             bool fromBend;
             Vec3 n = VrArmBend.RestHinge(upper.origin, fore.origin, hand.origin,
@@ -1070,6 +1211,16 @@ namespace BannerlordVR.VR
             _hingeUpper[side] = ru.TransformToLocal(n);
             _hingeFore[side] = rf.TransformToLocal(n);
             _hingeHand[side] = rh.TransformToLocal(n);
+            _foreHand[side] = rh.TransformToLocal((hand.origin - fore.origin).NormalizedCopy());
+            _handInFore[side] = rf.TransformToLocal(rh);
+            Mat3 upperHelper = chain.UpperTwist >= 0
+                ? skeleton.SafeGetBoneEntitialRestFrame(chain.UpperTwist, false).rotation : ru;
+            upperHelper.Orthonormalize();
+            _upperHelperInUpper[side] = ru.TransformToLocal(upperHelper);
+            Mat3 helper = chain.ForeTwist >= 0
+                ? skeleton.SafeGetBoneEntitialRestFrame(chain.ForeTwist, false).rotation : rf;
+            helper.Orthonormalize();
+            _foreHelperInFore[side] = rf.TransformToLocal(helper);
             _haveHinge[side] = true;
 
             Vec3 u = (fore.origin - upper.origin).NormalizedCopy();
@@ -1200,82 +1351,13 @@ namespace BannerlordVR.VR
             return (float)(2.0 * Math.Acos(dot) * 180.0 / Math.PI);
         }
 
-        /// <summary>The parent bone's entitial frame as the animation left it.</summary>
-        /// <summary>TEST 450: r lengthened along its own local axis so that the
-        /// bone's length there is `ratio` x its scale across the axis, whatever it
-        /// was before: r * (I + m a a^T). The perpendicular is untouched, and
-        /// applying it twice is applying it once. Pure; the math tests call it.</summary>
-        internal static Mat3 Stretch(Mat3 r, Vec3 axisLocal, float ratio)
-        {
-            if (axisLocal.LengthSquared < 1e-8f || ratio <= 0f)
-                return r;
-
-            Vec3 a = axisLocal.NormalizedCopy();
-            float along = r.TransformToParent(a).Length;
-            float across = r.TransformToParent(Across(a)).Length;
-            if (along < 1e-6f || across < 1e-6f)
-                return r;
-
-            float m = ratio * across / along - 1f;
-            if (Math.Abs(m) < 1e-6f)
-                return r;
-
-            Mat3 o = r;
-            o.s = r.TransformToParent(new Vec3(1f + m * a.x * a.x, m * a.x * a.y, m * a.x * a.z, -1f));
-            o.f = r.TransformToParent(new Vec3(m * a.y * a.x, 1f + m * a.y * a.y, m * a.y * a.z, -1f));
-            o.u = r.TransformToParent(new Vec3(m * a.z * a.x, m * a.z * a.y, 1f + m * a.z * a.z, -1f));
-            return o;
-        }
-
-        private static readonly bool LengthUniform = VrConfig.Bool("arm_length_uniform", false);   // TEST 456 RESULT: not the snap
-
-        /// <summary>TEST 456: r scaled EVENLY so that its length along its own axis is
-        /// `along` (the bone's own scale x the player's arm length), whatever it was
-        /// before - a paused skeleton hands back last frame's bone, so this sets
-        /// rather than multiplies. The bone's own proportions are kept. Pure; the
-        /// math tests call it.</summary>
-        internal static Mat3 ScaleTo(Mat3 r, Vec3 axisLocal, float along)
-        {
-            if (axisLocal.LengthSquared < 1e-8f || along <= 0f)
-                return r;
-            float now = r.TransformToParent(axisLocal.NormalizedCopy()).Length;
-            if (now < 1e-6f)
-                return r;
-            float k = along / now;
-            if (Math.Abs(k - 1f) < 1e-6f)
-                return r;
-            r.s *= k;
-            r.f *= k;
-            r.u *= k;
-            return r;
-        }
-
-        /// <summary>TEST 450: a bone's own length/girth ratio along that axis, read
-        /// from the animation before any write (VrArmBones.Build) - 1 for a
-        /// uniformly scaled bone. Pure.</summary>
-        internal static float AxisRatio(Mat3 r, Vec3 axisLocal)
-        {
-            if (axisLocal.LengthSquared < 1e-8f)
-                return 1f;
-            Vec3 a = axisLocal.NormalizedCopy();
-            float across = r.TransformToParent(Across(a)).Length;
-            return across > 1e-6f ? r.TransformToParent(a).Length / across : 1f;
-        }
-
-        /// <summary>One fixed unit perpendicular to a, the same every frame.</summary>
-        private static Vec3 Across(Vec3 a)
-        {
-            Vec3 pick = Math.Abs(a.z) < 0.9f ? new Vec3(0f, 0f, 1f, -1f) : new Vec3(1f, 0f, 0f, -1f);
-            return Vec3.CrossProduct(a, pick).NormalizedCopy();
-        }
-
         private static MatrixFrame ParentFrame(Skeleton skeleton, sbyte bone)
         {
             sbyte parent = skeleton.GetParentBoneIndex(bone);
             if (parent < 0)
                 return MatrixFrame.Identity;
 
-            return skeleton.GetBoneEntitialFrameWithIndex(parent);
+            return skeleton.SafeGetBoneEntitialFrameWithIndex(parent);
         }
 
         /// <summary>
@@ -1315,15 +1397,15 @@ namespace BannerlordVR.VR
             {
                 // The target is not under the ancestor, so there is nothing to
                 // recompose and the animation's own frame is the honest answer.
-                return skeleton.GetBoneEntitialFrameWithIndex(parent);
+                return skeleton.SafeGetBoneEntitialFrameWithIndex(parent);
             }
 
             MatrixFrame frame = newAncestor;
-            MatrixFrame parentOld = skeleton.GetBoneEntitialFrameWithIndex(ancestor);
+            MatrixFrame parentOld = skeleton.SafeGetBoneEntitialFrameWithIndex(ancestor);
 
             for (int i = n - 1; i >= 0; i--)
             {
-                MatrixFrame boneOld = skeleton.GetBoneEntitialFrameWithIndex(stack[i]);
+                MatrixFrame boneOld = skeleton.SafeGetBoneEntitialFrameWithIndex(stack[i]);
                 MatrixFrame local = parentOld.TransformToLocalNonOrthogonal(boneOld);
                 frame = frame.TransformToParent(local);
                 parentOld = boneOld;
@@ -1344,6 +1426,7 @@ namespace BannerlordVR.VR
             // scale the wrong way by the square of the agent's scale. This overload
             // takes a real inverse and is correct either way.
             MatrixFrame local = parent.TransformToLocalNonOrthogonal(want);
+            local.rotation.Orthonormalize();
 
             // A non-finite frame would propagate into the skeleton and stay there.
             // Cheaper to refuse the whole arm for one frame than to find out later
@@ -1427,7 +1510,9 @@ namespace BannerlordVR.VR
             for (int i = 0; i < 2; i++)
             {
                 _hasPrevBend[i] = false;
+                _haveArmRoll[i] = false;
                 _prevBend[i] = Vec3.Zero;
+                _prevBest[i] = _prevRolled[i] = Vec3.Zero;
                 _lastTick[i] = 0;
                 _haveHinge[i] = false;
                 _hingeHand[i] = Vec3.Zero;

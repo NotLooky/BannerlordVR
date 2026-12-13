@@ -206,7 +206,7 @@ namespace BannerlordVR.VR
                 // rebuilt, so a mid-way read would return the animation's value for
                 // one bone and ours for the next.
                 sbyte root = skeleton.GetParentBoneIndex(_spine[0]);
-                MatrixFrame parent = skeleton.GetBoneEntitialFrameWithIndex(root);
+                MatrixFrame parent = skeleton.SafeGetBoneEntitialFrameWithIndex(root);
 
                 var locals = new MatrixFrame[SpineCount];
                 float deviation = 0f;
@@ -267,7 +267,7 @@ namespace BannerlordVR.VR
                         HasUprightRoot = true;
                         parent = uprightPelvis;   // the spine is written against it
                     }
-                    _animatedHead = skeleton.GetBoneEntitialFrameWithIndex(_head).origin;
+                    _animatedHead = skeleton.SafeGetBoneEntitialFrameWithIndex(_head).origin;
 
                     if (!_loggedUpright)
                     {
@@ -281,7 +281,7 @@ namespace BannerlordVR.VR
 
                 for (int k = 0; k < SpineCount; k++)
                 {
-                    MatrixFrame animated = skeleton.GetBoneEntitialFrameWithIndex(_spine[k]);
+                    MatrixFrame animated = skeleton.SafeGetBoneEntitialFrameWithIndex(_spine[k]);
 
                     // The animation's position, the pinned orientation - except
                     // during an attack, where the position is the held one.
@@ -392,7 +392,7 @@ namespace BannerlordVR.VR
             bool on = false;
             if (UprightActive && _head >= 0 && skeleton != null)
             {
-                local = skeleton.GetBoneEntitialFrameWithIndex(_head).origin - _animatedHead;
+                local = skeleton.SafeGetBoneEntitialFrameWithIndex(_head).origin - _animatedHead;
                 Vec3 world = agentGlobal.rotation.TransformToParent(local);
 
                 // A shift this large is a broken measurement, not a stance.
@@ -512,7 +512,7 @@ namespace BannerlordVR.VR
 
             for (int k = 0; k < SpineCount; k++)
             {
-                Mat3 rest = skeleton.GetBoneEntitialRestFrame(_spine[k], false).rotation;
+                Mat3 rest = skeleton.SafeGetBoneEntitialRestFrame(_spine[k], false).rotation;
                 rest.Orthonormalize();
                 _restRot[k] = rest.ToQuaternion();
 
@@ -521,7 +521,7 @@ namespace BannerlordVR.VR
 
             // TEST 295: the pelvis upright, and the head whose move the camera takes.
             sbyte pelvis = skeleton.GetParentBoneIndex(_spine[0]);
-            MatrixFrame pelvisRest = skeleton.GetBoneEntitialRestFrame(pelvis, false);
+            MatrixFrame pelvisRest = skeleton.SafeGetBoneEntitialRestFrame(pelvis, false);
             _pelvisRestRot = pelvisRest.rotation;
             _pelvisRestRot.Orthonormalize();
             _pelvisRestOrigin = pelvisRest.origin;

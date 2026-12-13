@@ -110,6 +110,17 @@ namespace BannerlordVR.VR
         /// limit it was pushed sideways (inward) as the hand rose past ~+0.11 m.</summary>
         public static float ForwardLimit(Vec3 x) => ForwardTol + Math.Max(0f, x.z);
 
+        internal static float CrossBodyReachWeight(Vec3 shoulder, Vec3 target, float reach, bool left)
+        {
+            Vec3 offset = (target - shoulder) * (1f / reach);
+            float low = Ramp(-offset.z, 0.25f, 0.55f);
+            // Close cross-body reaches need the same clearance at chest height as hip draws.
+            float chest = (1f - Ramp(offset.z, 0.10f, 0.35f)) * (1f - Ramp(offset.y, 0.25f, 0.60f));
+            return Ramp(offset.x * (left ? 1f : -1f), 0.20f, 0.55f)
+                * Math.Max(low, chest)
+                * Ramp(offset.y, -0.15f, 0.05f);
+        }
+
         /// <summary>One rule: satisfied when dot(bend, N) is at least Min.</summary>
         private struct Rule
         {
@@ -137,7 +148,7 @@ namespace BannerlordVR.VR
         public static Vec3 Direction(Vec3 shoulder, Vec3 target, float reach, bool isLeft,
                                      float swingGain, float cosA, float sinA, float upperLen,
                                      float rollRad = 0f, Vec3 pole = default(Vec3), float poleWeight = 0f,
-                                     Vec3 prefer = default(Vec3), Vec3 preferRolled = default(Vec3))
+                                     Vec3 prefer = default(Vec3), Vec3 preferRolled = default(Vec3), bool improvedRules = true)
         {
             Vec3 toTarget = target - shoulder;
             float d = toTarget.Length;
@@ -168,6 +179,7 @@ namespace BannerlordVR.VR
             v = v * (1f / vLen);
 
             Vec3 outward = isLeft ? -Right : Right;
+            float crossWeight = improvedRules ? CrossBodyReachWeight(shoulder, target, reach, isLeft) : 0f;
 
             Vec3 wanted = Desired(toTarget, x, outward, reach, d, swingGain);
             if (wanted.LengthSquared < 1e-8f)
@@ -201,7 +213,8 @@ namespace BannerlordVR.VR
             // arm axis, and this rule (weight 100) clamped it back until the upper
             // arm crossed the face. The hint is explicit about where the elbow goes.
             rules[n].N = -Forward;
-            rules[n].Min = -ForwardLimit(x);     // TEST 454
+            float forwardLimit = ForwardLimit(x);
+            rules[n].Min = -(forwardLimit + (1f - forwardLimit) * crossWeight);
             rules[n].Weight = WeightForward * (1f - Math.Max(0f, Math.Min(1f, poleWeight)));
             n++;
 
@@ -227,6 +240,12 @@ namespace BannerlordVR.VR
                 // instead of failing.
                 float span = lift * u.z;
                 float cap = Math.Min(target.z, shoulder.z);
+                // Let the elbow rise as a cross-body draw passes in front of the torso.
+                cap += (shoulder.z - cap) * crossWeight;
+                // A folded guard pose can raise the elbow while the tracked hand stays fixed.
+                if (improvedRules && poleWeight > 0f)
+                    cap += lift * Math.Max(0f, Perp(pole, x).z)
+                        * (1f - Ramp(d / reach, 0.25f, 0.55f)) * Math.Min(1f, poleWeight);
                 float pMax = (cap - baseZ) / span;
 
                 // Weighted by how much elbow height is ACTUALLY at stake, not by
@@ -495,18 +514,16 @@ namespace BannerlordVR.VR
         /// and done in a single frame that reads as a snap. A real arm re-poses over
         /// something like a tenth of a second.
         ///
-        /// THE RE-PROJECTION AT THE END IS NOT OPTIONAL. Interpolating between two
-        /// unit vectors gives a vector that is neither unit nor perpendicular to the
-        /// arm axis, and the cosine-law placement assumes both. Skipping it puts the
-        /// elbow off its circle, which changes the segment lengths - the arm appears
-        /// to grow and shrink while it turns.
+        /// Both directions are projected onto the current elbow circle before
+        /// rotating between them, keeping unit length and the angular rate cap
+        /// even when the desired direction is exactly opposite the previous one.
         ///
         /// Pure: previous state comes in as an argument and the result goes out. It
         /// never reaches Direction, so the choice of direction stays a function of
         /// the target alone and cannot form the feedback loop described above.
         /// </summary>
         public static Vec3 Smooth(Vec3 previous, bool hasPrevious, Vec3 desired, Vec3 armAxis,
-                                  float dt, float tauSeconds, float rateCapDegPerSec)
+                                  float dt, float tauSeconds, float rateCapDegPerSec, bool improved = true)
         {
             if (!hasPrevious || previous.LengthSquared < 1e-8f)
                 return desired;
@@ -524,23 +541,29 @@ namespace BannerlordVR.VR
                 ? 1f - (float)Math.Exp(-dt / tauSeconds)
                 : 1f;
 
-            float dot = Vec3.DotProduct(previous, desired);
-            if (dot > 1f) dot = 1f;
-            if (dot < -1f) dot = -1f;
+            if (!improved)
+            {
+                float dot = Math.Max(-1f, Math.Min(1f, Vec3.DotProduct(previous, desired)));
+                float legacyAngle = (float)Math.Acos(dot);
+                float legacyStep = rateCapDegPerSec * (float)(Math.PI / 180.0) * dt;
+                if (legacyAngle > 1e-4f && legacyAngle * alpha > legacyStep)
+                    alpha = legacyStep / legacyAngle;
+                Vec3 mixed = previous + (desired - previous) * alpha;
+                if (mixed.LengthSquared < 1e-6f)
+                    return desired;
+                Vec3 onCircle = Perp(mixed, armAxis);
+                return onCircle.LengthSquared > 1e-8f ? onCircle : desired;
+            }
 
-            float angle = (float)Math.Acos(dot);
-            float maxStep = rateCapDegPerSec * (float)(Math.PI / 180.0) * dt;
-
-            if (angle > 1e-4f && angle * alpha > maxStep)
-                alpha = maxStep / angle;
-
-            Vec3 mixed = previous + (desired - previous) * alpha;
-
-            if (mixed.LengthSquared < 1e-6f)
-                return desired;         // exactly antiparallel; snap and smooth from there
-
-            Vec3 onCircle = Perp(mixed, armAxis);
-            return onCircle.LengthSquared > 1e-8f ? onCircle : desired;
+            Vec3 from = Perp(previous, armAxis), to = Perp(desired, armAxis);
+            if (from.LengthSquared < 1e-8f || to.LengthSquared < 1e-8f)
+                return desired;
+            // Rotate on the elbow circle; a linear blend stalls or snaps at opposite directions.
+            float angle = (float)Math.Atan2(Vec3.DotProduct(armAxis, Vec3.CrossProduct(from, to)),
+                                            Vec3.DotProduct(from, to));
+            float maxStep = Math.Max(0f, rateCapDegPerSec) * (float)(Math.PI / 180.0) * dt;
+            float turn = Math.Max(-maxStep, Math.Min(maxStep, angle * alpha));
+            return from * (float)Math.Cos(turn) + Vec3.CrossProduct(armAxis, from) * (float)Math.Sin(turn);
         }
 
         /// <summary>

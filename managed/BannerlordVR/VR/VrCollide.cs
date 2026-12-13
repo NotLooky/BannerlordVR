@@ -34,12 +34,13 @@ namespace BannerlordVR.VR
     /// caught (Sweep). A body capsule caught between two poses pulls the pose back
     /// to the touch.
     ///
-    /// TEST 317: a blow lets the edge bite into that body (collide_bite_*); a stab
-    /// bites like a cut. TEST 321: the stuck stab (pinned at its entry) is gone,
-    /// on request.
+    /// TEST 940: no blow bites into a body any more; only a killing blow lets
+    /// the weapon through it. TEST 321: the stuck stab (pinned at its entry) is
+    /// gone, on request.
     ///
-    /// The hand may be held collide_max_m / collide_max_deg off its controller;
-    /// past that the weapon goes through that obstacle (never strands the hand),
+    /// The weapon turns up to collide_max_deg off its controller, then the hand
+    /// is held back up to collide_hold_m (TEST 940); past that the weapon goes
+    /// through that obstacle (never strands the hand),
     /// and the weapon you see never moves faster than the controller plus
     /// collide_catch_mps (TEST 320) - a release glides back, it does not jump.
     /// </summary>
@@ -90,8 +91,24 @@ namespace BannerlordVR.VR
         private static readonly float BodySoftM = Math.Max(0f, VrConfig.Float("collide_soft_body_m", 0.025f));
         private static readonly float PlateSoftM = Math.Max(0f, VrConfig.Float("collide_soft_shield_m", 0.008f));
 
-        private static readonly float BiteCut = Math.Max(0f, VrConfig.Float("collide_bite_cut_m", 0.05f));
-        private static readonly float BiteBlunt = Math.Max(0f, VrConfig.Float("collide_bite_blunt_m", 0.01f));
+        /// <summary>
+        /// TEST 940: "I don't want to see my weapon go inside the enemy body,
+        /// unless the swing kills him". Past the collide_max_deg turn a body (an
+        /// enemy shield, a gate) holds the hand back off the controller instead of
+        /// letting the weapon through - up to this far, metres; only past it does
+        /// the weapon go through (the hand is never stranded). The TEST 317 bite
+        /// is gone: a blow that does not kill leaves the edge on the surface.
+        /// </summary>
+        private static readonly float HoldM = Math.Max(0f, VrConfig.Float("collide_hold_m", 0.45f));
+
+        /// <summary>TEST 940: a killing blow lets the body go at once (a dead agent
+        /// is no obstacle); for collide_kill_glide_ms after it the weapon catches
+        /// up with the controller at this speed and unsoftened, so the swing
+        /// carries on through instead of floating after it.</summary>
+        private static readonly float KillCatchMps = Math.Max(0.1f, VrConfig.Float("collide_kill_catch_mps", 12f));
+        private static readonly long KillGlide =
+            (long)(Math.Max(0f, VrConfig.Float("collide_kill_glide_ms", 250f)) * 0.001 * Stopwatch.Frequency);
+
         private static readonly float PressHaptic = Math.Max(0f, Math.Min(1f, VrConfig.Float("collide_haptic_press", 0.15f)));
 
         /// <summary>
@@ -101,6 +118,7 @@ namespace BannerlordVR.VR
         /// plays the same impact/&lt;weapon&gt;/&lt;shield&gt; clash an enemy shield does.
         /// </summary>
         internal static bool OwnShield = VrConfig.Bool("collide_own_shield", true);   // TEST 645: the VR panel's toggle
+        private static readonly bool OwnShieldHolds = VrConfig.Bool("collide_own_shield_holds", true);   // TEST 1616
         private static readonly float OwnSoundMps = Math.Max(0f, VrConfig.Float("collide_own_shield_sound_mps", 1.5f));
 
         private const float DegToRad = (float)(Math.PI / 180.0);
@@ -153,9 +171,8 @@ namespace BannerlordVR.VR
             public bool Capped;
             public long PressAt;
 
-            // TEST 317: what the last blow left in a body.
-            public int BiteAgent = -1;
-            public float Bite;
+            /// <summary>TEST 940: until when a kill lets the weapon catch up fast.</summary>
+            public long KillUntil;
         }
 
         private struct Obstacle
@@ -232,10 +249,10 @@ namespace BannerlordVR.VR
                     _loggedOn = true;
                     VrLog.Info(string.Format(CultureInfo.InvariantCulture,
                         "TEST 316: the weapon is solid against enemy shields{0}. TEST 335: the hand stays with "
-                        + "the controller and only the weapon turns about the grip, up to {1:F0} deg, then it goes "
-                        + "through. collide = 0 turns it off.",
-                        Bodies ? " and bodies (TEST 317: a blow bites " + F(BiteCut) + " m)" : string.Empty,
-                        MaxRad / DegToRad));
+                        + "the controller and only the weapon turns about the grip, up to {1:F0} deg; TEST 940: then "
+                        + "the hand is held back up to {2} m, then it goes through. collide = 0 turns it off.",
+                        Bodies ? " and bodies (TEST 940: only a killing blow goes through)" : string.Empty,
+                        MaxRad / DegToRad, F(HoldM)));
                 }
 
                 MatrixFrame s = proposed;
@@ -246,15 +263,11 @@ namespace BannerlordVR.VR
 
                 Contact first = default(Contact);
                 MatrixFrame met = s;
-                bool resting = false;
                 for (int i = 0; i < Iterations; i++)
                 {
-                    Contact c = Deepest(h, s, prev, out bool inBite);
+                    Contact c = Deepest(h, s, prev);
                     if (i == 0)
-                    {
                         first = c;
-                        resting = inBite;
-                    }
 
                     if (!c.Valid)
                         break;
@@ -262,32 +275,35 @@ namespace BannerlordVR.VR
                     Push(ref s, c.Point, c.Normal, c.Depth, h, role);
                 }
 
+                // TEST 940: a kill just let the body go - no averaging, a fast catch.
+                bool killing = now < h.KillUntil;
+
                 // TEST 322: the push-out averaged, never too deep.
-                if (continuous && SoftS > 0f)
+                if (continuous && SoftS > 0f && !killing)
                     s = Soften(h, role, s, proposed, prev, dt);
+
+                // TEST 335: the hand is where the controller puts it and only the
+                // weapon turns about it - TEST 940: until the turn is used up.
+                bool through = Hold(h, ref s, proposed, prev, first);
 
                 // TEST 320: the weapon you see keeps up with the controller exactly,
                 // and no faster than that plus collide_catch_* - a release, a body
                 // shoving it all glide.
                 if (continuous)
-                    s = Catch(h.Prev, s, h.PrevProposed, proposed, h.FromLocal, h.TipLocal, dt, CatchMps);
+                    s = Catch(h.Prev, s, h.PrevProposed, proposed, h.FromLocal, h.TipLocal, dt,
+                              killing ? KillCatchMps : CatchMps);
 
-                // TEST 335: the hand is where the controller puts it - only the
-                // weapon turns about it.
-                s.origin = proposed.origin;
-
-                // The cap: the weapon is never bent too far off the controller.
                 Vec3 move = s.origin - proposed.origin;
                 Vec3 turn = VrWeight.Between(proposed.rotation, s.rotation);
                 float sep = move.Length;
-                if (turn.Length > MaxRad)
+                if (through)
                 {
                     h.Capped = true;
                     if (first.Valid)
                         h.IgnoreKey = _obstacles[first.Index].Key;
                 }
 
-                Episode(h, role, first, resting, proposed, prev, met, dt, sep, turn.Length, now);
+                Episode(h, role, first, proposed, prev, met, dt, sep, turn.Length, now);
 
                 h.Prev = s;
                 h.PrevProposed = proposed;
@@ -307,6 +323,15 @@ namespace BannerlordVR.VR
                 VrLog.Error("TEST 316: weapon collision failed; it is off for this session. Hits are unaffected.", ex);
                 return false;
             }
+        }
+
+        /// <summary>TEST 831: the target as finally drawn, after the world moved
+        /// it too - Learn maps the blade against this, not against Resolve's own.</summary>
+        internal static void Settle(HandRole role, MatrixFrame world)
+        {
+            Hand h = _hands[(int)role];
+            if (h.HaveOut)
+                h.Out = world;
         }
 
         /// <summary>This tick's drawn blade, in the frame of the target it was
@@ -333,16 +358,11 @@ namespace BannerlordVR.VR
             _hands[(int)role].HaveBlade = false;
         }
 
-        /// <summary>TEST 317: a blow landed on a body - the edge may sink in by the
-        /// bite while it stays in contact. A stab bites like a cut (TEST 321).</summary>
-        internal static void Struck(HandRole role, Agent victim, DamageTypes type)
+        /// <summary>TEST 940: this hand's blow killed - the body is no obstacle from
+        /// the next tick, and the weapon catches up fast (collide_kill_*).</summary>
+        internal static void Killed(HandRole role)
         {
-            if (!Enabled || !Bodies || _broken || victim == null)
-                return;
-
-            Hand h = _hands[(int)role];
-            h.BiteAgent = victim.Index;
-            h.Bite = type == DamageTypes.Blunt ? BiteBlunt : BiteCut;
+            _hands[(int)role].KillUntil = Stopwatch.GetTimestamp() + KillGlide;
         }
 
         internal static void Reset()
@@ -352,7 +372,7 @@ namespace BannerlordVR.VR
                 h.HaveBlade = false;
                 h.HaveOut = false;
                 h.HavePrev = false;
-                h.BiteAgent = -1;
+                h.KillUntil = 0;
                 h.IgnoreKey = NoKey;
                 h.Key = NoKey;
             }
@@ -384,11 +404,17 @@ namespace BannerlordVR.VR
                 {
                     // The player's side of the plate is the free one.
                     float side = Vec3.DotProduct(player.GetEyeGlobalPosition() - plate.Centre, plate.N) >= 0f ? 1f : -1f;
-                    _obstacles[_count++] = new Obstacle
+                    // TEST 1616: the shield as drawn (its tiles), else the flat plate.
+                    foreach (VrBlade.Plate part in Parts(plate))
                     {
-                        Key = ~agent.Index, Agent = agent.Index, Who = agent, IsPlate = true,
-                        Plate = plate, Side = side, Solid = true,
-                    };
+                        if (_count >= MaxObstacles)
+                            break;
+                        _obstacles[_count++] = new Obstacle
+                        {
+                            Key = ~agent.Index, Agent = agent.Index, Who = agent, IsPlate = true,
+                            Plate = part, Side = side, Solid = true,
+                        };
+                    }
                     ignoredSeen |= ~agent.Index == h.IgnoreKey;
                 }
 
@@ -425,12 +451,33 @@ namespace BannerlordVR.VR
                 _ownPrevCentre = own.Centre;
                 _ownPrevAt = now;
 
-                _obstacles[_count++] = new Obstacle
+                float ownSide = Vec3.DotProduct(was - own.Centre, own.N) >= 0f ? 1f : -1f;
+                foreach (VrBlade.Plate part in Parts(own))   // TEST 1616
                 {
-                    Key = OwnKey, Agent = player.Index, Who = player, IsPlate = true, Plate = own,
-                    Side = Vec3.DotProduct(was - own.Centre, own.N) >= 0f ? 1f : -1f, Solid = true, V = v,
-                };
+                    if (_count >= MaxObstacles)
+                        break;
+                    _obstacles[_count++] = new Obstacle
+                    {
+                        Key = OwnKey, Agent = player.Index, Who = player, IsPlate = true, Plate = part,
+                        Side = ownSide, Solid = true, V = v,
+                    };
+                }
                 ignoredSeen |= OwnKey == h.IgnoreKey;
+
+                // TEST 861: and its boss, which stands out of the flat plate.
+                if (own.Bumps != null)
+                {
+                    foreach (VrBlade.Piece bump in own.Bumps)
+                    {
+                        if (_count >= MaxObstacles)
+                            break;
+                        _obstacles[_count++] = new Obstacle
+                        {
+                            Key = OwnKey, Agent = player.Index, Who = player, Plate = own,
+                            A = bump.A, B = bump.B, R = bump.R, Solid = true, V = v,
+                        };
+                    }
+                }
             }
 
             if (Gates)
@@ -573,6 +620,17 @@ namespace BannerlordVR.VR
         internal static bool Collides(DestructableComponent target) =>
             Enabled && Gates && target != null && target.GameEntity.GetFirstScriptOfType<CastleGate>() != null;
 
+        private static readonly VrBlade.Plate[] OnePlate = new VrBlade.Plate[1];
+
+        /// <summary>TEST 1616: a shield's tiles, or the plate alone when it has none.</summary>
+        private static VrBlade.Plate[] Parts(VrBlade.Plate plate)
+        {
+            if (plate.Tiles != null && plate.Tiles.Length > 0)
+                return plate.Tiles;
+            OnePlate[0] = plate;
+            return OnePlate;
+        }
+
         /// <summary>An enemy, or the horse under one.</summary>
         private static bool Hostile(Agent player, Agent agent)
         {
@@ -698,17 +756,13 @@ namespace BannerlordVR.VR
         }
 
         /// <summary>The deepest a solid obstacle holds the blade at this pose.</summary>
-        /// <summary>`inBite`: the blade sits in the bite a blow earned - inside
-        /// the body's full limit but not past the bitten one - which is still a
-        /// contact for the episode, not a release.</summary>
-        private static Contact Deepest(Hand h, MatrixFrame s, MatrixFrame prev, out bool inBite)
+        private static Contact Deepest(Hand h, MatrixFrame s, MatrixFrame prev)
         {
             Vec3 g = s.TransformToParent(h.FromLocal);
             Vec3 e = s.TransformToParent(h.TipLocal);
             Vec3 pg = prev.TransformToParent(h.FromLocal);
             Vec3 pe = prev.TransformToParent(h.TipLocal);
             Contact best = default(Contact);
-            inBite = false;
 
             for (int o = 0; o < _count; o++)
             {
@@ -734,9 +788,6 @@ namespace BannerlordVR.VR
                 {
                     float d = SegmentDistance(g, e, ob.A, ob.B, out float a, out float b);
                     depth = Limit(h, ob) - d;
-                    if (ob.Agent == h.BiteAgent && d < ob.R + h.Edge + Skin)
-                        inBite = true;
-
                     if (depth <= 0f)
                         continue;
 
@@ -768,13 +819,49 @@ namespace BannerlordVR.VR
         }
 
         /// <summary>How close the blade may come to a capsule's line: its radius,
-        /// the edge, the skin - less the bite a blow has earned in that body.</summary>
-        private static float Limit(Hand h, Obstacle ob)
+        /// the edge, the skin.</summary>
+        private static float Limit(Hand h, Obstacle ob) => ob.R + h.Edge + Skin;
+
+        /// <summary>
+        /// TEST 940: the turn about the hand is capped at collide_max_deg; past it
+        /// the hand is held back along the contact normals instead of the weapon
+        /// going in. True when that is not enough - your own shield (it moves
+        /// with you), or the hand held past collide_hold_m - and the weapon goes
+        /// through that obstacle as before.
+        /// </summary>
+        private static bool Hold(Hand h, ref MatrixFrame s, MatrixFrame proposed, MatrixFrame prev, Contact first)
         {
-            float limit = ob.R + h.Edge + Skin;
-            if (ob.Agent == h.BiteAgent)
-                limit = Math.Max(0.02f, limit - h.Bite);
-            return limit;
+            s.origin = proposed.origin;
+            Vec3 turn = VrWeight.Between(proposed.rotation, s.rotation);
+            float angle = turn.Length;
+            if (angle <= MaxRad)
+                return false;
+
+            // TEST 1616: your own shield holds the hand back like any other (it let the
+            // blade through past collide_max_deg - "the sword goes into my shield").
+            if (HoldM <= 0f || (first.Valid && _obstacles[first.Index].Key == OwnKey && !OwnShieldHolds))
+                return true;
+
+            s.rotation = VrWeight.Turn(proposed.rotation, turn * (MaxRad / angle));
+            for (int i = 0; i < Iterations; i++)
+            {
+                Contact c = Deepest(h, s, prev);
+                if (!c.Valid)
+                    break;
+
+                float allow = _obstacles[c.Index].IsPlate ? PlateSoftM : BodySoftM;
+                if (c.Depth <= allow)
+                    break;
+
+                s.origin += c.Normal * (c.Depth - allow);
+            }
+
+            Vec3 held = s.origin - proposed.origin;
+            if (held.Length <= HoldM)
+                return false;
+
+            s.origin = proposed.origin + held * (HoldM / held.Length);
+            return true;
         }
 
         /// <summary>A blade lying on a capsule's own line: out toward the hand,
@@ -827,9 +914,12 @@ namespace BannerlordVR.VR
             if (f >= 1f)
                 return want;
 
-            // TEST 335: the turn only - the hand is the controller's.
+            // TEST 335: the turn, and TEST 940: the hand's hold off the controller
+            // (zero unless a body holds it) - glided the same way.
             MatrixFrame s = want;
             s.rotation = VrWeight.Blend(prev.rotation, want.rotation, f);
+            Vec3 was = prev.origin - prevController.origin;
+            s.origin = controller.origin + was + (want.origin - controller.origin - was) * f;
             return s;
         }
 
@@ -860,7 +950,7 @@ namespace BannerlordVR.VR
 
             for (int i = 0; i < Iterations; i++)
             {
-                Contact c = Deepest(h, soft, prev, out _);
+                Contact c = Deepest(h, soft, prev);
                 if (!c.Valid)
                     break;
 
@@ -1005,22 +1095,13 @@ namespace BannerlordVR.VR
 
         // --- the episode: the log line and the hands' feel ----------------------
 
-        private static void Episode(Hand h, HandRole role, Contact first, bool resting, MatrixFrame proposed,
+        private static void Episode(Hand h, HandRole role, Contact first, MatrixFrame proposed,
                                     MatrixFrame prev, MatrixFrame met, float dt, float sep, float turned, long now)
         {
             if (!first.Valid)
             {
-                // Sunk in a bite is still on the body.
-                if (resting && h.Key != NoKey)
-                {
-                    h.Last = now;
-                    h.MaxSep = Math.Max(h.MaxSep, sep);
-                    h.MaxTurn = Math.Max(h.MaxTurn, turned);
-                }
-                else if (h.Key != NoKey && now - h.Last > Stopwatch.Frequency * 15 / 100)
-                {
+                if (h.Key != NoKey && now - h.Last > Stopwatch.Frequency * 15 / 100)
                     End(h, role, now);
-                }
 
                 return;
             }
@@ -1071,13 +1152,10 @@ namespace BannerlordVR.VR
 
             Log(string.Format(CultureInfo.InvariantCulture,
                 "{0} contact: your {1} weapon met '{2}'s {3} at {4:F1} m/s and stayed on it {5:F0} ms; it was turned "
-                + "up to {6:F0} deg about the grip{8}.",
+                + "up to {6:F0} deg about the grip, the hand held up to {7:F2} m back (TEST 940){8}.",
                 h.Plate ? "TEST 316" : "TEST 317", role, h.Name, h.Name == "a gate" ? "door" : h.Plate ? "shield" : "body", h.Entry,
                 (h.Last - h.Since) * 1000.0 / Stopwatch.Frequency, h.MaxTurn / DegToRad, h.MaxSep,
                 h.Capped ? " - past the cap, so it went through" : string.Empty));
-
-            if (!h.Plate && h.BiteAgent == h.Key)
-                h.BiteAgent = -1;
 
             h.Key = NoKey;
         }
@@ -1088,7 +1166,6 @@ namespace BannerlordVR.VR
             h.HavePrev = false;
             h.PrevTurn = Vec3.Zero;
             h.IgnoreKey = NoKey;
-            h.BiteAgent = -1;
             End(h, role, now);
         }
 

@@ -31,6 +31,12 @@ typedef enum BvrStatus {
 } BvrStatus;
 
 BVR_API int32_t BVR_CALL bvr_ragdoll_prepare(void);
+/* What was found in the loaded TaleWorlds.Native.dll by code pattern: the bit
+   mask of items that were not (engine_build.h Miss*; 0 = all), and the agent
+   death timer the corpse keeper rewinds (clock table RVA and agent offsets).
+   Returns BVR_NOT_INITIALIZED without the engine loaded. Read-only, any thread. */
+BVR_API int32_t BVR_CALL bvr_engine_layout(uint32_t* missing, uint64_t* clock_table, int32_t* timer_start,
+    int32_t* timer_clock, int32_t* timer_duration, int32_t* filed);
 /* Skeleton bone records (0x100 bytes per bone at skeleton+0x18), for hiding a
    severed limb: read one, or write floats into one under its lock. */
 BVR_API int32_t BVR_CALL bvr_skeleton_bone_count(uintptr_t skeleton);

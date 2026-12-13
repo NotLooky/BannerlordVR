@@ -65,6 +65,9 @@ namespace BannerlordVR.VR
                 // in the config rather than here so the two can be compared in one
                 // session without a rebuild.
                 VrWeaponHands.LateWeaponPass();
+
+                // TEST 1470: the same rebuild for the co-op players posed this tick.
+                VrCoopPose.LateRefresh();
             }
             catch (Exception ex)
             {

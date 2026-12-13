@@ -87,6 +87,7 @@
 #include <d3d11_1.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <atomic>
 
 namespace bvr {
 
@@ -104,6 +105,12 @@ void stereo_set_world_scale(float scale);
    eye's copy when the upload is the main view, and records whether it is -
    which is what makes the operations that bind it view-dependent. */
 void stereo_on_cb_upload(ID3D11Resource* resource, const void* data, uint32_t bytes);
+
+/* TEST 1480: whose scene a per_framef upload (1760 bytes) is, by the same gates
+   as stereo_on_cb_upload: 0 another scene or undecidable, 1 the player's, 2 the
+   player's in camera-relative coordinates. unitsPerMetre (optional) gets the
+   world scale the gate used. */
+int stereo_cb_scene(const uint8_t* src, float* unitsPerMetre);
 
 /* A CPU write into a non-constant resource. Mirrored onto the twin when the
    surface has one, so the CPU's part of it stays the same in both eyes. */
@@ -131,6 +138,50 @@ void stereo_note_shader(ID3D11DeviceChild* shader, const void* code, size_t len)
 constexpr int kStereoSwapMax = 96;
 constexpr int kStereoOutSlots = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;   /* 8 */
 
+/* QUAD VIEWS 2.1 (TEST 1262): the engine draws one view; native stereo re-issues
+   view-dependent work for up to kStereoMaxViews more. View 1 is today's second
+   eye and keeps every field and private-data GUID it had; views 2..N have their
+   own twins and camera copies, kept in lockstep with view 1 (one surface state
+   serves all). stereo_views = N in the cfg (default 1). */
+constexpr int kStereoMaxViews = 3;
+int stereo_views();
+
+/* --- quad views 2.2 (TEST 1263, quad_views = 1) ------------------------------
+   Views 2 and 3 are FOCUS views: view 2 the engine's eye, view 3 the other,
+   each zoomed so its box fills the frame (NDC' = k NDC + o). */
+/* TEST 1270: every OMSetRenderTargets(+UAVs) - the render-target cache's clock. */
+void stereo_note_rt_change();
+
+bool stereo_quad_on();
+/* TEST 1284: quad views mode, live (0 off, 1 four full renders, 2 reduced views);
+   set only from a rescale, which resizes the eyes with it. */
+int  stereo_quad_mode();
+void stereo_set_quad_mode(int mode);
+/* TEST 1266: the focus box (fraction of each eye axis), applied at the next frame boundary. */
+void stereo_set_quad_box(float box);
+/* View `view`'s zoom; false when it is not a focus view. shown = the frame that
+   just finished (for compose, which runs after the frame boundary). */
+bool stereo_view_zoom(int view, float* kx, float* ky, float* ox, float* oy, bool shown = false);
+/* TEST 1330: the focus frame's margin past the box, a fraction of the box on each side. */
+float stereo_quad_guard();
+/* TEST 1280: box follows the gaze (follow), + toward the nose (inward), down -
+   NDC of the half-axis; applied at the next frame boundary. */
+void stereo_set_quad_place(int follow, float inward, float down);
+/* That view's version of a texture the engine rendered (its twin), AddRef'd, or
+   null. View 1 = stereo_twin_texture. */
+ID3D11Texture2D* stereo_view_texture(int view, ID3D11Texture2D* original);
+
+/* Sets the view the twin calls below resolve to (stereo_twin_for_read/write,
+   stereo_mark_output) for its lifetime - ngx_hook's per-view DLSS. */
+struct StereoViewScope
+{
+    explicit StereoViewScope(int view);
+    ~StereoViewScope();
+    StereoViewScope(const StereoViewScope&) = delete;
+    StereoViewScope& operator=(const StereoViewScope&) = delete;
+    int was;
+};
+
 struct StereoSwap
 {
     uint8_t stage;      /* 0 VS 1 HS 2 DS 3 GS 4 PS 5 CS */
@@ -148,6 +199,19 @@ struct StereoOp
     bool duplicate;
     bool compute;
     bool skip;          /* TEST 548: the water cost probe says do not issue it */
+    bool tiny;          /* TEST 1263: writes only 1x1 targets (exposure) - focus views copy it */
+    uint8_t shaft;      /* TEST 1267: sun shaft pass - focus views 1 skip it, 2 crop the parent's */
+    uint8_t terrain;    /* TEST 1352: map terrain pass - focus views 1 skip it, 2 (last) take the eye's buffers */
+    ID3D11ComputeShader* sao;   /* TEST 1290: the engine's AO shader, held while views get their own */
+    uint8_t saoSrc;             /* TEST 1295: 0 small-radius AO, 1 large */
+    uint8_t aoShare;            /* TEST 1320: 1 an AO pass focus views skip, 2 the upsample they resample */
+    bool contact;               /* TEST 1312: the sun shadow mask pass, its outer copy bound */
+    bool fast;          /* TEST 1330: decided from the state shadow (same references as begin_op) */
+    bool pp;            /* TEST 1330: ping-pong allowed for this op (a direct draw) */
+    bool eye1First;     /* TEST 1330: the second eye was already bound - the caller's first
+                           draw is eye 1, stereo_bind switches to the engine's eye */
+    uint32_t ppSerial;  /* TEST 1330: the output binding this op was decided under */
+    bool held;          /* TEST 1330: stereo_bind took a shadow hold that stereo_end gives back */
 
     ID3D11RenderTargetView*    rtv[kStereoOutSlots];
     ID3D11DepthStencilView*    dsv;
@@ -160,6 +224,18 @@ struct StereoOp
     int        nSwap;
     StereoSwap swap[kStereoSwapMax];
 
+    /* TEST 1262: views 2..N - the same targets and swaps, that view's twins.
+       more[v - 2]; filled by stereo_begin only when stereo_views() > 1. */
+    struct MoreView
+    {
+        ID3D11RenderTargetView*    trtv[kStereoOutSlots];
+        ID3D11DepthStencilView*    tdsv;
+        ID3D11UnorderedAccessView* tuav[kStereoOutSlots];
+        void*                      twin[kStereoSwapMax];   /* per swap; SRVs held */
+    };
+    int        nMore;
+    MoreView   more[kStereoMaxViews - 1];
+
     int64_t    t0;
 
     /* TEST 425: the scissor that keeps each eye out of the strip its lens
@@ -170,6 +246,23 @@ struct StereoOp
     D3D11_RECT             maskRect[2];
     UINT                   maskSaved;
     D3D11_RECT             maskSavedRects[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+
+    /* TEST 1252: the draw itself, set by the hook BEFORE stereo_begin so a
+       grouped batch can replay it - the trampoline to call and its arguments.
+       drawKind 0 = not recordable. deferred (set by stereo_begin) = the second
+       eye is recorded for the batch replay: the hook must NOT re-issue it, only
+       call stereo_end. */
+    uint8_t                drawKind = 0;
+    bool                   deferred = false;
+    void*                  drawFn = nullptr;
+    UINT                   drawArgs[5] = {};
+    ID3D11Buffer*          drawArgBuf = nullptr;   /* indirect: not held */
+};
+
+enum StereoDrawKind : uint8_t
+{
+    SDK_NONE = 0, SDK_DRAW_INDEXED, SDK_DRAW_INDEXED_INSTANCED, SDK_DRAW, SDK_DRAW_INSTANCED,
+    SDK_DRAW_INDEXED_INSTANCED_INDIRECT, SDK_DRAW_INSTANCED_INDIRECT
 };
 
 /* TEST 425: the runtime's eye field of view, from the frame's located views -
@@ -186,15 +279,26 @@ void stereo_set_eye_fov(float nasalTan, float eyeAspect, uint32_t renderW, uint3
    the caller issues it once, as normal. */
 bool stereo_begin(ID3D11DeviceContext* c, StereoOp& op, bool compute);
 
-/* Swaps in the second eye's targets, twins and constants. The caller then
-   re-issues the identical draw or dispatch. */
-void stereo_bind(ID3D11DeviceContext* c, StereoOp& op);
+/* TEST 1330 (perf_pingpong): stereo_begin for a DIRECT draw whose two issues are
+   identical calls - the only kind that may run its second eye first. With
+   perf_pingpong off this is stereo_begin. */
+bool stereo_begin_draw(ID3D11DeviceContext* c, StereoOp& op);
+
+/* TEST 1330: puts the engine's own bindings back if a ping-pong left the context
+   bound for the second eye. A load and a return otherwise. */
+void stereo_flip_flush(ID3D11DeviceContext* c);
+
+/* Swaps in extra view `view`'s (1..stereo_views()) targets, twins and
+   constants. The caller then re-issues the identical draw or dispatch, once per
+   view: for (v = 1; v <= stereo_views(); ++v) if (stereo_bind(c, op, v)) draw;
+   False = that view already has its result (a focus view's exposure, copied). */
+bool stereo_bind(ID3D11DeviceContext* c, StereoOp& op, int view = 1);
 
 /* Puts the engine's own bindings back and releases everything held. */
 void stereo_end(ID3D11DeviceContext* c, StereoOp& op);
 
-/* The argument buffer an INDIRECT re-issue reads (TEST 340): the twin when a
-   duplicated pass wrote the second eye's own counts, otherwise the original.
+/* The argument buffer an INDIRECT re-issue reads (TEST 340): the twin of the view
+   being bound when a duplicated pass wrote that view's own counts, otherwise the original.
    Not AddRef'd - the original owns its twin. Call between stereo_bind and
    stereo_end. */
 ID3D11Buffer* stereo_eye1_args(ID3D11Buffer* b);
@@ -253,8 +357,54 @@ bool stereo_in_dup();
 /* Per-Present: rolls counters and reports. */
 void stereo_frame_boundary();
 
+/* --- grouped second-eye draws (TEST 1250, stereo_group_draws) ---------------
+   Immediate context, render thread. Each is a load and a return while off. */
+
+/* Before the real Map / UpdateSubresource: flushes the open batch when the
+   write could change what a recorded draw reads, and versions constant buffers. */
+void stereo_group_on_write(ID3D11DeviceContext* c, ID3D11Resource* r, D3D11_MAP type, bool update);
+
+/* The persistent block a WRITE_DISCARD map of this constant buffer should hand
+   the engine instead of a shadow slot - or null (grouping off). */
+uint8_t* stereo_group_cb_block(ID3D11Resource* cb, uint32_t bytes);
+
+/* Before the game's DLSS evaluation; at the very top of Present. */
+void stereo_group_flush_ngx();
+void stereo_group_flush_present();
+
+/* TEST 1340: one line on what stereo was doing, for the GPU LOST report. */
+void stereo_describe_for_crash(char* out, size_t n);
+/* TEST 1390: GPU trail mark after our Present work (compose/submit). */
+void stereo_trail_submitted();
+/* TEST 1500: a GPU trail mark after one pass of our Present work. `step` must be
+   a string literal - the mark keeps the pointer. */
+void stereo_trail_step(const char* step);
+
+/* TEST 1261 view probe: once per perf window (stereo_perf). */
+void stereo_view_probe_window();
+bool quad_probe_skip_view1();   /* TEST 1360: this frame skips the other eye's outer */
+void quad_probe_frame();        /* TEST 1360: at the frame boundary */
+
+/* TEST 1370: three-render quad - the other eye's outer warped from the engine
+   eye's finished image with view 0's depth. */
+struct QuadWarp
+{
+    ID3D11Resource* depth;      /* not held */
+    uint32_t w, h;              /* its render size (DLSS subrect) */
+    float linY, linZ;           /* z = linZ / (d + linY) */
+    float kPx;                  /* shift in depth texels = kPx / z */
+    float dir;                  /* the shift goes toward -dir */
+};
+void quad_warp_note_depth(ID3D11Resource* depth, uint32_t w, uint32_t h);   /* ngx, view 0's evaluate */
+bool quad_warp_frame(QuadWarp* out);   /* true: this frame did not render view 1 - warp it */
+void quad_warp_broken(const char* why);   /* the warp cannot run: view 1 rendered again */
 /* TEST 793: this frame's rendered jitter in NDC (main view, from per_framef). */
 bool stereo_render_jitter(float* ndcX, float* ndcY);
+
+/* TEST 1330: draw detours entered while another draw detour was already running
+   on that thread (the runtime's amortized draw calling the plain one). Counted
+   in vp_patch.cpp, reported with the perf line. */
+extern std::atomic<uint64_t> g_cDrawNested;
 
 } // namespace bvr
 

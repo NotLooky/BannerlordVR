@@ -49,6 +49,8 @@ namespace BannerlordVR.VR
         private static readonly float IndexTouch = VrConfig.Float("finger_index_touch", 0.25f);
         private static readonly float ThumbTouch = VrConfig.Float("finger_thumb_touch", 0.6f);
         private static readonly float[] Hook = VrConfig.Floats("finger_hook", new[] { 0.35f, 0.55f, 0.6f });
+        /// <summary>TEST 1504: the curl the fingers open to half way through a flip.</summary>
+        private static readonly float FlipOpen = VrConfig.Float("grip_flip_open", 0.1f);
 
         /// <summary>TEST 494: the most the thumb's curl is ever asked for outside a
         /// baked hold - VrHandMesh's thumb keys span 0 .. this, not 0 .. 1 (a free
@@ -85,7 +87,9 @@ namespace BannerlordVR.VR
         internal static readonly bool[] ThumbEngaged = { true, true };
         internal static readonly float[,] Close = new float[2, 2];
 
-        internal static bool Holding(int side) => Grips[side] == Grip.Held || Grips[side] == Grip.TwoHand || Grips[side] == Grip.Curl;
+        internal static bool Holding(int side) => Holds(Grips[side]);
+
+        internal static bool Holds(Grip grip) => grip == Grip.Held || grip == Grip.TwoHand || grip == Grip.Curl;
 
         private static long _curlAt;
         private static readonly Vec3[] _curl = new Vec3[2], _curlVel = new Vec3[2], _close = new Vec3[2], _closeVel = new Vec3[2];
@@ -135,37 +139,12 @@ namespace BannerlordVR.VR
 
             try
             {
-                // A bow or crossbow is a main-hand item carried on the off hand (TEST 231).
-                const TaleWorlds.Core.EquipmentIndex none = TaleWorlds.Core.EquipmentIndex.None;
-                bool offCarries = main.Carrier == HandRole.Off && main.Equipment != none;
-                bool mainHolds = main.Equipment != none && !offCarries;
-                bool offHolds = off.Equipment != none || offCarries;
-                bool twoHand = !offHolds && VrTwoHand.Active && main.Equipment != none;
-
-                Grip mainGrip = mainHolds ? Grip.Held : Grip.Free;
-                Grip offGrip = offHolds ? Grip.Held : twoHand ? Grip.TwoHand : Grip.Free;
-                if (offCarries && VrCrossbow.Active)
-                {
-                    // TEST 373: either hand may have let go of the crossbow.
-                    mainGrip = VrCrossbow.Holds(main.Controller) ? Grip.Held : Grip.Free;
-                    offGrip = VrCrossbow.Holds(off.Controller) ? Grip.Held : Grip.Free;
-                }
-
-                if (VrBow.HoldsArrow && VrBow.StringController == main.Controller)
-                    mainGrip = Grip.Hook;
-                else if (VrBow.HoldsArrow && VrBow.StringController == off.Controller)
-                    offGrip = Grip.Hook;
-
-                // TEST 520: an empty hand on a ladder or the ballista's ring is a fist.
-                if (mainGrip == Grip.Free && Fist(main.Controller))
-                    mainGrip = Grip.Fist;
-                if (offGrip == Grip.Free && Fist(off.Controller))
-                    offGrip = Grip.Fist;
+                Classify(main, off, out Grip mainGrip, out Grip offGrip, out bool offCarries, out bool twoHand);
 
                 Hold(main, mainGrip, HandRole.Main);
                 Hold(off, offGrip, offCarries || twoHand ? HandRole.Main : HandRole.Off);
-                mainHolds = mainGrip == Grip.Held;
-                offHolds = offGrip == Grip.Held || offGrip == Grip.TwoHand;
+                bool mainHolds = mainGrip == Grip.Held;
+                bool offHolds = offGrip == Grip.Held || offGrip == Grip.TwoHand;
 
                 long now = System.Diagnostics.Stopwatch.GetTimestamp();
                 float dt = _curlAt == 0 ? 0f : Math.Min(0.1f, (now - _curlAt) / (float)System.Diagnostics.Stopwatch.Frequency);
@@ -196,7 +175,41 @@ namespace BannerlordVR.VR
             }
         }
 
-        private static bool Fist(VrHand hand) => VrLadder.Holds(hand) || VrBallista.Holds((int)hand);
+        /// <summary>What each hand does with the weapons this tick. TEST 960: the
+        /// held-hand pose (VrWeaponHands) asks the same question before the arms.</summary>
+        internal static void Classify(VrHandSlot main, VrHandSlot off, out Grip mainGrip, out Grip offGrip,
+                                      out bool offCarries, out bool twoHand)
+        {
+            // A bow or crossbow is a main-hand item carried on the off hand (TEST 231).
+            const TaleWorlds.Core.EquipmentIndex none = TaleWorlds.Core.EquipmentIndex.None;
+            offCarries = main.Carrier == HandRole.Off && main.Equipment != none;
+            bool mainHolds = main.Equipment != none && !offCarries;
+            bool offHolds = off.Equipment != none || offCarries;
+            twoHand = !offHolds && VrTwoHand.Active && main.Equipment != none;
+
+            mainGrip = mainHolds ? Grip.Held : Grip.Free;
+            offGrip = offHolds ? Grip.Held : twoHand ? Grip.TwoHand : Grip.Free;
+            if (offCarries && VrCrossbow.Active)
+            {
+                // TEST 373: either hand may have let go of the crossbow.
+                mainGrip = VrCrossbow.Holds(main.Controller) ? Grip.Held : Grip.Free;
+                offGrip = VrCrossbow.Holds(off.Controller) ? Grip.Held : Grip.Free;
+            }
+
+            if (VrBow.HoldsArrow && VrBow.StringController == main.Controller)
+                mainGrip = Grip.Hook;
+            else if (VrBow.HoldsArrow && VrBow.StringController == off.Controller)
+                offGrip = Grip.Hook;
+
+            // TEST 520: an empty hand on a ladder or the ballista's ring is a fist.
+            if (mainGrip == Grip.Free && Fist(main.Controller))
+                mainGrip = Grip.Fist;
+            if (offGrip == Grip.Free && Fist(off.Controller))
+                offGrip = Grip.Fist;
+        }
+
+        private static bool Fist(VrHand hand) => VrLadder.Holds(hand) || VrBallista.Holds((int)hand)
+                                                 || VrHelm.Holds(hand == VrHand.Left) || VrNet.Holds(hand);   // TEST 1585/1586
 
         private static void Read(Skeleton skeleton, VrHandSlot slot)
         {
@@ -204,8 +217,8 @@ namespace BannerlordVR.VR
             if (s == null)
                 return;
 
-            s.Anim = skeleton.GetBoneEntitialFrameWithIndex(s.Hand)
-                .TransformToLocalNonOrthogonal(skeleton.GetBoneEntitialFrameWithIndex(s.Item));
+            s.Anim = skeleton.SafeGetBoneEntitialFrameWithIndex(s.Hand)
+                .TransformToLocalNonOrthogonal(skeleton.SafeGetBoneEntitialFrameWithIndex(s.Item));
             s.HaveAnim = true;
         }
 
@@ -295,6 +308,14 @@ namespace BannerlordVR.VR
                     c = Grips[side] != Grip.Curl && VrHandMesh.TryHoldCurls(side, out Vec3 w)
                         ? new Vec3(thumb ? w.x : 0f, index ? w.y : 0f, w.z)
                         : new Vec3(ThumbHold, HoldCurl, HoldCurl);
+                    // TEST 1504: a trigger flip - the fingers let go as it turns and close
+                    // on it again by the end (VrHandMesh shows the free grid meanwhile).
+                    float p = VrSkinnedWeapon.FlipProgress(HeldRole[side]);
+                    if (p >= 0f)
+                    {
+                        float open = (float)Math.Sin(Math.PI * p);
+                        c += (new Vec3(FlipOpen, FlipOpen, FlipOpen) - c) * open;
+                    }
                     break;
             }
 
@@ -410,10 +431,10 @@ namespace BannerlordVR.VR
             if (s.Item < 0)
                 return null;
 
-            s.Rest = Rot(skeleton.GetBoneEntitialRestFrame(slot.Bone, false)
-                .TransformToLocalNonOrthogonal(skeleton.GetBoneEntitialRestFrame(s.Item, false)));
-            VrLog.Info("TEST 480 " + slot.Controller + ": finger0 is '" + skeleton.GetBoneName(s.Item) + "' ["
-                       + s.Item + "] on '" + skeleton.GetBoneName(slot.Bone) + "'; written after the weapons.");
+            s.Rest = Rot(skeleton.SafeGetBoneEntitialRestFrame(slot.Bone, false)
+                .TransformToLocalNonOrthogonal(skeleton.SafeGetBoneEntitialRestFrame(s.Item, false)));
+            VrLog.Info("TEST 480 " + slot.Controller + ": finger0 is '" + skeleton.SafeGetBoneName(s.Item) + "' ["
+                       + s.Item + "] on '" + skeleton.SafeGetBoneName(slot.Bone) + "'; written after the weapons.");
             return s;
         }
 

@@ -410,7 +410,12 @@ namespace BannerlordVR.VR
                 if (active is MapState)
                 {
                     Campaign campaign = Campaign.Current;
-                    if (campaign != null && campaign.CurrentMenuContext != null)
+                    // TEST 1063: except a siege's own menu - "can't move, the UI only in the
+                    // window": as a menu it took the stick for the pointer, pinned the whole
+                    // interface flat and turned the split off. The siege is played ON the
+                    // map (its engine markers), so there it is the bare map: the laser
+                    // points, the stick pans, the markers ride the world panel.
+                    if (campaign != null && campaign.CurrentMenuContext != null && !MenuOnMap(campaign))
                         return true;
 
                     // ...AND THE ESCAPE MENU, WHICH IS NEITHER A STATE NOR A
@@ -448,8 +453,14 @@ namespace BannerlordVR.VR
                     // pointer took the left stick from the map pan - TEST 284, "left
                     // stick moves my camera only when the VR menu is open" (the one
                     // thing that switches the pointer off).
+                    //
+                    // ...AND THE NOTIFICATIONS. GauntletMapNotificationView focuses its
+                    // layer while one is HOVERED (TEST 1030): read as a menu, the hover
+                    // pinned the interface and turned the split off, the image jumped
+                    // off the cursor, the hover ended, and round again ~9 times a second.
                     ScreenLayer focused = ScreenManager.FocusedLayer;
-                    return focused != null && !(focused is TaleWorlds.Engine.Screens.SceneLayer);
+                    return focused != null && !(focused is TaleWorlds.Engine.Screens.SceneLayer)
+                           && !(focused is TaleWorlds.Engine.GauntletUI.GauntletLayer g && g.Name == "MapNotification");
                 }
 
                 // Anything that is not the map and not a mission is a screen made
@@ -465,6 +476,14 @@ namespace BannerlordVR.VR
                 return true;
             }
         }
+
+        private static readonly bool MenusAsMap = VrConfig.Bool("map_menus_as_map", true);
+
+        /// <summary>TEST 1063: a game menu over the live table - TEST 1065: every one
+        /// (settlements, encounters, waits), not just the siege's: "all 3D UI in its
+        /// place, as when I start the siege". The town camera hold (TEST 528) still
+        /// keeps the table still in a settlement.</summary>
+        private static bool MenuOnMap(Campaign campaign) => MenusAsMap && VrMapStereo.Live;
 
         private static float Clamp(float v, float lo, float hi)
         {

@@ -291,6 +291,39 @@ namespace BannerlordVR.VR
             return m;
         }
 
+        /// <summary>TEST 820: the body's facing at spawn - the horse's under a rider
+        /// (TEST 611). From the native rotation frame, NOT GetMovementDirection: that
+        /// reads a shared-memory angle the native tick fills in, still 0 (+Y) on the
+        /// frame Ready spawns the rider, which is the frame control is now taken on -
+        /// "spawned facing right, not centred on the horse".</summary>
+        internal static Vec2 SpawnFacing(Agent agent)
+        {
+            Agent body = agent.MountAgent ?? agent;
+            Vec3 f = body.Frame.rotation.f;
+            return f.x * f.x + f.y * f.y > 1e-6f ? new Vec2(f.x, f.y) : body.GetMovementDirection();
+        }
+
+        internal static void BeginControl(Vec3 look, Vec2 facing)
+        {
+            Reset();
+            _seeded = true;
+            _lastLookYaw = (float)Math.Atan2(look.x, look.y);
+            _lastLookPitch = (float)Math.Asin(Clamp(look.z, -1f, 1f));
+            _prevMouseYaw = _prevMousePitch = 0f;
+            // Deployment can leave the look facing away from the actual spawn.
+            BodyYaw = facing.LengthSquared > 1e-6f
+                ? (float)Math.Atan2(facing.x, facing.y) : _lastLookYaw;
+            VrLog.Info(string.Format(
+                "TEST 820: control taken - body heading seeded from the spawn facing ({0:F1} deg), "
+                + "not the look ({1:F1} deg).", BodyYaw * 57.2957795f, _lastLookYaw * 57.2957795f));
+            if (AbsoluteAim && SkipCalibration && _phase == Phase.Calibrating)
+            {
+                _yawSign = -1;
+                _pitchSign = 1;
+                _phase = Phase.Driving;
+            }
+        }
+
         // ---------------------------------------------------------------------
 
         private static void Resolve()
@@ -432,40 +465,9 @@ namespace BannerlordVR.VR
 
                 if (!_seeded)
                 {
-                    _seeded = true;
-                    _lastLookYaw = lookYaw;
-                    _lastLookPitch = lookPitch;
+                    BeginControl(look, SpawnFacing(agent));
                     _prevMouseYaw = mouseYaw;
                     _prevMousePitch = mousePitch;
-                    BodyYaw = lookYaw;
-
-                    // TEST 611: in the saddle, the HORSE's facing. After pre-battle
-                    // the agent's look is still the deployment camera's bearing, so
-                    // the body started sideways on the horse ("not centred on my
-                    // horse after Ready"; chest yaw at its 90 deg cap on the first
-                    // frame). Without deployment both agree.
-                    Vec2 horse = agent.MountAgent?.GetMovementDirection() ?? Vec2.Zero;
-                    if (horse.LengthSquared > 1e-6f)
-                    {
-                        BodyYaw = (float)Math.Atan2(horse.x, horse.y);
-                        VrLog.Info(string.Format(
-                            "TEST 611: mounted spawn - body heading seeded from the horse ({0:F1} deg), "
-                            + "not the look ({1:F1} deg).", BodyYaw * 57.2957795f, lookYaw * 57.2957795f));
-                    }
-
-                    if (AbsoluteAim && SkipCalibration && _phase == Phase.Calibrating)
-                    {
-                        _yawSign = -1;
-                        _pitchSign = 1;
-                        _phase = Phase.Driving;
-                        _haveHeadBase = false;
-                        VrLog.Info("Engine aim: driving from the first frame with the game's own "
-                                   + "conventions (bearing sign -1, elevation sign 1) instead of "
-                                   + "waiting for look input to calibrate, so the game's camera "
-                                   + "follows the head straight after spawning. Set "
-                                   + "engine_aim_skip_calibration = 0 to wait again.");
-                    }
-
                     return;
                 }
 

@@ -100,7 +100,7 @@ namespace BannerlordVR.VR
                     if (!_haveWrote[i])
                         continue;
 
-                    MatrixFrame now = skeleton.GetBoneEntitialFrameWithIndex(i);
+                    MatrixFrame now = skeleton.SafeGetBoneEntitialFrameWithIndex(i);
 
                     float dPos, dRot;
                     Difference(_wrote[i], now, out dPos, out dRot);
@@ -146,7 +146,7 @@ namespace BannerlordVR.VR
 
             try
             {
-                MatrixFrame landed = skeleton.GetBoneEntitialFrameWithIndex(bone);
+                MatrixFrame landed = skeleton.SafeGetBoneEntitialFrameWithIndex(bone);
 
                 float dPos, dRot;
                 Difference(wanted, landed, out dPos, out dRot);

@@ -9,6 +9,7 @@
 #include "d3d_hooks.h"
 #include "vp_patch.h"
 #include "stereo_dup.h"
+#include "stereo_shadow.h"
 #include "water_spec_aa.h"
 #include "xr_context.h"
 
@@ -385,6 +386,15 @@ struct Snap
     D3D11_RASTERIZER_DESC      rs = {};
     bool                       haveRs = false;
     D3D11_PRIMITIVE_TOPOLOGY   topo = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    /* TEST 1250: vertex/index buffers, for the grouped-draw hazard audit
+       (tools/stereo_replay.py --group) - they can be Map'd between a draw and
+       its deferred second-eye replay. */
+    ID3D11Buffer*              vb[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT] = {};
+    UINT                       vbStride[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT] = {};
+    UINT                       vbOff[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT] = {};
+    ID3D11Buffer*              ib = nullptr;
+    DXGI_FORMAT                ibFmt = DXGI_FORMAT_UNKNOWN;
+    UINT                       ibOff = 0;
 };
 
 void get_cbs(ID3D11DeviceContext* c, int st, Snap& s)
@@ -499,6 +509,8 @@ void snapshot_gfx(ID3D11DeviceContext* c, Snap& s)
     }
 
     c->IAGetPrimitiveTopology(&s.topo);
+    c->IAGetVertexBuffers(0, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT, s.vb, s.vbStride, s.vbOff);
+    c->IAGetIndexBuffer(&s.ib, &s.ibFmt, &s.ibOff);
 }
 
 void snapshot_cs(ID3D11DeviceContext* c, Snap& s)
@@ -520,6 +532,8 @@ void release_snap(Snap& s)
     for (auto& v : s.rtv) if (v) v->Release();
     if (s.dsv) s.dsv->Release();
     for (auto& v : s.uav) if (v) v->Release();
+    for (auto& b : s.vb) if (b) b->Release();
+    if (s.ib) s.ib->Release();
     for (int st = 0; st < kStages; ++st)
     {
         if (s.sh[st]) s.sh[st]->Release();
@@ -577,6 +591,20 @@ void format_snap(std::string& out, const Snap& s)
                     static_cast<int>(s.rs.CullMode), static_cast<int>(s.rs.FillMode),
                     s.rs.ScissorEnable, s.rs.DepthClipEnable, s.rs.DepthBias);
         appendf(out, " | TOPO %d", static_cast<int>(s.topo));
+
+        bool ia = false;
+        for (int i = 0; i < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; ++i)
+        {
+            if (s.vb[i] == nullptr)
+                continue;
+            if (!ia) { out += " | IA"; ia = true; }
+            appendf(out, " vb%d=R%d:s%u:o%u", i, res_id(s.vb[i]), s.vbStride[i], s.vbOff[i]);
+        }
+        if (s.ib != nullptr)
+        {
+            if (!ia) { out += " | IA"; ia = true; }
+            appendf(out, " ib=R%d:f%d:o%u", res_id(s.ib), static_cast<int>(s.ibFmt), s.ibOff);
+        }
     }
 
     for (int st = 0; st < kStages; ++st)
@@ -815,6 +843,7 @@ void STDMETHODCALLTYPE d_set_pred(ID3D11DeviceContext* c, ID3D11Predicate* p, BO
 template <int V>
 void STDMETHODCALLTYPE d_draw_auto(ID3D11DeviceContext* c)
 {
+    stereo_flip_flush(c);           /* TEST 1330: a draw stereo_begin never sees */
     if (capturing()) record_pipeline(c, false, "DrawAuto", "");
     tramp_of<void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*)>(kDrawAuto, V)(c);
 }
@@ -831,16 +860,26 @@ using PFN_Indirect = void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Buffe
    the campaign map's ground is drawn with DrawIndexedInstancedIndirect, and eye
    1 had none. Examining them also keeps the twins of what they write in step. */
 void indirect_op(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT off, PFN_Indirect fn,
-                 bool compute)
+                 bool compute, uint8_t kind = SDK_NONE)
 {
     StereoOp sop;
+    sop.drawKind = kind;            /* TEST 1252: what a grouped replay calls */
+    sop.drawFn = reinterpret_cast<void*>(fn);
+    sop.drawArgs[0] = off;
+    sop.drawArgBuf = b;
     const bool sdup = stereo_begin(c, sop, compute);
     if (!sop.skip)
         fn(c, b, off);
     if (sdup)
     {
-        stereo_bind(c, sop);
-        fn(c, stereo_eye1_args(b), off);
+        if (!sop.deferred)
+        {
+            for (int sv = 1; sv <= stereo_views(); ++sv)   /* TEST 1262: once per extra view */
+            {
+                if (stereo_bind(c, sop, sv))
+                    fn(c, stereo_eye1_args(b), off);
+            }
+        }
         stereo_end(c, sop);
     }
 }
@@ -854,7 +893,8 @@ void STDMETHODCALLTYPE d_draw_idx_inst_indirect(ID3D11DeviceContext* c, ID3D11Bu
         indirect_args(b, off, a, sizeof(a));
         record_pipeline(c, false, "DrawIndexedInstancedIndirect", a);
     }
-    indirect_op(c, b, off, tramp_of<PFN_Indirect>(kDrawIdxInstIndirect, V), false);
+    indirect_op(c, b, off, tramp_of<PFN_Indirect>(kDrawIdxInstIndirect, V), false,
+                SDK_DRAW_INDEXED_INSTANCED_INDIRECT);
 }
 
 template <int V>
@@ -866,7 +906,8 @@ void STDMETHODCALLTYPE d_draw_inst_indirect(ID3D11DeviceContext* c, ID3D11Buffer
         indirect_args(b, off, a, sizeof(a));
         record_pipeline(c, false, "DrawInstancedIndirect", a);
     }
-    indirect_op(c, b, off, tramp_of<PFN_Indirect>(kDrawInstIndirect, V), false);
+    indirect_op(c, b, off, tramp_of<PFN_Indirect>(kDrawInstIndirect, V), false,
+                SDK_DRAW_INSTANCED_INDIRECT);
 }
 
 template <int V>
@@ -1004,8 +1045,10 @@ void STDMETHODCALLTYPE d_exec_cl(ID3D11DeviceContext* c, ID3D11CommandList* cl, 
         record_plain("ExecuteCommandList", [&](std::string& s) {
             appendf(s, " CL%p restore=%d", static_cast<void*>(cl), restore);
         });
+    shadow_note_wipe(c);            /* TEST 1330: a command list replaces the state */
     tramp_of<void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11CommandList*, BOOL)>(
         kExecCl, V)(c, cl, restore);
+    shadow_note_wipe(c);
 }
 
 template <int V>
@@ -1289,9 +1332,29 @@ HRESULT STDMETHODCALLTYPE d_create_gs_so(ID3D11Device* d, const void* code, SIZE
     return hr;
 }
 
+/* TEST 1292: the vtable the creation hooks are in, so a different one (the
+   early hook went through a throwaway device of another class) can be undone. */
+void** g_shaderVt = nullptr;
+
+void unhook_shader_creation()
+{
+    if (g_shaderVt == nullptr)
+        return;
+    for (int k = 0; k < 6; ++k)
+        if (g_origCreate[k] != nullptr)
+            vtable_write(&g_shaderVt[kCreateSlots[k]], reinterpret_cast<void*>(g_origCreate[k]));
+    if (g_origCreateGsSo != nullptr)
+        vtable_write(&g_shaderVt[14], reinterpret_cast<void*>(g_origCreateGsSo));
+    g_shaderVt = nullptr;
+}
+
 void hook_shader_creation(ID3D11Device* device)
 {
     void** vt = *reinterpret_cast<void***>(device);
+    if (vt == g_shaderVt)
+        return;   /* TEST 1292: already in, since bvr_init */
+    unhook_shader_creation();
+    g_shaderVt = vt;
     void* const detours[6] = {
         reinterpret_cast<void*>(&d_create_shader<0>), reinterpret_cast<void*>(&d_create_shader<1>),
         reinterpret_cast<void*>(&d_create_shader<2>), reinterpret_cast<void*>(&d_create_shader<3>),
@@ -1507,6 +1570,29 @@ void frame_map_request_capture(const char* why)
     g_captureRequest.store(why != nullptr ? why : "requested", std::memory_order_release);
 }
 
+/* TEST 1292: the shader-creation hooks used to go in at the first frame, and
+   by then the engine had sometimes made most of its shaders (896 of ~5,250 seen
+   on 2026-11-13) - every shader-keyed fix (sun shafts, AO, water) silently off.
+   A throwaway device at bvr_init has the same vtable, so the hooks go in before
+   the engine starts on them. */
+void frame_map_hook_shaders_early()
+{
+    if (!fm_cfg().enabled && !config_bool("stereo_dup", true))
+        return;
+    ID3D11Device* dev = nullptr;
+    D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &level, 1,
+                                 D3D11_SDK_VERSION, &dev, nullptr, nullptr)) || dev == nullptr)
+    {
+        BVR_WARN("Frame map (TEST 1292): no throwaway device - shader hooks wait for the first frame.");
+        return;
+    }
+    hook_shader_creation(dev);
+    dev->Release();   /* the vtable is per class; the hooks outlive it */
+}
+
+void frame_map_unhook_shaders() { unhook_shader_creation(); }
+
 void frame_map_install(ID3D11Device* device, ID3D11DeviceContext* context)
 {
     /* The taps below are what stereo duplication rides on as well, so they go
@@ -1662,8 +1748,18 @@ void frame_map_map(ID3D11Resource* r, UINT sub, D3D11_MAP type)
 {
     if (!g_capturing.load(std::memory_order_relaxed))
         return;
-    if (is_constant_buffer(r, nullptr))
-        return;   /* its contents arrive through frame_map_cb_upload */
+    uint32_t cbBytes = 0;
+    if (is_constant_buffer(r, &cbBytes))
+    {
+        /* TEST 1250: every constant-buffer Map, contents or not. The grouped-draw
+           audit needs the writes the vp hooks take no bytes from (under 64 bytes,
+           over vp_max_cb_bytes, not WRITE_DISCARD); a tracked one is followed by
+           its CB-UPLOAD. */
+        record_plain("CB-MAP", [&](std::string& s) {
+            appendf(s, " R%d bytes=%u type=%d", res_id(r), cbBytes, static_cast<int>(type));
+        });
+        return;
+    }
 
     record_plain("MAP", [&](std::string& s) {
         appendf(s, " R%d sub=%u type=%d", res_id(r), sub, static_cast<int>(type));

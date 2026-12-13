@@ -1,0 +1,74 @@
+<Prefab>
+  <!-- BannerlordVR: the holster map (VrHolsterMapVM). The player in the middle, each
+       weapon's box at the shoulder or hip it hangs on, a second on the same spot under
+       the first. Read like a mirror: the player's left is on the left.
+       Built from the game's own pieces: the pause menu tip's frame and title
+       (GameTip.Title.Text) and the game's popup canvas, the inventory's weapon slot, and the
+       character tableau. As a movie it sits right of the pause menu, mirroring the
+       tips on the left; the VR Settings window places it with attributes on its tag. -->
+  <Window>
+    <Widget Id="HolsterMap" WidthSizePolicy="Fixed" HeightSizePolicy="CoverChildren" SuggestedWidth="500" HorizontalAlignment="Right" VerticalAlignment="Center" MarginRight="120" MarginBottom="120" IsVisible="@IsVisible" DoNotAcceptEvents="true">
+      <Children>
+        <ListPanel WidthSizePolicy="StretchToParent" HeightSizePolicy="CoverChildren" StackLayout.LayoutMethod="VerticalTopToBottom" DoNotAcceptEvents="true">
+          <Children>
+            <TextWidget WidthSizePolicy="CoverChildren" HeightSizePolicy="CoverChildren" HorizontalAlignment="Center" MarginBottom="15" Brush="GameTip.Title.Text" Text="@TitleText" DoNotAcceptEvents="true" />
+
+            <!-- The tutorial pages' look (BvrTutorial.xml): the game's popup canvas at 0.9 alpha, its
+                 gradient and gold frame; the background copies the content's height. -->
+            <DimensionSyncWidget WidthSizePolicy="StretchToParent" HeightSizePolicy="Fixed" DimensionToSync="Vertical" WidgetToCopyHeightFrom="HolsterContent" DoNotAcceptEvents="true">
+              <Children>
+                <Widget WidthSizePolicy="StretchToParent" HeightSizePolicy="StretchToParent" Sprite="StdAssets\Popup\canvas" AlphaFactor="0.9" DoNotAcceptEvents="true" />
+                <Widget WidthSizePolicy="StretchToParent" HeightSizePolicy="StretchToParent" Sprite="StdAssets\Popup\canvas_gradient" AlphaFactor="0.9" DoNotAcceptEvents="true" />
+                <ListPanel Id="HolsterContent" WidthSizePolicy="StretchToParent" HeightSizePolicy="CoverChildren" StackLayout.LayoutMethod="VerticalTopToBottom" DoNotAcceptEvents="true">
+                  <Children>
+
+                    <Widget WidthSizePolicy="StretchToParent" HeightSizePolicy="Fixed" SuggestedHeight="500" DoNotAcceptEvents="true">
+                      <Children>
+
+                        <CharacterTableauWidget DataSource="{Character}" WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="300" SuggestedHeight="470" HorizontalAlignment="Center" VerticalAlignment="Bottom" MarginBottom="10" BannerCodeText="@BannerCodeText" BodyProperties="@BodyProperties" CharStringId="@CharStringId" EquipmentCode="@EquipmentCode" IsFemale="@IsFemale" MountCreationKey="@MountCreationKey" StanceIndex="@StanceIndex" ArmorColor1="@ArmorColor1" ArmorColor2="@ArmorColor2" Race="@Race" IsEnabled="false" DoNotAcceptEvents="true" />
+
+                        <TextWidget WidthSizePolicy="Fixed" HeightSizePolicy="CoverChildren" SuggestedWidth="130" HorizontalAlignment="Left" MarginLeft="20" MarginTop="40" Brush="GameTip.Text" Brush.FontSize="22" Brush.TextHorizontalAlignment="Center" Text="@LeftText" DoNotAcceptEvents="true" />
+                        <TextWidget WidthSizePolicy="Fixed" HeightSizePolicy="CoverChildren" SuggestedWidth="130" HorizontalAlignment="Right" MarginRight="20" MarginTop="40" Brush="GameTip.Text" Brush.FontSize="22" Brush.TextHorizontalAlignment="Center" Text="@RightText" DoNotAcceptEvents="true" />
+
+                        <!-- Lines from the boxes to the body: shoulders at the first box's middle, hips likewise. -->
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="62" SuggestedHeight="2" HorizontalAlignment="Left" MarginLeft="150" MarginTop="131" Sprite="BlankWhiteSquare_9" Color="#F4E1C4FF" AlphaFactor="0.6" DoNotAcceptEvents="true" />
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="6" SuggestedHeight="6" HorizontalAlignment="Left" MarginLeft="210" MarginTop="129" Sprite="BlankWhiteSquare_9" Color="#F4E1C4FF" DoNotAcceptEvents="true" />
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="62" SuggestedHeight="2" HorizontalAlignment="Right" MarginRight="150" MarginTop="131" Sprite="BlankWhiteSquare_9" Color="#F4E1C4FF" AlphaFactor="0.6" DoNotAcceptEvents="true" />
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="6" SuggestedHeight="6" HorizontalAlignment="Right" MarginRight="210" MarginTop="129" Sprite="BlankWhiteSquare_9" Color="#F4E1C4FF" DoNotAcceptEvents="true" />
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="70" SuggestedHeight="2" HorizontalAlignment="Left" MarginLeft="150" MarginTop="301" Sprite="BlankWhiteSquare_9" Color="#F4E1C4FF" AlphaFactor="0.6" DoNotAcceptEvents="true" />
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="6" SuggestedHeight="6" HorizontalAlignment="Left" MarginLeft="218" MarginTop="299" Sprite="BlankWhiteSquare_9" Color="#F4E1C4FF" DoNotAcceptEvents="true" />
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="70" SuggestedHeight="2" HorizontalAlignment="Right" MarginRight="150" MarginTop="301" Sprite="BlankWhiteSquare_9" Color="#F4E1C4FF" AlphaFactor="0.6" DoNotAcceptEvents="true" />
+                        <Widget WidthSizePolicy="Fixed" HeightSizePolicy="Fixed" SuggestedWidth="6" SuggestedHeight="6" HorizontalAlignment="Right" MarginRight="218" MarginTop="299" Sprite="BlankWhiteSquare_9" Color="#F4E1C4FF" DoNotAcceptEvents="true" />
+
+                        <!-- The four spots. An empty one shows the inventory's empty weapon slot. -->
+                        <BvrHolsterSpot HorizontalAlignment="Left" MarginLeft="20" MarginTop="98" Parameter.Items="{LeftShoulder}" Parameter.Empty="@LeftShoulderEmpty" />
+                        <BvrHolsterSpot HorizontalAlignment="Right" MarginRight="20" MarginTop="98" Parameter.Items="{RightShoulder}" Parameter.Empty="@RightShoulderEmpty" />
+                        <BvrHolsterSpot HorizontalAlignment="Left" MarginLeft="20" MarginTop="268" Parameter.Items="{LeftHip}" Parameter.Empty="@LeftHipEmpty" />
+                        <BvrHolsterSpot HorizontalAlignment="Right" MarginRight="20" MarginTop="268" Parameter.Items="{RightHip}" Parameter.Empty="@RightHipEmpty" />
+
+                      </Children>
+                    </Widget>
+
+                    <!-- Weapons that have not hung anywhere yet (drawn since spawn). -->
+                    <ListPanel WidthSizePolicy="StretchToParent" HeightSizePolicy="CoverChildren" StackLayout.LayoutMethod="VerticalTopToBottom" IsVisible="@HasLoose" MarginBottom="20" DoNotAcceptEvents="true">
+                      <Children>
+                        <TextWidget WidthSizePolicy="CoverChildren" HeightSizePolicy="CoverChildren" HorizontalAlignment="Center" MarginBottom="8" Brush="GameTip.Text" Brush.FontSize="22" Text="@LooseText" DoNotAcceptEvents="true" />
+                        <ListPanel DataSource="{Loose}" WidthSizePolicy="CoverChildren" HeightSizePolicy="CoverChildren" HorizontalAlignment="Center" StackLayout.LayoutMethod="HorizontalLeftToRight" DoNotAcceptEvents="true">
+                          <ItemTemplate>
+                            <BvrHolsterSlot SuggestedWidth="110" SuggestedHeight="55" MarginLeft="3" MarginRight="3" />
+                          </ItemTemplate>
+                        </ListPanel>
+                      </Children>
+                    </ListPanel>
+
+                  </Children>
+                </ListPanel>
+                <Widget WidthSizePolicy="StretchToParent" HeightSizePolicy="StretchToParent" Sprite="frame_9" ExtendLeft="18" ExtendTop="18" ExtendRight="18" ExtendBottom="18" DoNotAcceptEvents="true" />
+              </Children>
+            </DimensionSyncWidget>
+          </Children>
+        </ListPanel>
+      </Children>
+    </Widget>
+  </Window>
+</Prefab>

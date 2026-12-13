@@ -99,7 +99,7 @@ namespace BannerlordVR.VR
         /// <summary>A whole skeleton's entitial frames, and writing them back as
         /// locals through the SNAPSHOT's own parents, not this frame's - so a bone
         /// whose parent has since been animated still lands where it was.</summary>
-        private sealed class Pose
+        internal sealed class Pose
         {
             private MatrixFrame[] _frames;
             private sbyte[] _parent;
@@ -113,12 +113,15 @@ namespace BannerlordVR.VR
                 if (count <= 0 || count > 127)
                     return false;
 
-                _frames = new MatrixFrame[count];
-                _parent = new sbyte[count];
+                if (_frames == null || _frames.Length != count)
+                {
+                    _frames = new MatrixFrame[count];
+                    _parent = new sbyte[count];
+                }
                 _count = count;
                 for (sbyte i = 0; i < count; i++)
                 {
-                    _frames[i] = skeleton.GetBoneEntitialFrameWithIndex(i);
+                    _frames[i] = skeleton.SafeGetBoneEntitialFrameWithIndex(i);
                     _parent[i] = skeleton.GetParentBoneIndex(i);
                 }
                 return true;

@@ -350,6 +350,94 @@ struct OneEuroDir
     }
 };
 
+/* ---------------------------------------------------------------------------
+ * Monitor View (TEST 1300): the camera the game window shows.
+ *
+ * The eye image is described by its tangents (left, right, up, down - the
+ * OpenXR fov as tan of each angle). The window camera is centred on the eye's
+ * axis, `aspect` wide (16/9, 1), as large as fits inside the eye's symmetric
+ * extent, then narrowed by `zoom` (>= 1). `rect` is where that picture lands
+ * in a dstW x dstH window, fitted and centred (x, y, w, h in pixels).
+ * ------------------------------------------------------------------------- */
+inline void monitor_frame(const float eyeTan[4], float dstW, float dstH, float aspect, float zoom,
+                          float tan[4], float rect[4])
+{
+    aspect = aspect > 0.1f ? aspect : 1.0f;
+    zoom = std::max(1.0f, zoom);
+    const float ew = std::max(0.05f, std::min(-eyeTan[0], eyeTan[1]));
+    const float eh = std::max(0.05f, std::min(eyeTan[2], -eyeTan[3]));
+    float hw = ew;
+    float hh = ew / aspect;
+    if (hh > eh)
+    {
+        hh = eh;
+        hw = eh * aspect;
+    }
+    hw /= zoom;
+    hh /= zoom;
+    tan[0] = -hw; tan[1] = hw; tan[2] = hh; tan[3] = -hh;
+
+    float w = dstW;
+    float h = dstW / aspect;
+    if (h > dstH)
+    {
+        h = dstH;
+        w = dstH * aspect;
+    }
+    rect[0] = 0.5f * (dstW - w);
+    rect[1] = 0.5f * (dstH - h);
+    rect[2] = w;
+    rect[3] = h;
+}
+
+inline float qdot(const XrQuaternionf& a, const XrQuaternionf& b)
+{
+    return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+}
+
+/* The angle between two orientations, degrees. */
+inline float q_angle_deg(const XrQuaternionf& a, const XrQuaternionf& b)
+{
+    const float d = std::min(1.0f, std::fabs(qdot(a, b)));
+    return 2.0f * std::acos(d) * 57.2957795f;
+}
+
+inline XrQuaternionf slerp(XrQuaternionf a, const XrQuaternionf& b, float t)
+{
+    float d = qdot(a, b);
+    if (d < 0.0f)
+    {
+        a = { -a.x, -a.y, -a.z, -a.w };
+        d = -d;
+    }
+    float wa = 1.0f - t, wb = t;
+    if (d < 0.9995f)
+    {
+        const float th = std::acos(d);
+        const float s = std::sin(th);
+        wa = std::sin((1.0f - t) * th) / s;
+        wb = std::sin(t * th) / s;
+    }
+    XrQuaternionf q{ a.x * wa + b.x * wb, a.y * wa + b.y * wb, a.z * wa + b.z * wb, a.w * wa + b.w * wb };
+    const float n = std::sqrt(qdot(q, q));
+    return n > 0.0f ? XrQuaternionf{ q.x / n, q.y / n, q.z / n, q.w / n } : b;
+}
+
+/* One step of the window camera following the head: exponential, time
+   constant `tau` seconds (0 = locked to the head), never more than `maxDeg`
+   behind - so small shakes are filtered and a real turn still arrives. */
+inline XrQuaternionf monitor_follow(const XrQuaternionf& from, const XrQuaternionf& to, float dt,
+                                    float tau, float maxDeg)
+{
+    if (tau <= 0.0f || dt <= 0.0f)
+        return to;
+    XrQuaternionf q = slerp(from, to, 1.0f - std::exp(-dt / tau));
+    const float lag = q_angle_deg(q, to);
+    if (maxDeg > 0.0f && lag > maxDeg)
+        q = slerp(to, q, maxDeg / lag);
+    return q;
+}
+
 } // namespace uiq
 } // namespace bvr
 

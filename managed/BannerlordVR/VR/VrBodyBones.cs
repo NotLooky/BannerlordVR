@@ -122,9 +122,9 @@ namespace BannerlordVR.VR
 
             MatrixFrame frame = visuals.GetFrame();
             body.rotation = BodyAxes(frame.rotation,
-                                     skeleton.GetBoneEntitialFrameWithIndex(spine.Spine2).rotation,
-                                     skeleton.GetBoneEntitialRestFrame(spine.Spine2, false).rotation);
-            body.origin = frame.TransformToParent(skeleton.GetBoneEntitialFrameWithIndex(spine.Head).origin);
+                                     skeleton.SafeGetBoneEntitialFrameWithIndex(spine.Spine2).rotation,
+                                     skeleton.SafeGetBoneEntitialRestFrame(spine.Spine2, false).rotation);
+            body.origin = frame.TransformToParent(skeleton.SafeGetBoneEntitialFrameWithIndex(spine.Head).origin);
             return true;
         }
 
@@ -235,9 +235,9 @@ namespace BannerlordVR.VR
                 return c;
             }
 
-            MatrixFrame liveSpine = skeleton.GetBoneEntitialFrameWithIndex(c.Spine);
-            MatrixFrame liveSpine1 = skeleton.GetBoneEntitialFrameWithIndex(c.Spine1);
-            MatrixFrame liveSpine2 = skeleton.GetBoneEntitialFrameWithIndex(c.Spine2);
+            MatrixFrame liveSpine = skeleton.SafeGetBoneEntitialFrameWithIndex(c.Spine);
+            MatrixFrame liveSpine1 = skeleton.SafeGetBoneEntitialFrameWithIndex(c.Spine1);
+            MatrixFrame liveSpine2 = skeleton.SafeGetBoneEntitialFrameWithIndex(c.Spine2);
 
             c.LowerLen = (liveSpine1.origin - liveSpine.origin).Length;
             c.UpperLen = (liveSpine2.origin - liveSpine1.origin).Length;
@@ -249,9 +249,9 @@ namespace BannerlordVR.VR
             // frame would skew the axis by however far the animation has moved the
             // bone. Orthonormalised first: bone frames carry scale and a scaled
             // basis would skew the direction rather than just lengthen it.
-            MatrixFrame restSpine = skeleton.GetBoneEntitialRestFrame(c.Spine, false);
-            MatrixFrame restSpine1 = skeleton.GetBoneEntitialRestFrame(c.Spine1, false);
-            MatrixFrame restSpine2 = skeleton.GetBoneEntitialRestFrame(c.Spine2, false);
+            MatrixFrame restSpine = skeleton.SafeGetBoneEntitialRestFrame(c.Spine, false);
+            MatrixFrame restSpine1 = skeleton.SafeGetBoneEntitialRestFrame(c.Spine1, false);
+            MatrixFrame restSpine2 = skeleton.SafeGetBoneEntitialRestFrame(c.Spine2, false);
 
             if (c.LowerLen > 1e-5f && c.UpperLen > 1e-5f)
             {
@@ -299,18 +299,18 @@ namespace BannerlordVR.VR
                 || skeleton.GetParentBoneIndex(c.Foot) != c.Calf)
                 return c;
 
-            MatrixFrame liveThigh = skeleton.GetBoneEntitialFrameWithIndex(c.Thigh);
-            MatrixFrame liveCalf = skeleton.GetBoneEntitialFrameWithIndex(c.Calf);
-            MatrixFrame liveFoot = skeleton.GetBoneEntitialFrameWithIndex(c.Foot);
+            MatrixFrame liveThigh = skeleton.SafeGetBoneEntitialFrameWithIndex(c.Thigh);
+            MatrixFrame liveCalf = skeleton.SafeGetBoneEntitialFrameWithIndex(c.Calf);
+            MatrixFrame liveFoot = skeleton.SafeGetBoneEntitialFrameWithIndex(c.Foot);
 
             c.ThighLen = (liveCalf.origin - liveThigh.origin).Length;
             c.CalfLen = (liveFoot.origin - liveCalf.origin).Length;
 
             // Rest pose for both the direction and the frame, for the reason the
             // spine's axes give.
-            MatrixFrame restThigh = skeleton.GetBoneEntitialRestFrame(c.Thigh, false);
-            MatrixFrame restCalf = skeleton.GetBoneEntitialRestFrame(c.Calf, false);
-            MatrixFrame restFoot = skeleton.GetBoneEntitialRestFrame(c.Foot, false);
+            MatrixFrame restThigh = skeleton.SafeGetBoneEntitialRestFrame(c.Thigh, false);
+            MatrixFrame restCalf = skeleton.SafeGetBoneEntitialRestFrame(c.Calf, false);
+            MatrixFrame restFoot = skeleton.SafeGetBoneEntitialRestFrame(c.Foot, false);
 
             if (c.ThighLen > 1e-5f && c.CalfLen > 1e-5f)
             {
@@ -408,7 +408,7 @@ namespace BannerlordVR.VR
             sb.Append(role).Append("=[").Append(bone).Append("] ");
 
             if (bone >= 0 && bone < skeleton.GetBoneCount())
-                sb.Append(skeleton.GetBoneName(bone) ?? "?");
+                sb.Append(skeleton.SafeGetBoneName(bone) ?? "?");
             else
                 sb.Append("MISSING");
 

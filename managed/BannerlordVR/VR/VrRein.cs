@@ -163,6 +163,11 @@ namespace BannerlordVR.VR
 
         /// <summary>TEST 470: a free hand's grip on the rope. Called by VrGrab on a
         /// press edge while mounted.</summary>
+        /// <summary>TEST 1035: whether a grip at `at` would take the reins - the
+        /// two-hand grip leaves such a press to them.</summary>
+        internal static bool InReach(Agent agent, Vec3 at) =>
+            On && !_broken && agent.HasMount && _heldBy == null && VrRope.Nearest(at, out _);
+
         internal static bool TryGrab(Agent agent, VrHand hand, BvrHandState state, Vec3 at)
         {
             if (!On || _broken || !agent.HasMount)

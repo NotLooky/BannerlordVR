@@ -60,8 +60,11 @@ namespace BannerlordVR.VR
         /// rule turned round. 1 reverses it for a model authored the other way.</summary>
         private static readonly bool ArrowFlip = VrConfig.Bool("bow_arrow_flip", false);
 
+        /// <summary>TEST 1611: how far from the string hand an arrow on the ground or in an object is taken.</summary>
+        private static readonly float LooseArrowM = VrConfig.Float("bow_loose_arrow_m", 0.25f);
+
         /// <summary>String hand to bow grip, stage metres, that nocks the arrow.</summary>
-        private static readonly float NockM = VrConfig.Float("bow_nock_m", 0.20f);
+        private static readonly float NockM = VrConfig.Float("bow_nock_m", 0.25f);
 
         /// <summary>Pull past the nock below which a release puts the arrow back.</summary>
         private static readonly float MinDrawM = VrConfig.Float("bow_min_draw_m", 0.10f);
@@ -90,6 +93,8 @@ namespace BannerlordVR.VR
         private static readonly float TipPastM = VrConfig.Float("bow_tip_past_m", 0.06f);
 
         private static float _arrowLength;
+        private static bool _loggedBlip;
+        internal static float ArrowLength => _arrowLength;
         private static bool _loggedRest;
         private static bool _pinned;
         private static Vec3 _pin;
@@ -127,6 +132,13 @@ namespace BannerlordVR.VR
         private static string _arrowMeshName;
         private static bool _arrowShown;
 
+        /// <summary>The crossbow tutorial's glowing bolt in the seat (PlaceGhost).</summary>
+        private static GameEntity _ghost;
+        private static Mission _ghostMission;
+        private static MetaMesh _ghostMeta;
+        private static string _ghostMesh;
+        private static bool _ghostShown;
+
         /// <summary>The arrow in its own mesh space: the nock end, and a basis
         /// whose f runs nock to tip. Measured once per mesh.</summary>
         private static MatrixFrame _arrowLocal = MatrixFrame.Identity;
@@ -158,7 +170,10 @@ namespace BannerlordVR.VR
                 Mission mission = Mission.Current;
                 Agent agent = mission?.MainAgent;
 
-                if (!Owns(agent))
+                // TEST 1240: the VR panel open freezes an arrow already in hand (the
+                // crossbow's TEST 964 rule), so the Calibration tool can align it.
+                bool panel = _state != State.Empty && VrMenu.Open;
+                if (!Owns(agent, panel))
                 {
                     Reset("no bow in hand, or a menu, a conversation or no fighting agent");
                     return;
@@ -167,7 +182,8 @@ namespace BannerlordVR.VR
                 if (!VrCameraDriver.HasPose
                     || NativeMethods.bvr_get_input_state(out BvrInputState input) != (int)BvrStatus.Ok)
                 {
-                    Reset("no head pose or controller input this frame");
+                    if (_state == State.Empty)      // TEST 1240: a one-frame gap keeps the arrow
+                        Reset("no head pose or controller input this frame");
                     return;
                 }
 
@@ -187,7 +203,16 @@ namespace BannerlordVR.VR
 
                 if (bow.IsActive == 0 || str.IsActive == 0)
                 {
-                    Reset("a controller lost tracking");
+                    // TEST 1240: a tracking blip (a hand near the face or behind the
+                    // head) dropped a held arrow ~3 s after every grab. An arrow in
+                    // hand waits it out - nothing is nocked or shot meanwhile.
+                    if (_state == State.Empty)
+                        Reset("a controller lost tracking");
+                    else if (!_loggedBlip)
+                    {
+                        _loggedBlip = true;
+                        Log("TEST 1240: a controller lost tracking with an arrow in hand - kept, waiting for it.");
+                    }
                     return;
                 }
 
@@ -224,6 +249,24 @@ namespace BannerlordVR.VR
                             + F((bowWorld.origin + bowWorld.rotation.f.NormalizedCopy() * ArrowUpM - rest).Length) + " m from it.");
                     }
                 }
+                // TEST 1250: nocked, the string hand is held in one draw pose on the
+                // arrow line - it turns with the line (aim, cant), not with a twist of
+                // the controller. VrWeaponHands takes the same lock.
+                Mat3 line = Line(rest, strWorld.origin, bowWorld.rotation.f);
+                if (_state == State.Nocked && LockDrawHand)
+                {
+                    // TEST 1250c: ONE draw pose, not the turn the hand happened to
+                    // have at the nock (a flipped nock stayed flipped).
+                    _ctrlInLine = DrawGrip(strWorld, VrCameraDriver.StageToHand(str.AimOrientation, str.AimPosition));
+                    _ctrlLocked = true;
+                    _line = line;
+                    strWorld.rotation = Locked(strWorld, Rel(line, _ctrlInLine, true));
+                }
+                else
+                {
+                    _ctrlLocked = false;
+                }
+
                 Vec3 nockAt = strWorld.origin
                               + strWorld.rotation.s.NormalizedCopy() * NockGrip.x
                               + strWorld.rotation.f.NormalizedCopy() * NockGrip.y
@@ -265,9 +308,11 @@ namespace BannerlordVR.VR
 
                 HideLoadedArrow(agent, visuals, skeleton, bowSlot, quiver);
 
-                switch (_state)
+                switch (panel ? State.Empty : _state)   // panel: nothing grabbed, nocked or shot
                 {
                     case State.Empty:
+                        if (panel)
+                            break;
                         if (down)
                             TryGrab(agent, VrWeaponHands.HandPoint(stringCtl, str), ammo, quiver, stringCtl);
                         break;
@@ -282,6 +327,8 @@ namespace BannerlordVR.VR
                         {
                             _state = State.Nocked;
                             _tickedPull = 0f;
+                            _nockedAt = Stopwatch.GetTimestamp();     // TEST 1260: the blend in starts
+                            _blendSet = false;
                             VrCombatSound.Play(mission, ReloadSound, bowWorld.origin, agent.Index, -1);
                             Pulse(stringCtl, 0.5f, 20f);
                             Pulse(bowCtl, 0.3f, 15f);
@@ -291,6 +338,7 @@ namespace BannerlordVR.VR
 
                     case State.Nocked:
                         float pull = Math.Max(0f, draw - NockM);
+                        _pullNow = pull;
 
                         if (!pressed)
                         {
@@ -326,7 +374,7 @@ namespace BannerlordVR.VR
                 // TEST 269h: the bow is ours whenever a bow is out - our string,
                 // straight at rest; nocked, the bow turns with the arrow and the
                 // string runs to the nock, snapping back the frame it leaves.
-                VrDrawnBow.Show(mission.Scene, _state == State.Nocked, pivot, rest, nockAt);
+                VrDrawnBow.Show(mission.Scene, _state == State.Nocked, pivot, rest, nockAt, NockBlend());
             }
             catch (Exception ex)
             {
@@ -357,7 +405,7 @@ namespace BannerlordVR.VR
         /// <summary>A bow in hand, a player who can fight, nothing open, and the
         /// engine's shot bound. Mounted is fine: both hands ride the horse, so its
         /// motion cancels out of the draw and the direction.</summary>
-        private static bool Owns(Agent agent)
+        private static bool Owns(Agent agent, bool panel = false)
         {
             if (agent == null || !agent.IsActive() || !agent.CombatActionsEnabled)
                 return false;
@@ -367,7 +415,7 @@ namespace BannerlordVR.VR
             if (agent.IsUsingGameObject)
                 return false;
 
-            if (!VrSystem.IsActive || !VrMissionPhase.VrDrivesLook || VrMissionPhase.UiMenuOpen || VrMenu.Open)
+            if (!VrSystem.IsActive || !VrMissionPhase.VrDrivesLook || VrMissionPhase.UiMenuOpen || (VrMenu.Open && !panel))
                 return false;
 
             Mission mission = Mission.Current;
@@ -407,6 +455,7 @@ namespace BannerlordVR.VR
                 return false;
 
             _shoot.Invoke(mission, new object[] { agent, slot, at, velocity, rot, false, true, -1 });
+            VrTutorial.Note(VrTutorial.Step.Shot);
             return true;
         }
 
@@ -451,7 +500,19 @@ namespace BannerlordVR.VR
             // TEST 388: either shoulder, behind the ears (VrHolster.BackZone).
             if (!VrHolster.BackZone(local))
             {
-                Log("TEST 269 no grab: " + at + "; " + VrHolster.BackZoneText + ".");
+                // TEST 1611: an arrow stuck in you, a shield or the ground, under the
+                // string hand: pulled out into the quiver and held, ready to nock.
+                int handIndex = stringCtl == VrHand.Left ? 0 : 1;
+                if (Physics.StuckMissiles.TakeForBow(agent, hand, handIndex, out string note)
+                    || VrGrab.PickArrow(agent, stringCtl, hand, LooseArrowM, out note))
+                {
+                    _state = State.Held;
+                    Pulse(stringCtl, 0.5f, 15f);
+                    Log("TEST 1611 grab: " + note + " - held to nock.");
+                    return;
+                }
+                Log("TEST 269 no grab: " + at + "; " + VrHolster.BackZoneText
+                    + (note.Length > 0 ? "; TEST 1611: " + note : "") + ".");
                 return;
             }
 
@@ -566,15 +627,15 @@ namespace BannerlordVR.VR
                 if (!hand && !describe)
                     continue;
 
-                int count = skeleton.GetBoneComponentCount(b);
+                int count = skeleton.SafeGetBoneComponentCount(b);
                 for (int i = 0; i < count && i < 16; i++)
                 {
-                    GameEntityComponent component = skeleton.GetBoneComponentAtIndex(b, i);
+                    GameEntityComponent component = skeleton.SafeGetBoneComponentAtIndex(b, i);
                     MetaMesh meta = component as MetaMesh;
                     string name = meta?.GetName() ?? "(" + (component?.GetType().Name ?? "null") + ")";
 
                     if (describe)
-                        Log("TEST 269g bone [" + b + "] " + skeleton.GetBoneName(b) + " carries " + name + ".");
+                        Log("TEST 269g bone [" + b + "] " + skeleton.SafeGetBoneName(b) + " carries " + name + ".");
 
                     if (hand && meta != null && IsArrow(name, ammo))
                         onBones.Add(new KeyValuePair<sbyte, MetaMesh>(b, meta));
@@ -584,14 +645,14 @@ namespace BannerlordVR.VR
             foreach (KeyValuePair<sbyte, MetaMesh> found in onBones)
             {
                 entity.RemoveMultiMeshFromSkeletonBone(found.Value, found.Key);
-                TookOff(found.Value, "bone [" + found.Key + "] " + skeleton.GetBoneName(found.Key));
+                TookOff(found.Value, "bone [" + found.Key + "] " + skeleton.SafeGetBoneName(found.Key));
             }
 
-            WeakGameEntity bowEntity = agent.GetWeaponEntityFromEquipmentSlot(bowSlot);
+            WeakGameEntity bowEntity = agent.SafeGetWeaponEntityFromEquipmentSlot(bowSlot);
             int children = bowEntity.IsValid ? bowEntity.ChildCount : 0;
             for (int c = 0; c < children && c < 8; c++)
             {
-                WeakGameEntity child = bowEntity.GetChild(c);
+                WeakGameEntity child = bowEntity.SafeGetChild(c);
                 int metas = child.MultiMeshComponentCount;
                 var onChild = new List<MetaMesh>();
                 for (int m = 0; m < metas && m < 8; m++)
@@ -665,6 +726,88 @@ namespace BannerlordVR.VR
                 world.origin += _pin;
         }
 
+        /// <summary>TEST 1250: lock the string hand's turn while nocked (1 = on).</summary>
+        private static readonly bool LockDrawHand = VrConfig.Bool("bow_lock_draw_hand", true);
+        private static Mat3 _line = Mat3.Identity;
+        private static Mat3 _ctrlInLine = Mat3.Identity;
+        private static bool _ctrlLocked;
+
+        /// <summary>TEST 1250: from VrWeaponHands, before the grip calibration - the
+        /// nocked string controller in the one draw pose (DrawGrip) on the arrow
+        /// line. ponytail: last tick's line (VrBow ticks after the hands), like _pin.</summary>
+        internal static void LockController(VrHand controller, ref MatrixFrame world)
+        {
+            if (_ctrlLocked && _state == State.Nocked && StringController == controller)
+                world.rotation = Locked(world, Rel(_line, _ctrlInLine, true));
+        }
+
+        // TEST 1260: nocking eases in over bow_nock_blend_s - the hand into the draw
+        // pose, the arrow onto the string line, the bow's turn and the string -
+        // rather than snapping on the frame it nocks.
+        private static readonly float NockBlendS = VrConfig.Float("bow_nock_blend_s", 0.12f);
+        private static long _nockedAt;
+        private static bool _blendSet;
+        private static MatrixFrame _blendDelta;
+        private static MatrixFrame _shownFrame = MatrixFrame.Identity;
+
+        /// <summary>0 at the nock to 1 after bow_nock_blend_s, smoothstepped.</summary>
+        private static float NockBlend()
+        {
+            if (NockBlendS <= 0f)
+                return 1f;
+            float t = (float)(Stopwatch.GetTimestamp() - _nockedAt) / Stopwatch.Frequency / NockBlendS;
+            t = Math.Max(0f, Math.Min(1f, t));
+            return t * t * (3f - 2f * t);
+        }
+
+        /// <summary>The draw pose's turn, eased in from the hand's own while the
+        /// nock blends.</summary>
+        private static Mat3 Locked(MatrixFrame hand, Mat3 locked)
+        {
+            float w = NockBlend();
+            return w >= 1f ? locked
+                : Physics.PoseMath.Blend(hand, new MatrixFrame(locked, hand.origin), w).rotation;
+        }
+
+        /// <summary>TEST 1250c: the one draw pose - the controller (grip frame) in the
+        /// arrow line's frame, with its aim ray along the arrow and its pinky-to-thumb
+        /// axis (grip f) toward the bow's up: an upright hand, knuckles to the bow.
+        /// The same every nock; the tool's drawing-hand pose tunes the look.</summary>
+        internal static Mat3 DrawGrip(MatrixFrame grip, MatrixFrame aim)
+        {
+            Mat3 b = Mat3.Identity;     // the line's axes, in the grip's frame
+            b.f = grip.rotation.TransformToLocal(aim.rotation.f).NormalizedCopy();
+            b.u = new Vec3(0f, 1f, 0f);
+            b.Orthonormalize();
+            return Rel(b, Mat3.Identity, false);
+        }
+
+        /// <summary>The arrow line: f from the string hand to the rest, u the bow's up.</summary>
+        internal static Mat3 Line(Vec3 rest, Vec3 hand, Vec3 bowUp)
+        {
+            Mat3 m = Mat3.Identity;
+            m.f = (rest - hand).NormalizedCopy();
+            m.u = bowUp.NormalizedCopy();
+            m.Orthonormalize();
+            return m;
+        }
+
+        /// <summary><paramref name="m"/> in <paramref name="parent"/>'s frame, or back
+        /// out of it (<paramref name="toWorld"/>). Pure rotations.</summary>
+        internal static Mat3 Rel(Mat3 parent, Mat3 m, bool toWorld)
+        {
+            MatrixFrame p = MatrixFrame.Identity, c = MatrixFrame.Identity;
+            p.rotation = parent;
+            c.rotation = m;
+            return (toWorld ? p.TransformToParent(c) : p.TransformToLocal(c)).rotation;
+        }
+
+        private static float _pullNow;
+
+        /// <summary>The tutorial's "done": a nocked arrow pulled to a shot's worth
+        /// (bow_min_draw_m).</summary>
+        internal static bool Drawn => _state == State.Nocked && _pullNow >= MinDrawM;
+
         private static float Power(float pull)
         {
             return Math.Min(1f, Math.Max(0f, pull / (FullDrawM - NockM)));
@@ -703,6 +846,7 @@ namespace BannerlordVR.VR
             }
 
             ItemObject item = agent.Equipment[quiver].Item;
+            _ammoItem = item;
             string name = item == null ? null
                 : !string.IsNullOrEmpty(item.MultiMeshName) ? item.MultiMeshName : item.FlyingMeshName;
 
@@ -737,12 +881,49 @@ namespace BannerlordVR.VR
                 return;
             }
 
-            PlaceAt(nockAt, _state == State.Nocked ? (rest - nockAt).NormalizedCopy() : heldDir);
+            if (_state == State.Nocked)
+            {
+                // TEST 1260: from where the arrow was in the hand onto the string line,
+                // eased - kept relative to the line so the blend moves with the bow.
+                MatrixFrame target = ArrowFrame(nockAt, (rest - nockAt).NormalizedCopy(), _arrowLocal);
+                float w = NockBlend();
+                if (w < 1f && _arrowShown)
+                {
+                    if (!_blendSet)
+                    {
+                        _blendDelta = target.TransformToLocal(_shownFrame);
+                        _blendSet = true;
+                    }
+                    target = target.TransformToParent(Physics.PoseMath.Blend(_blendDelta, MatrixFrame.Identity, w));
+                }
+                Show(target);
+            }
+            else if (!VrAmmoPose.PlacedRecently)   // TEST 1240: the hand pass places it; this only without posed hands
+                PlaceAt(nockAt, heldDir);
+        }
+
+        private static ItemObject _ammoItem;
+        internal static ItemObject AmmoItem => _ammoItem;
+
+        /// <summary>TEST 1240: the string hand while it holds an arrow not yet nocked.</summary>
+        internal static VrHand? HeldArrowBy => _state == State.Held ? StringController : null;
+
+        /// <summary>TEST 1250b: the string hand while it draws a nocked arrow.</summary>
+        internal static VrHand? DrawingBy => _state == State.Nocked ? StringController : null;
+
+        /// <summary>TEST 1240: the held arrow (or bolt) at a nock frame from
+        /// VrAmmoPose.Place - from VrWeaponHands, on the drawn hand.</summary>
+        internal static void PlaceHeld(MatrixFrame nock)
+        {
+            if (_arrow == null || _arrowMeta == null)
+                return;
+
+            Show(nock.TransformToParent(_arrowLocal.TransformToLocal(MatrixFrame.Identity)));
         }
 
         /// <summary>TEST 373: the loaded arrow model (a bolt, for the crossbow)
         /// with its nock at <paramref name="nockAt"/>, along <paramref name="dir"/>.</summary>
-        internal static void PlaceAt(Vec3 nockAt, Vec3 dir)
+        internal static void PlaceAt(Vec3 nockAt, Vec3 dir, Vec3 side = default(Vec3))
         {
             if (_arrow == null || _arrowMeta == null)
             {
@@ -750,7 +931,98 @@ namespace BannerlordVR.VR
                 return;
             }
 
+            Show(SeatFrame(nockAt, dir, side));
+        }
+
+        private static MatrixFrame SeatFrame(Vec3 nockAt, Vec3 dir, Vec3 side)
+        {
             MatrixFrame frame = ArrowFrame(nockAt, dir, _arrowLocal);
+            // TEST 976: a seated bolt rolls with its crossbow - the mesh's own
+            // cross axis (local u) on the crossbow's (side), as the engine lays it.
+            if (side.LengthSquared > 1e-6f && Math.Abs(Vec3.DotProduct(side.NormalizedCopy(), dir)) < 0.95f)
+            {
+                MatrixFrame nock = MatrixFrame.Identity;
+                nock.origin = nockAt;
+                nock.rotation.f = dir;
+                nock.rotation.u = side;
+                nock.rotation.Orthonormalize();
+                frame = nock.TransformToParent(_arrowLocal.TransformToLocal(MatrixFrame.Identity));
+            }
+            return frame;
+        }
+
+        /// <summary>The crossbow tutorial's "put it here": a copy of the bolt,
+        /// outlined in the tutorial glow, where a seated bolt would sit.</summary>
+        internal static void PlaceGhost(Vec3 nockAt, Vec3 dir, Vec3 side)
+        {
+            if (_arrow == null || _arrowMeta == null || _arrowMission?.Scene == null)
+            {
+                HideGhost();
+                return;
+            }
+
+            if (_ghost == null || _ghostMission != _arrowMission)
+            {
+                _ghost = GameEntity.CreateEmptyDynamic(_arrowMission.Scene, false);
+                _ghost.SetVisibilityExcludeParents(false);
+                _ghostMission = _arrowMission;
+                _ghostMeta = null;
+                _ghostMesh = null;
+                _ghostShown = false;
+            }
+
+            if (_ghostMesh != _arrowMeshName)
+            {
+                if (_ghostMeta != null)
+                    _ghost.RemoveMultiMesh(_ghostMeta);
+                _ghostMesh = _arrowMeshName;
+                _ghostMeta = MetaMesh.GetCopy(_arrowMeshName, false, true);
+                if (_ghostMeta != null)
+                {
+                    // Solid (plain_white on the default material, tinted by the mesh
+                    // colour below), opaque: a see-through copy (SetAlpha) drew no
+                    // contour at all.
+                    Material solid = Material.GetDefaultMaterial().CreateCopy();
+                    solid.SetTexture(Material.MBTextureType.DiffuseMap, Texture.GetFromResource("plain_white"));
+                    _ghostMeta.SetMaterial(solid);
+                    _ghost.AddMultiMesh(_ghostMeta, true);
+                }
+            }
+
+            // The tutorial's orange, pulsing with the outlines.
+            uint glow = VrTutorial.GlowNow;
+            if (_ghostMeta != null)
+                for (int m = 0; m < _ghostMeta.MeshCount; m++)
+                {
+                    Mesh mesh = _ghostMeta.SafeGetMeshAtIndex(m);
+                    if (mesh != null)
+                        mesh.Color = glow;
+                }
+            _ghost.SetContourColor(glow, true);
+
+            MatrixFrame frame = SeatFrame(nockAt, dir, side);
+            _ghost.SetGlobalFrame(in frame, true);
+            if (!_ghostShown)
+            {
+                _ghostShown = true;
+                _ghost.SetVisibilityExcludeParents(true);
+            }
+        }
+
+        /// <summary>Only while shown and on the live scene, as HideArrow.</summary>
+        internal static void HideGhost()
+        {
+            if (_ghost == null || !_ghostShown)
+                return;
+
+            _ghostShown = false;
+            if (Mission.Current != null && Mission.Current == _ghostMission)
+                _ghost.SetVisibilityExcludeParents(false);
+        }
+
+        private static void Show(MatrixFrame frame)
+        {
+            _shownFrame = frame;
             _arrow.SetGlobalFrame(in frame, true);
             if (!_arrowShown)
             {
@@ -801,12 +1073,24 @@ namespace BannerlordVR.VR
             if (ArrowFlip)
                 tipAtMax = !tipAtMax;
 
+            // TEST 976: the shaft is the mesh's own axis (where the engine hangs a
+            // loaded bolt), not the box's middle - the fletching is the widest part,
+            // and an uneven vane put the box's middle (and the bolt) off the groove.
+            Vec3 across = (min + max) * 0.5f;
+            for (int c = 0; c < 3; c++)
+                if (c != axis && VrBlade.Comp(min, c) <= 0f && VrBlade.Comp(max, c) >= 0f)
+                    across = VrBlade.SetComp(across, c, 0f);
             MatrixFrame local = MatrixFrame.Identity;
-            local.origin = VrBlade.SetComp((min + max) * 0.5f, axis, tipAtMax ? lo : hi);
+            local.origin = VrBlade.SetComp(across, axis, tipAtMax ? lo : hi);
             local.rotation.f = VrBlade.Unit(axis) * (tipAtMax ? 1f : -1f);
             local.rotation.u = VrBlade.Unit((axis + 1) % 3);
             local.rotation.Orthonormalize();
 
+            Vec3 boxMid = (min + max) * 0.5f;
+            Log("TEST 976 arrow '" + name + "': shaft on the mesh axis, the box's middle was ("
+                + (boxMid.x * 1000f).ToString("F1", CultureInfo.InvariantCulture) + ", "
+                + (boxMid.y * 1000f).ToString("F1", CultureInfo.InvariantCulture) + ", "
+                + (boxMid.z * 1000f).ToString("F1", CultureInfo.InvariantCulture) + ") mm off it.");
             Log("TEST 269b arrow '" + name + "' measures (" + F(size.x) + ", " + F(size.y) + ", "
                 + F(size.z) + ") m: shaft along " + "XYZ"[axis] + ", " + F(hi - lo) + " m, tip at the "
                 + (tipAtMax ? "+" : "-") + " end (" + F(tipAtMax ? hi : lo) + "), nock at "
@@ -839,6 +1123,11 @@ namespace BannerlordVR.VR
             _arrowMeta = null;
             _arrowMeshName = null;
             _arrowShown = false;
+            _ghost = null;
+            _ghostMission = null;
+            _ghostMeta = null;
+            _ghostMesh = null;
+            _ghostShown = false;
             _state = State.Empty;
             _triggerDown = false;
             _heldAmmo.Clear();
@@ -859,6 +1148,7 @@ namespace BannerlordVR.VR
             _state = State.Empty;
             _triggerDown = false;
             _pinned = false;
+            _ctrlLocked = false;
             StringController = null;
 
             // TEST 373: the arrow model and the drawn bow are the crossbow's while

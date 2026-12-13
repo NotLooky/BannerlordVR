@@ -400,7 +400,7 @@ namespace BannerlordVR.VR
                 if (slot.Equipment == EquipmentIndex.None)
                     return;
 
-                WeakGameEntity weapon = agent.GetWeaponEntityFromEquipmentSlot(slot.Equipment);
+                WeakGameEntity weapon = agent.SafeGetWeaponEntityFromEquipmentSlot(slot.Equipment);
                 if (!weapon.IsValid)
                     return;
 
@@ -602,7 +602,7 @@ namespace BannerlordVR.VR
                 if (slot.Equipment == EquipmentIndex.None)
                     return;
 
-                WeakGameEntity weapon = agent.GetWeaponEntityFromEquipmentSlot(slot.Equipment);
+                WeakGameEntity weapon = agent.SafeGetWeaponEntityFromEquipmentSlot(slot.Equipment);
                 if (!weapon.IsValid)
                     return;
 
@@ -654,7 +654,7 @@ namespace BannerlordVR.VR
                 if (slot.Equipment == EquipmentIndex.None)
                     return;
 
-                WeakGameEntity weapon = agent.GetWeaponEntityFromEquipmentSlot(slot.Equipment);
+                WeakGameEntity weapon = agent.SafeGetWeaponEntityFromEquipmentSlot(slot.Equipment);
                 if (!weapon.IsValid)
                     return;
 

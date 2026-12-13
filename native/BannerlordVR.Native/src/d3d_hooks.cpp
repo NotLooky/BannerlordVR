@@ -4,7 +4,9 @@
 #include "bvr_config.h"
 #include "stereo_dup.h"
 #include "stereo_perf.h"
+#include "stereo_shadow.h"
 #include "xr_context.h"
+#include "ngx_hook.h"
 
 #include <MinHook.h>
 #include <intrin.h>
@@ -19,6 +21,17 @@ namespace {
 using PFN_Present = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
 
 PFN_Present    g_originalPresent = nullptr;
+
+/* TEST 1300: the swapchain vtable's own Present, when ours sits in its slot.
+   Called through that slot, we run BEFORE every inline Present hook - OBS game
+   capture, the Steam overlay, RTSS - so what they capture or draw over is the
+   finished monitor view, not the interface on black we compose it from. Those
+   hooks patch the function's first bytes, MinHook's included, so whoever
+   injected last ran first; the slot is ahead of all of them. While it runs, the
+   MinHook detour below only passes the call on. */
+PFN_Present    g_vtNextPresent = nullptr;
+thread_local bool t_inVtPresent = false;
+bool           g_vtTried = false;
 PresentTickFn  g_tick            = nullptr;
 
 ID3D11Device*        g_device  = nullptr;
@@ -34,9 +47,20 @@ std::atomic<bool>     g_hookInstalled{false};
    would deadlock the runtime. */
 thread_local bool t_inPresent = false;
 
+/* TEST 1510: inside the rest of the Present chain - the hooks after ours (Steam,
+   Discord, Cheeky's host), which draw their overlays into the window there. */
+thread_local bool t_inPresentChain = false;
+
 /* Which thread Present last ran on. Written every frame, read only by the crash
    logger - a plain atomic is exactly enough. */
 std::atomic<uint32_t> g_presentThread{ 0 };
+std::atomic<bool> g_protectAuto{ false };   /* TEST 1281: off by auto - the safety net is armed */
+std::atomic<bool> g_protectWant{ false };   /* TEST 1281: turn it on at the next Present */
+/* TEST 1282/1283: only SteamVR runs without the lock. VirtualDesktopXR TDR'd 8 s into a
+   battle with it off (2026-11-12 19:59) while the detector saw nothing - its context use
+   is in calls we do not watch - so every runtime not PROVEN safe keeps it.
+   -1 = not known yet, 1 = SteamVR, 0 = anything else. */
+std::atomic<int>  g_runtimeSteamVr{ -1 };
 
 /* Set by xr_context when a session starts or stops. Only while this is true is
    xrWaitFrame pacing us, and only then may the engine's own sync interval be
@@ -154,12 +178,46 @@ void capture_device(IDXGISwapChain* swapChain)
        SetMultithreadProtected makes D3D serialise access internally. It costs a
        lock per call, which is nothing next to a scene render, and it is the
        supported way for injected code to share a device it does not own. */
+    /* TEST 1276: THAT LOCK IS ~20% OF THE RENDER THREAD NOW.
+       The TEST 1273 profile: RtlEnter/LeaveCriticalSection ~20% of the render
+       thread - this protection, taken on every context call the engine and the
+       stereo path make (~100k a frame). The engine runs with it OFF; the reason
+       above was the old SceneView design. What still crosses threads: the game
+       thread's xrBeginFrame (VDXR runs a GPU timer on this context inside it -
+       xr_context takes ContextLock there, which only excludes other Enter()
+       holders once protection is off). d3d_multithread_protect = 0 leaves it as
+       the engine had it; the cross-thread detector (note_ctx_call) reports any
+       call on this context from a thread other than the render thread. */
+    /* TEST 1281/1283: AUTO (-1, the default) = OFF only on SteamVR - the runtime
+       measured with 0 cross-thread calls (TEST 1276/1281) - and only when that is
+       known before this point (it is never switched off later: a call in flight
+       on another thread could leave the lock held). pre_render_frame = 1 keeps it
+       (the game-thread xrBeginFrame). Anything seen off the render thread turns it
+       back on at the next Present (note_ctx_call). 1 = always on, 0 = always off. */
     if (SUCCEEDED(g_context->QueryInterface(__uuidof(ID3D11Multithread),
                                             reinterpret_cast<void**>(&g_multithread))) &&
         g_multithread != nullptr)
     {
-        const BOOL was = g_multithread->SetMultithreadProtected(TRUE);
-        BVR_INFO("D3D11 multithread protection enabled (was %s).", was ? "on" : "off");
+        const float want = config_float("d3d_multithread_protect", -1.0f);
+        const bool preRender = config_float("pre_render_frame", 0.0f) > 0.5f;
+        const int steam = g_runtimeSteamVr.load(std::memory_order_relaxed);
+        if (want > 0.5f || (want < 0.0f && (preRender || steam != 1)))
+        {
+            const BOOL was = g_multithread->SetMultithreadProtected(TRUE);
+            BVR_INFO("D3D11 multithread protection enabled (was %s)%s.", was ? "on" : "off",
+                     want > 0.5f ? " - d3d_multithread_protect = 1"
+                     : preRender ? " - auto: pre_render_frame = 1 calls xrBeginFrame off the render thread"
+                     : steam < 0 ? " - auto: the OpenXR runtime was not known yet (TEST 1283)"
+                                 : " - auto: off only on SteamVR; this runtime keeps it (TEST 1283)");
+        }
+        else
+        {
+            g_protectAuto.store(want < 0.0f, std::memory_order_relaxed);
+            BVR_INFO("D3D11 multithread protection left %s, as the engine set it (TEST 1281, %s).",
+                     g_multithread->GetMultithreadProtected() ? "ON" : "off",
+                     want < 0.0f ? "auto: back on if any other thread touches the context"
+                                 : "d3d_multithread_protect = 0, no safety net");
+        }
     }
     else
     {
@@ -262,15 +320,48 @@ void capture_device(IDXGISwapChain* swapChain)
 
 void depth_grave_collect();
 
-HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain* swapChain, UINT syncInterval, UINT flags)
+/* TEST 1340: A LOST GPU, NAMED. A hang (TDR) kills the game without an exception,
+   so the crash logger never sees it, and the log just stops - both grouping
+   crashes on 11-15 looked like that. The engine went on presenting for ~2 s after
+   the dev machine's hang, so Present is where the loss shows. Once per process;
+   it only logs. */
+void note_gpu_lost(HRESULT hr)
+{
+    static std::atomic<bool> said{ false };
+    if (said.exchange(true))
+        return;
+    const HRESULT why = g_device != nullptr ? g_device->GetDeviceRemovedReason() : hr;
+    const char* name = why == DXGI_ERROR_DEVICE_HUNG ? "the GPU hung and Windows reset it (TDR)"
+                     : why == DXGI_ERROR_DEVICE_RESET ? "reset - a command it could not run"
+                     : why == DXGI_ERROR_DEVICE_REMOVED ? "removed - a driver crash, reset or update"
+                     : why == DXGI_ERROR_DRIVER_INTERNAL_ERROR ? "an internal driver error"
+                     : "no reason given";
+    char at[2048] = {};
+    stereo_describe_for_crash(at, sizeof(at));
+    char who[64] = "seen by the watchdog (TEST 1390)";
+    if (hr != S_OK)
+        _snprintf_s(who, sizeof(who), _TRUNCATE, "Present returned 0x%08lX", static_cast<unsigned long>(hr));
+    BVR_ERR("GPU LOST (TEST 1340): %s; the device says 0x%08lX, %s. At that moment: %s.", who,
+            static_cast<unsigned long>(why), name, at);
+}
+
+HRESULT present_body(IDXGISwapChain* swapChain, UINT syncInterval, UINT flags, PFN_Present next)
 {
     if (!t_inPresent)
     {
+        stereo_group_flush_present();   /* TEST 1250: before any work of ours */
+        stereo_flip_flush(g_context);   /* TEST 1330: nothing of ours stays bound across a frame */
         t_inPresent = true;
         depth_grave_collect();
 
         g_presentThread.store(GetCurrentThreadId(), std::memory_order_relaxed);
         g_presentCount.fetch_add(1, std::memory_order_relaxed);
+        if (g_protectWant.exchange(false, std::memory_order_relaxed) && g_multithread != nullptr)
+        {
+            g_multithread->SetMultithreadProtected(TRUE);   /* TEST 1281 safety net */
+            BVR_WARN("D3D11 multithread protection turned ON (TEST 1281): another thread called the "
+                     "engine's context - the next 'Cross-thread context calls' line names the module.");
+        }
         capture_device(swapChain);
 
         /* Native stereo's frame-time breakdown (TEST 181). A load and a return in
@@ -285,6 +376,8 @@ HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain* swapChain, UINT syncInt
         }
 
         stereo_perf_tick_end(g_context);
+        stereo_trail_submitted();   /* TEST 1390 */
+        stereo_perf_vram_sample();  /* TEST 1501 */
 
         t_inPresent = false;
     }
@@ -328,12 +421,66 @@ HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain* swapChain, UINT syncInt
         }
     }
 
-    const HRESULT hr = g_originalPresent(swapChain, effective, flags);
+    /* TEST 1510: since TEST 1300 we are first in the swapchain's slot, so the
+       overlays draw in here, after our tick. Crash-test 11-19: the stereo path took
+       a Steam overlay draw for the engine's and faulted in GetPrivateData on its
+       texture. Their draws are not the engine's frame - ignored() passes them on. */
+    const bool chainWas = t_inPresentChain;
+    t_inPresentChain = true;
+    const HRESULT hr = next(swapChain, effective, flags);
+    t_inPresentChain = chainWas;
     /* Only the engine's own Present: one that lands back in here from inside our
        tick (the dummy swapchain, the runtime) is not the frame's. */
     if (!t_inPresent)
         stereo_perf_present_returned();
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG ||
+        hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR)
+        note_gpu_lost(hr);
     return hr;
+}
+
+HRESULT STDMETHODCALLTYPE hooked_present_vt(IDXGISwapChain* swapChain, UINT syncInterval, UINT flags)
+{
+    if (t_inVtPresent)
+        return g_vtNextPresent(swapChain, syncInterval, flags);
+    t_inVtPresent = true;
+    const HRESULT hr = present_body(swapChain, syncInterval, flags, g_vtNextPresent);
+    t_inVtPresent = false;
+    return hr;
+}
+
+/* Once, from the first Present of the game's own swapchain. present_vtable = 0
+   keeps the inline hook alone (capture tools may then see the interface on
+   black). */
+void claim_present_slot(IDXGISwapChain* swapChain)
+{
+    if (g_vtTried || swapChain == nullptr)
+        return;
+    g_vtTried = true;
+    if (!config_bool("present_vtable", true))
+    {
+        BVR_INFO("Present slot (TEST 1300): left alone by config (present_vtable = 0).");
+        return;
+    }
+    void** vtable = *reinterpret_cast<void***>(swapChain);
+    if (vtable_hook(vtable, 8, reinterpret_cast<void*>(&hooked_present_vt),
+                    reinterpret_cast<void**>(&g_vtNextPresent)) &&
+        g_vtNextPresent != nullptr && g_vtNextPresent != &hooked_present_vt)
+        BVR_INFO("Present slot (TEST 1300): the swapchain vtable now calls us first (was %p), so "
+                 "OBS game capture and overlays see the finished monitor view.",
+                 reinterpret_cast<void*>(g_vtNextPresent));
+    else
+        BVR_WARN("Present slot (TEST 1300): the vtable would not take the hook; capture tools "
+                 "hooked after us may see the interface on black.");
+}
+
+HRESULT STDMETHODCALLTYPE hooked_present(IDXGISwapChain* swapChain, UINT syncInterval, UINT flags)
+{
+    if (t_inVtPresent)
+        return g_originalPresent(swapChain, syncInterval, flags);
+    if (!t_inPresent)
+        claim_present_slot(swapChain);
+    return present_body(swapChain, syncInterval, flags, g_originalPresent);
 }
 
 // ---------------------------------------------------------------------------
@@ -1193,6 +1340,7 @@ void STDMETHODCALLTYPE hooked_om_set_render_targets(
        depth watch would count the twin depth buffers as rgl's, and the window
        clear has nothing to find in them. stereo_in_dup() is never true outside
        native stereo, so AFR and DR take exactly the path they always did. */
+    shadow_note_outputs(context);       /* TEST 1330 */
     if (stereo_in_dup())
     {
         g_originalOMSetRT(context, count, rtvs, dsv);
@@ -1216,6 +1364,7 @@ void STDMETHODCALLTYPE hooked_om_set_render_targets_uav(
     const UINT* counts)
 {
     /* See hooked_om_set_render_targets. */
+    shadow_note_outputs(context);       /* TEST 1330 */
     if (stereo_in_dup())
     {
         g_originalOMSetRTUAV(context, count, rtvs, dsv, uavStart, uavCount, uavs, counts);
@@ -1364,6 +1513,7 @@ bool install_present_hook(PresentTickFn tick)
         BVR_ERR("MH_Initialize failed.");
         return false;
     }
+    terrain_reset_install();   /* map ground re-seed after an eye size change */
 
     void** vtable = nullptr;
     IDXGISwapChain* probeChain = nullptr;
@@ -1599,6 +1749,12 @@ ID3D11Texture2D* hand_texture()
 
 void arm_backbuffer_clear(ID3D11Texture2D* backbuffer)
 {
+    /* The clear runs in the OMSetRenderTargets detour, which used to be installed
+       only by the stereo path. VR off from the main menu reached the mirror
+       with no detour at all: the interface was drawn over the window's old
+       frames and the mirror keyed its own output (VR mode toggle). */
+    if (backbuffer != nullptr)
+        install_depth_hook();
     g_clearTarget.store(backbuffer, std::memory_order_release);
 }
 
@@ -1810,14 +1966,80 @@ void release_eye_textures()
     g_capture.armed.store(false, std::memory_order_release);
 }
 
+void d3d_note_runtime(const char* name)
+{
+    /* Read once, when the device is captured; a later answer changes nothing. */
+    g_runtimeSteamVr.store(name != nullptr && strstr(name, "SteamVR") != nullptr ? 1 : 0,
+                           std::memory_order_relaxed);
+}
+
 uint32_t present_thread_id()
 {
     return g_presentThread.load(std::memory_order_relaxed);
 }
 
+/* TEST 1276: calls on the engine's immediate context from any thread but the
+   render thread. With multithread protection off, each one is a race unless its
+   caller holds ContextLock and nothing unlocked runs at the same time. */
+std::atomic<uint64_t> g_xtCalls{0};
+std::atomic<uint32_t> g_xtThread{0};
+std::atomic<void*>    g_xtCaller{nullptr};
+
+void note_ctx_call(ID3D11DeviceContext* c, void* caller)
+{
+    if (c == nullptr || c != g_context)
+        return;
+    const uint32_t p = g_presentThread.load(std::memory_order_relaxed);
+    const uint32_t me = GetCurrentThreadId();
+    if (p == 0 || me == p)
+        return;
+    g_xtCalls.fetch_add(1, std::memory_order_relaxed);
+    uint32_t none = 0;
+    if (g_xtThread.compare_exchange_strong(none, me))
+        g_xtCaller.store(caller, std::memory_order_relaxed);
+    /* TEST 1281: switched on at the next Present, on the render thread - flipping it
+       under a call in flight could unbalance the runtime's lock.
+       ponytail: after the fact - this call already raced; the lock covers the rest of the run */
+    if (g_protectAuto.exchange(false, std::memory_order_relaxed))
+        g_protectWant.store(true, std::memory_order_relaxed);
+}
+
+void report_ctx_calls()
+{
+    const uint64_t n = g_xtCalls.exchange(0, std::memory_order_relaxed);
+    const uint32_t t = g_xtThread.exchange(0);
+    void* const at = g_xtCaller.exchange(nullptr);
+    char where[160] = "-";
+    HMODULE m = nullptr;
+    if (at != nullptr &&
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           static_cast<LPCSTR>(at), &m) && m != nullptr)
+    {
+        char path[MAX_PATH] = {};
+        GetModuleFileNameA(m, path, MAX_PATH);
+        const char* name = strrchr(path, 92);
+        _snprintf_s(where, sizeof(where), _TRUNCATE, "%s+0x%llX", name ? name + 1 : path,
+                    static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(at) -
+                                                    reinterpret_cast<uintptr_t>(m)));
+    }
+    const bool prot = g_multithread != nullptr && g_multithread->GetMultithreadProtected();
+    if (n == 0)
+        BVR_INFO("Cross-thread context calls (TEST 1276): none in ~5 s (protection %s).", prot ? "ON" : "off");
+    else
+        BVR_WARN("Cross-thread context calls (TEST 1276): %llu in ~5 s on the engine's immediate context "
+                 "from thread %lu (render thread %lu), first called from %s (protection %s).",
+                 static_cast<unsigned long long>(n), static_cast<unsigned long>(t),
+                 static_cast<unsigned long>(g_presentThread.load()), where, prot ? "ON" : "off");
+}
+
 bool in_present_on_this_thread()
 {
     return t_inPresent;
+}
+
+bool in_present_chain_on_this_thread()
+{
+    return t_inPresentChain;
 }
 
 uint64_t present_frame_count()
@@ -1828,6 +2050,13 @@ uint64_t present_frame_count()
 ID3D11Multithread*   engine_multithread() { return g_multithread; }
 ID3D11Device*        engine_device()  { return g_device; }
 ID3D11DeviceContext* engine_context() { return g_context; }
+
+/* TEST 1390: the watchdog's check - a device lost while Present never returns. */
+void d3d_check_device_lost()
+{
+    if (g_device != nullptr && FAILED(g_device->GetDeviceRemovedReason()))
+        note_gpu_lost(S_OK);
+}
 LUID                 engine_adapter_luid() { return g_luid; }
 bool vtable_write(void** slot, void* value)
 {

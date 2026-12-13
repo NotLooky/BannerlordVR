@@ -39,6 +39,14 @@ namespace BannerlordVR.VR
     /// drawn on it. A grip at the foot climbs too: pulling down walks the body into
     /// the ladder until the engine's climb takes it - no stick first. No rungs found:
     /// the centre line takes it, as in 511b.
+    ///
+    /// TEST 1601, the owner: "when I reach the last step it should climb me up -
+    /// I get stuck, there are no more steps to hold". A hand only climbs the body
+    /// until it is back on its latch, so the top rung was as high as you got. Now
+    /// a grip within ladder_top_m under the ladder's top - or over it, up to
+    /// ladder_top_over_m (the wall's edge) - is the edge: pulling on it holds
+    /// forward for ladder_over_s, and the engine's own climb carries you over
+    /// onto the wall. The stick still wins.
     /// </summary>
     internal static class VrLadder
     {
@@ -53,6 +61,12 @@ namespace BannerlordVR.VR
         private static readonly float FullM = Math.Max(0.02f, VrConfig.Float("ladder_full_m", 0.10f));
         private static readonly float DeadM = Math.Max(0f, VrConfig.Float("ladder_dead_m", 0.02f));
         private static readonly float Sign = VrConfig.Float("ladder_sign", 1f) < 0f ? -1f : 1f;
+
+        private static readonly float TopM = VrConfig.Float("ladder_top_m", 0.6f);
+        private static readonly float TopOverM = VrConfig.Float("ladder_top_over_m", 0.8f);
+        private static readonly float OverS = Math.Max(0.5f, VrConfig.Float("ladder_over_s", 2.5f));
+        private static readonly bool[] _over = new bool[2];
+        private static float _overUntil = float.MinValue;
 
         private const float EndHoldS = 0.3f;    // after a climb ends, at the top or the bottom
         private const float OutOfReachM = 1.0f; // the controller this far from its latch lets go
@@ -101,6 +115,29 @@ namespace BannerlordVR.VR
 
         /// <summary>Whether this hand holds the ladder.</summary>
         internal static bool Holds(VrHand hand) => _latched[(int)hand];
+
+        /// <summary>The tutorial's glow: the ladder nearest <paramref name="at"/>, within 3 m.</summary>
+        internal static WeakGameEntity NearestLadder(Vec3 at)
+        {
+            WeakGameEntity best = WeakGameEntity.Invalid;
+            Mission mission = Mission.Current;
+            if (mission == null || _broken)
+                return best;
+            float d = 3f;
+            foreach (SiegeLadder ladder in Ladders(mission, mission.CurrentTime))
+            {
+                Shape shape = ShapeOf(ladder, mission.Scene);
+                if (shape == null)
+                    continue;
+                float dl = Nearest(shape, at, out _);
+                if (dl < d)
+                {
+                    d = dl;
+                    best = shape.Entity;
+                }
+            }
+            return best;
+        }
 
         /// <summary>TEST 510: on a ladder with the gates on - head aim, head-relative
         /// movement and room scale leave the agent to the engine.</summary>
@@ -229,7 +266,7 @@ namespace BannerlordVR.VR
             {
                 WeakGameEntity e = obj.GameEntity;
                 MatrixFrame g = e.GetGlobalFrame();
-                MatrixFrame bone = g.TransformToParent(e.Skeleton.GetBoneEntitialFrameWithIndex(0));
+                MatrixFrame bone = g.TransformToParent(e.Skeleton.SafeGetBoneEntitialFrameWithIndex(0));
                 Vec3 up = Unit(bone.rotation.f);
                 if (up.z < 0f)
                     up = -up;
@@ -412,7 +449,11 @@ namespace BannerlordVR.VR
                 // has no shape (a siege tower's) any grip holds, as in 511.
                 bool onLadder = near != null && d < 3f;
                 float reach = onLadder && near.Rungs.Count > 0 ? RungReachM : ReachM;
-                if (onLadder ? d > reach : !climbing)
+                // TEST 1601: the edge at the top takes a grip whatever it closes on.
+                bool edge = climbing && near != null && AtTop(near, at);
+                if (edge && d > reach)
+                    on = at;
+                else if (onLadder ? d > reach : !climbing)
                 {
                     if (near != null && d < 2f && Probe && Stopwatch.GetTimestamp() >= _logAt)
                     {
@@ -425,6 +466,7 @@ namespace BannerlordVR.VR
 
                 int i = (int)hand;
                 _latched[i] = true;
+                _over[i] = climbing && near != null && (edge || AtTop(near, on));
                 // TEST 511b: without the view's stair glide, as the servo reads the hand
                 // (the climb's grabs read 6-7 cm above their latch and climbed down).
                 // TEST 520: drawn on the rung; the climb measures from where the
@@ -437,7 +479,8 @@ namespace BannerlordVR.VR
                 _climbed[i] = climbing;
                 Pulse(hand, 0.5f, 0.05f);
 
-                VrLog.Info("TEST 520 grab: " + hand + " took the ladder at z " + F(at.z) + " ("
+                VrLog.Info("TEST 520 grab: " + hand + " took the ladder at z " + F(at.z)
+                           + (_over[i] ? " - the top: a pull climbs you over (TEST 1601)" : "") + " ("
                            + (climbing ? "climbing, " + _why + ", " : "at the foot, ") + (onLadder
                                ? F(d) + " m from its " + (near.Rungs.Count > 0 ? "rung" : "line") + ")."
                                : "no siege ladder near - a tower's?)."));
@@ -448,6 +491,15 @@ namespace BannerlordVR.VR
                 Fail(ex);
                 return false;
             }
+        }
+
+        /// <summary>TEST 1601: a point at the ladder's top - from ladder_top_m under it
+        /// to ladder_top_over_m over it, within 0.7 m of it across.</summary>
+        private static bool AtTop(Shape shape, Vec3 p)
+        {
+            Vec3 top = shape.Entity.GetGlobalFrame().TransformToParent(shape.Top);
+            float dz = p.z - top.z;
+            return dz >= -TopM && dz <= TopOverM && (p.AsVec2 - top.AsVec2).Length <= 0.7f;
         }
 
         internal static void Let(VrHand hand) => Let(hand, null);
@@ -478,7 +530,8 @@ namespace BannerlordVR.VR
             try
             {
                 bool climbing = Climbing(agent);
-                Vec2 result = HandOn && (_latched[0] || _latched[1]) ? Hands(agent, climbing, stick, input) : input;
+                Vec2 result = HandOn && (_latched[0] || _latched[1] || Mission.Current.CurrentTime < _overUntil)
+                    ? Hands(agent, climbing, stick, input) : input;
 
                 if (!climbing)
                     _haveYaw = false;
@@ -499,6 +552,11 @@ namespace BannerlordVR.VR
             float now = Mission.Current.CurrentTime;
             if (climbing)
                 _climbSeenAt = now;
+
+            // TEST 1601: pulled at the top - forward until the engine has you on the wall.
+            bool still = Math.Abs(stick.x) <= 1e-4f && Math.Abs(stick.y) <= 1e-4f;
+            if (climbing && now < _overUntil && still)
+                return new Vec2(0f, 1f);
 
             int drive = -1;
             for (int i = 0; i < 2; i++)
@@ -549,6 +607,13 @@ namespace BannerlordVR.VR
                     "TEST 511 climb: {0} hand {1:F3} m below its latch -> forward {2:F2} ({3}; ladder_sign {4:F0}, "
                     + "full at {5:F2} m). Pulling down should raise the body.",
                     hand, below, y, climbing ? "climbing" : "at the foot", Sign, FullM));
+            }
+
+            if (climbing && _over[drive] && y > 0f)
+            {
+                _overUntil = now + OverS;
+                VrLog.Info("TEST 1601 ladder: " + hand + " pulled at the top - climbing over.");
+                return new Vec2(0f, 1f);
             }
 
             // TEST 520: at the foot a pull walks the body to the ladder - the engine's

@@ -235,8 +235,33 @@ struct OverlaySettings
     /* TEST 797: the cfg's dlss_preset (0 auto, 10-13 J-M, -1 DLSS's own). */
     int32_t dlssPreset = 0;
     int32_t gripToggle = 0;
+    int32_t chestFollowsHead = 1;
+    float headForwardMounted = -0.10f;
+    int32_t dynamicArmLength = 1;
+    int32_t improvedArmIk = 1;
+    int32_t originalWeight = 0;
+    int32_t mountedCameraLimited = 1;
+    int32_t worldCollision = 1;   /* TEST 853 */
     /* Enemy physics: -1 hidden (enemy_physics = 0), 0 off, 1 on. */
     int32_t enemyPhysics = -1;
+    int32_t enemySwingVanillaDeath = -1;   /* -1 hidden, 0 ragdoll, 1 vanilla death */
+    int32_t middleThumbrest = 0;   /* TEST 1005 */
+    int32_t leftHanded = 0;
+    int32_t battleChat = 0;
+    int32_t solidLongShafts = 1;   /* TEST 1038 */
+    int32_t catchKeepsSpot = 1;    /* TEST 1052 */
+
+    /* TEST 1070: the Holsters tab. See BvrOverlayState. */
+    int32_t holsterClassic = 0;
+    int32_t holsterSlot = 0;
+    int32_t holsterZone = 0;
+    int32_t holsterLive = -1;
+    int32_t holsterCommand = 0;
+    float   holsterValue[6] = {};
+    char    holsterLabel[128] = {};
+    char    holsterStatus[128] = {};
+    int32_t hideShoulders = 0;          /* TEST 1090 */
+    int32_t farWeaponLod0 = 0;          /* TEST 1145 */
 
     /* Menu pointer speed, in screen widths per second at full stick. Nothing
        native reads it - it is a managed setting that happens to need a slider,
@@ -296,6 +321,16 @@ uint32_t overlay_height();
    front of wherever the player was looking at that moment. A panel that follows
    the head is much harder to point a cursor at than one that stays put. */
 bool overlay_take_just_opened();
+
+/* The Calibration tool's "Any item" list, "category<TAB>name" lines, and the
+   index of the one clicked since the last take (-1 none). */
+void overlay_set_items(const char* text, size_t len);
+int overlay_take_item();
+
+/* PgUp / PgDn: picks the next (dir 1) or previous (-1) item of the shown
+   category. False, and nothing picked, unless the Calibration tool tab is up
+   with its list. */
+bool overlay_step_item(int dir);
 
 /* Releases the ImGui context, the render target and the quad swapchain. */
 void overlay_shutdown();

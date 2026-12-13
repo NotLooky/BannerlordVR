@@ -13,10 +13,14 @@ namespace BannerlordVR.VR
     /// TEST 271. Body holsters: reach to where a weapon lives and pull the
     /// trigger there to draw it, or to put it back if it is already out.
     ///
-    ///     left shoulder, behind   either hand   bow
-    ///     left hip                either hand   one-handed
-    ///     right shoulder, behind  left hand     shield
-    ///     right shoulder, behind  right hand    two-handed, polearm, thrown, crossbow, sling
+    /// Visible holsters draw from anywhere along the hanging weapon. Without
+    /// a visible placement, the fallback zones are:
+    ///     left shoulder, behind   bow
+    ///     left hip                one-handed
+    ///     right shoulder, behind  shield, two-handed, polearm, thrown, crossbow, sling
+    /// A hand draws what goes to it (the weapon hand a weapon, the off hand a
+    /// shield, a bow or a crossbow); with both hands empty it draws anything and
+    /// the hands trade sides to suit (VrHandSlots.Take) - left-handed by reaching.
     ///
     /// The engine does the swap (TryToWieldWeaponInSlot / TryToSheathWeaponInHand,
     /// Instant by default - the arm is ours, so the draw animation only delays
@@ -113,6 +117,10 @@ namespace BannerlordVR.VR
         private static readonly bool SpawnBare = VrConfig.Bool("spawn_bare_hands", true);
         private static Agent _bared;
 
+        /// <summary>TEST 1580: the next frame VR controls the agent puts away
+        /// whatever it holds again (a ship's spawn at the helm, a net climbed).</summary>
+        internal static void BareAgain() => _bared = null;
+
         private static bool _broken;
         private static bool _loggedOn;
         private static long _logAt;
@@ -132,6 +140,8 @@ namespace BannerlordVR.VR
                     Clear();
                     return;
                 }
+                _ready = true;
+                _second = Second(input);
 
                 if (!_loggedOn)
                 {
@@ -171,6 +181,14 @@ namespace BannerlordVR.VR
             // and with a melee weapon out the rules below kept it from the game.
             // Pre-battle the right grip clicks; the trigger only aims the laser.
             if (VrMissionPhase.OrderMenuOpen && !VrMissionPhase.Deploying)
+                return true;
+
+            // TEST 1400: "on the map the grip up sometimes does nothing". Every rule
+            // below is a hand in a battle, and their flags are only refreshed by the
+            // mission tick: a battle left with the left hand in a hip zone kept the
+            // left trigger (the swapped grip = MapZoomOut) from the map.
+            // VR off: a trigger is the pad's trigger again (every rule below is a hand).
+            if (Mission.Current == null || VrFlatMode.On)
                 return true;
 
             if (VrGrip.ConsumesPress(left))
@@ -239,12 +257,33 @@ namespace BannerlordVR.VR
         /// something for it, as of the last tick. VrGrab defers to it.</summary>
         internal static bool InZone(VrHand hand) => Enabled && !_broken && _inZone[(int)hand];
 
+        /// <summary>TEST 1106 (the user: "hold either stick in, or either thumbrest, then
+        /// grip"): the modifier that takes a shoulder's second weapon - either hand's
+        /// for either hand, read once a tick. TEST 1104/1105's B / Y hold is gone; B
+        /// and Y are the game's again.</summary>
+        internal static bool SecondHeld(VrHand hand) => _second;
+
+        /// <summary>TEST 1106: this hand is at a holster (or behind the ears) - its stick
+        /// click is the modifier there, not a game key (VrGamepad).</summary>
+        internal static bool AtHolster(bool left) => _ready && !VrFlatMode.On && _atHolster[left ? (int)VrHand.Left : (int)VrHand.Right];
+
+        private static bool Second(BvrInputState input)
+        {
+            if (((input.Left.Buttons | input.Right.Buttons) & (int)BvrButton.ThumbClick) != 0)
+                return true;
+            uint touch = NativeMethods.bvr_get_finger_touch();
+            return ((touch | (touch >> 8)) & VrFingerRig.TouchThumbrest) != 0;
+        }
+
+        private static readonly bool[] _atHolster = new bool[2];
+        private static bool _ready, _second;
+
         private static void Hand(Agent agent, VrHand hand, BvrHandState state)
         {
             int i = (int)hand;
             if (state.IsActive == 0)
             {
-                _down[i] = _inZone[i] = _latched[i] = false;
+                _down[i] = _inZone[i] = _latched[i] = _atHolster[i] = false;
                 return;
             }
 
@@ -257,7 +296,14 @@ namespace BannerlordVR.VR
             Vec3 world = VrWeaponHands.HandPoint(hand, state);
             Vec3 local = VrBow.BodyLocal(world);
             Zone zone = ZoneAt(local);
-            if (zone != Zone.LeftHip && (VrBow.StringController == hand || VrCrossbow.LoadController == hand))
+            if (zone != Zone.LeftHip && (VrBow.StringController == hand || VrCrossbow.LoadController == hand
+                                         || VrSling.LoadController == hand))
+                zone = Zone.None;
+
+            // TEST 1126: the sling hand's trigger is the release cord - a whirl over
+            // the shoulder is not a reach for a holster.
+            bool slingHand = VrSling.SlingController == hand;
+            if (slingHand)
                 zone = Zone.None;
 
             // TEST 304: a hand holding a two-handed weapon's shaft is not
@@ -271,12 +317,17 @@ namespace BannerlordVR.VR
             // the head-relative hip sphere is only the fallback without them.
             // TEST 373: the ammo hand behind the head is reaching for an arrow or
             // a bolt, not for the javelins hanging on the back.
-            bool ammoReach = (VrBow.StringController == hand || VrCrossbow.LoadController == hand)
+            bool ammoReach = (VrBow.StringController == hand || VrCrossbow.LoadController == hand
+                              || VrSling.LoadController == hand)
                              && BackZone(local);
 
+            // TEST 1106: a stick held in or a thumbrest touched takes the second
+            // weapon on a shoulder.
+            _atHolster[i] = _inZone[i] || BackZone(local);
+            bool second = _second;
             EquipmentIndex near = EquipmentIndex.None;
-            if (VrTwoHand.Gripping == null && !ammoReach
-                && VrHolsterView.Near(world, s => Allowed(agent, s, hand), out near))
+            if (VrTwoHand.Gripping == null && !ammoReach && !slingHand
+                && VrHolsterView.Near(world, s => Allowed(agent, s, hand), out near, second))
             {
                 zone = Zone.LeftHip;
                 _items.Clear();
@@ -288,14 +339,6 @@ namespace BannerlordVR.VR
                     zone = Zone.None;
 
                 Items(agent, zone, hand);
-
-                // 271b: the side only matters when this hand has something on both
-                // shoulders; otherwise anywhere behind the head is the back.
-                if (_items.Count == 0 && (zone == Zone.LeftShoulder || zone == Zone.RightShoulder))
-                {
-                    zone = zone == Zone.LeftShoulder ? Zone.RightShoulder : Zone.LeftShoulder;
-                    Items(agent, zone, hand);
-                }
             }
 
             _inZone[i] = _items.Count > 0;
@@ -312,7 +355,7 @@ namespace BannerlordVR.VR
             if (!_inZone[i])
             {
                 if (Probe && VrBow.StringController != hand && VrCrossbow.LoadController != hand
-                    && Stopwatch.GetTimestamp() >= _logAt)
+                    && !VrSling.Claims(hand) && Stopwatch.GetTimestamp() >= _logAt)
                 {
                     _logAt = Stopwatch.GetTimestamp() + Stopwatch.Frequency;
                     VrLog.Info("TEST 271 no holster: " + hand + " trigger at (" + F(local.x) + ", " + F(local.y)
@@ -323,7 +366,7 @@ namespace BannerlordVR.VR
             }
 
             _latched[i] = true;
-            Toggle(agent, zone, hand, (near != EquipmentIndex.None ? "its holster" : zone.ToString())
+            Toggle(agent, zone, hand, (near != EquipmentIndex.None ? "its holster" + (second ? " (other button held)" : "") : zone.ToString())
                                       + " at (" + F(local.x) + ", " + F(local.y) + ", " + F(local.z) + ")");
             NativeMethods.bvr_trigger_haptic((int)hand, 0.6f, 0.05f);
         }
@@ -384,46 +427,86 @@ namespace BannerlordVR.VR
 
             // TEST 272: the draw is instant; VrSkinnedWeapon freezes the grip once
             // the animation settles. The timestamp only labels that log line.
+            // TEST 1013: the engine never puts a longbow or a pike in a rider's hand
+            // (every usage RequiresNoMount) - the draw did nothing and looked like an
+            // invisible bow, and the hands traded sides for it every press.
+            ItemObject item = agent.Equipment[next].Item;
+            if (agent.HasMount && NeedsFoot(item))
+            {
+                NativeMethods.bvr_trigger_haptic((int)hand, 0.15f, 0.12f);
+                InformationManager.DisplayMessage(new InformationMessage(item.Name + " can't be used on horseback."));
+                VrLog.Info("TEST 1013 holster: '" + item.StringId + "' needs your feet on the ground - not drawn while mounted.");
+                return;
+            }
+
             VrLog.Info("TEST 271 holster: " + hand + " in " + where + " -> draw slot " + next
-                       + " '" + agent.Equipment[next].Item?.StringId + "'.");
+                       + " '" + item?.StringId + "'.");
+            VrHandSlots.Take(agent, VrGrab.RoleFor(item), hand);
             VrSkinnedWeapon.HolsterDrawAt = Stopwatch.GetTimestamp();
 
             // TEST 329: out of the holster, not out of nothing - the weapon glides
-            // from where it hangs into the hand that will hold it.
-            if (VrHolsterView.TryVisual(next, out MatrixFrame from))
+            // from where it hangs into the hand that will hold it. TEST 1020: from a
+            // shoulder it is in the hand at once (the user: "instant, not delay").
+            if (VrHolsterView.OnHips(next) && VrHolsterView.TryVisual(next, out MatrixFrame from))
                 VrSkinnedWeapon.Glide(VrGrab.EntityRole(agent.Equipment[next].Item), from);
 
             agent.TryToWieldWeaponInSlot(next, WieldType, false);
+            VrTutorial.Note(VrTutorial.Step.Holster);
         }
 
-        /// <summary>Whether this hand may take this slot's item from, or put it
-        /// back in, its holster (Rule's hand restriction).</summary>
+        /// <summary>Every usage of the item RequiresNoMount (longbows, pikes).</summary>
+        private static bool NeedsFoot(ItemObject item)
+        {
+            if (item?.Weapons == null || item.Weapons.Count == 0)
+                return false;
+
+            foreach (WeaponComponentData usage in item.Weapons)
+            {
+                if (string.IsNullOrEmpty(usage.ItemUsage)
+                    || !MBItem.GetItemUsageSetFlags(usage.ItemUsage).HasAnyFlag(ItemObject.ItemUsageSetFlags.RequiresNoMount))
+                    return false;
+            }
+
+            return true;
+        }
+
+        /// <summary>Whether this hand may take this slot's item from its holster.</summary>
         private static bool Allowed(Agent agent, EquipmentIndex slot, VrHand hand)
         {
             ItemObject item = agent.Equipment[slot].Item;
-            return item != null && Rule(item.ItemType, out VrHand? only) != Zone.None && (only == null || only == hand);
+            return item != null && Rule(item.ItemType) != Zone.None && (Goes(item) == hand || VrHandSlots.Free(agent));
         }
 
-        /// <summary>The weapon slots this zone holds for this hand, into _items.</summary>
+        /// <summary>The controller this item goes to as the hands stand now - a
+        /// shield, a bow or a crossbow to the off hand (the crossbow's holder).</summary>
+        private static VrHand Goes(ItemObject item) =>
+            VrGrab.RoleFor(item) == HandRole.Main ? VrHandSlots.MainController : VrHandSlots.OffController;
+
+        /// <summary>The weapon slots this zone holds for this hand, into _items:
+        /// those that go to this hand, else - both hands empty - any, the hands
+        /// trading sides on the draw (VrHandSlots.Take).</summary>
         private static void Items(Agent agent, Zone zone, VrHand hand)
         {
             _items.Clear();
             if (zone == Zone.None)
                 return;
 
-            for (EquipmentIndex slot = EquipmentIndex.WeaponItemBeginSlot; slot < EquipmentIndex.NumAllWeaponSlots; slot++)
+            for (int pass = 0; pass < 2 && _items.Count == 0; pass++)
             {
-                ItemObject item = agent.Equipment[slot].Item;
-                if (item != null && Rule(item.ItemType, out VrHand? only) == zone && (only == null || only == hand))
-                    _items.Add(slot);
+                for (EquipmentIndex slot = EquipmentIndex.WeaponItemBeginSlot; slot < EquipmentIndex.NumAllWeaponSlots; slot++)
+                {
+                    ItemObject item = agent.Equipment[slot].Item;
+                    // A visible holster has one location; the old shoulder zone must not draw it too.
+                    if (item != null && !VrHolsterView.HasHome(slot) && Rule(item.ItemType) == zone
+                        && (pass == 0 ? Goes(item) == hand : VrHandSlots.Free(agent)))
+                        _items.Add(slot);
+                }
             }
         }
 
-        /// <summary>Where an item type lives, and the one hand that may take it
-        /// (null = either).</summary>
-        private static Zone Rule(ItemObject.ItemTypeEnum type, out VrHand? only)
+        /// <summary>Where an item type lives.</summary>
+        private static Zone Rule(ItemObject.ItemTypeEnum type)
         {
-            only = null;
             switch (type)
             {
                 case ItemObject.ItemTypeEnum.Bow:
@@ -431,18 +514,11 @@ namespace BannerlordVR.VR
                 case ItemObject.ItemTypeEnum.OneHandedWeapon:
                     return Zone.LeftHip;
                 case ItemObject.ItemTypeEnum.Shield:
-                    only = VrHand.Left;
-                    return Zone.RightShoulder;
                 case ItemObject.ItemTypeEnum.Crossbow:
-                    // TEST 373c: the left hand is the crossbow's holder; the right
-                    // comes to the stock once it is out.
-                    only = VrHandSlots.OffController;
-                    return Zone.RightShoulder;
                 case ItemObject.ItemTypeEnum.TwoHandedWeapon:
                 case ItemObject.ItemTypeEnum.Polearm:
                 case ItemObject.ItemTypeEnum.Thrown:
                 case ItemObject.ItemTypeEnum.Sling:
-                    only = VrHand.Right;
                     return Zone.RightShoulder;
                 default:
                     return Zone.None;
@@ -508,8 +584,9 @@ namespace BannerlordVR.VR
 
         private static void Clear()
         {
+            _ready = _second = false;
             for (int i = 0; i < 2; i++)
-                _down[i] = _inZone[i] = _latched[i] = false;
+                _down[i] = _inZone[i] = _latched[i] = _atHolster[i] = false;
         }
 
         private static EquipmentIndex[] NewLast()

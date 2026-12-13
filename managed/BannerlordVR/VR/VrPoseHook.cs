@@ -205,7 +205,7 @@ namespace BannerlordVR.VR
                     // Reading 2: is the callback's getter the same space the IK
                     // already solves in, and is the skeleton's own entitial frame
                     // stale or current at this point in the pass.
-                    Vec3 skel = skeleton.GetBoneEntitialFrameWithIndex(bone).origin;
+                    Vec3 skel = skeleton.SafeGetBoneEntitialFrameWithIndex(bone).origin;
                     VrLog.Info("POSE HOOK read: bone " + bone + " animResult.entitial = "
                                + Fmt(before.Origin) + "  skeleton.entitial = " + Fmt(skel)
                                + "  apart " + (before.Origin - skel).Length.ToString("F4") + " m");
@@ -235,7 +235,7 @@ namespace BannerlordVR.VR
                     Transformation after = animResult.GetEntitialOutTransform(bone, skeleton);
                     Vec3 d = after.Origin - before.Origin;
                     _reports++;
-                    Vec3 skelAfter = skeleton.GetBoneEntitialFrameWithIndex(bone).origin;
+                    Vec3 skelAfter = skeleton.SafeGetBoneEntitialFrameWithIndex(bone).origin;
                     VrLog.Info("POSE HOOK write (" + ProbeWrite + (ProbeQuat ? "+quat" : "") + "): asked +"
                                + LiftMetres.ToString("F2") + " m up; animResult read-back moved " + Fmt(d)
                                + ", skeleton.entitial now " + Fmt(skelAfter) + " (report "

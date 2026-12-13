@@ -1,5 +1,6 @@
 using System;
 using System.Globalization;
+using BannerlordVR.Interop;
 using TaleWorlds.Core;
 using TaleWorlds.Engine;
 using TaleWorlds.Library;
@@ -14,8 +15,8 @@ namespace BannerlordVR.VR
     /// The head bone goes where the eyes are (HeadFrame minus the monster's own
     /// FirstPersonCameraOffsetWrtHead), turned the way the headset is. The neck
     /// takes neck_share of the head's turn, and the chest hangs below it by the
-    /// rig's own offsets. The chest's yaw follows the head's, clamped
-    /// (body_chest_yaw_deg on foot, mounted_torso_twist_deg in the saddle); its
+    /// rig's own offsets. Hand position chooses how much chest yaw follows the
+    /// head or faces the hands, within the standing/mounted torso limits; its
     /// pitch and roll follow the trunk's chord, so it bends WITH the spine.
     ///
     /// TEST 352c, on foot, B&amp;S-style: the eye's move from standing is split
@@ -35,13 +36,14 @@ namespace BannerlordVR.VR
     /// entity frame the head lands under it by itself. That is the travel
     /// compensation TEST 325 asked for; no separate term exists.
     ///
-    /// Mounted (TEST 353): the rider's placed pelvis and the legs are left as
-    /// they are; only spine, neck and head are solved.
+    /// Mounted: the pelvis and legs keep riding; the upper body follows the
+    /// rendered view and tracking rather than the animation's bouncing hips.
     /// </summary>
     internal static class VrHeadBody
     {
         private static readonly float ChestYawFoot = Rad(VrConfig.Float("body_chest_yaw_deg", 45f));
-        private static readonly float ChestYawMounted = Rad(VrConfig.Float("mounted_torso_twist_deg", 90f));
+        private static readonly float ChestYawMounted = Rad(Math.Max(0f, Math.Min(150f,
+            VrConfig.Float("mounted_torso_twist_deg", 90f))));
         private static readonly float NeckShare = Clamp01(VrConfig.Float("body_neck_share", 0.5f));
         private static readonly float HipHinge = Clamp01(VrConfig.Float("body_hip_hinge", 0.4f));
 
@@ -64,16 +66,15 @@ namespace BannerlordVR.VR
         private static readonly float NeckSlack = Math.Max(0f, VrConfig.Float("body_neck_slack_m", 0.08f));
 
         /// <summary>TEST 447: the upper body's weight - how long the chest takes to
-        /// follow the head's turn (the bend takes half). "The upper chest moves
-        /// instant with the HMD": both were rebuilt from the headset every frame
-        /// with no state. Rotation only; the head stays on the view. 0 = instant.
+        /// follow its turn target. Leaning stays exact so physical head movement
+        /// cannot build up a positional dead zone. 0 = instant turning.
         /// The VR panel sets it live.</summary>
         internal static float WeightS { get; set; } =
             Math.Max(0f, Math.Min(0.6f, VrConfig.Float("body_weight_s", 0.25f)));
+        internal static bool ChestFollowsHead { get; set; } = VrConfig.Bool("chest_follow_head", true);
 
-        private static bool _haveChest;
+        private static bool _haveChest, _chestMounted;
         private static float _chestYaw, _chestYawV, _chestLagMax;
-        private static float _leanX, _leanY, _leanVX, _leanVY;
 
         /// <summary>TEST 449: the dismount rides the animation like the mount.
         /// HasMount goes false mid-dismount, with the skeleton still at the saddle;
@@ -120,6 +121,7 @@ namespace BannerlordVR.VR
 
         private static readonly Foot[] _feet = { new Foot(), new Foot() };
         private static float _plantWeight;
+        private static int _deckFrame;     // TEST 1460
         private static long _lastTick;
 
         private static bool _logged;
@@ -138,7 +140,7 @@ namespace BannerlordVR.VR
         /// foot the pelvis via rootWanted and both legs); returns true when
         /// anything was written, so the caller rebuilds.</summary>
         internal static bool Apply(Agent agent, MBAgentVisuals visuals, Skeleton skeleton, VrSpineChain spine,
-                                   VrLegChain left, VrLegChain right, ref MatrixFrame rootWanted)
+                                   VrLegChain left, VrLegChain right, ref MatrixFrame rootWanted, in BvrInputState input)
         {
             Monster monster = agent.Monster;
             if (!VrCameraDriver.HasPose || monster == null || !spine.Valid || spine.Pelvis < 0
@@ -147,12 +149,11 @@ namespace BannerlordVR.VR
 
             Rest(skeleton, spine);
             bool feetDown = FeetDown(skeleton, left, right);   // read before any write
-            TrackSaddle(agent, feetDown);
+            TrackSaddle(agent, feetDown, visuals.GetFrame().TransformToParent(
+                skeleton.SafeGetBoneEntitialFrameWithIndex(spine.Head).TransformToParent(monster.FirstPersonCameraOffsetWrtHead)));
             bool mounted = Saddled(agent);
             if (mounted)
             {
-                _haveLean = false;    // TEST 447: the saddle has no bend; start again on foot
-
                 // TEST 449: the feet planted before the ride stayed planted THERE,
                 // at plant weight 1 (mounting is done standing still), so the first
                 // frame off the horse reached both legs back to where the player got
@@ -167,12 +168,12 @@ namespace BannerlordVR.VR
             // are in those scaled frames, so every rotation built here gets its
             // bone's scale back (352b's standing point used the unscaled rest pose
             // and sat ~0.2 m out of the live body's reach).
-            MatrixFrame pA = skeleton.GetBoneEntitialFrameWithIndex(spine.Pelvis);
-            MatrixFrame sA = skeleton.GetBoneEntitialFrameWithIndex(spine.Spine);
-            MatrixFrame s1A = skeleton.GetBoneEntitialFrameWithIndex(spine.Spine1);
-            MatrixFrame s2A = skeleton.GetBoneEntitialFrameWithIndex(spine.Spine2);
-            MatrixFrame nA = skeleton.GetBoneEntitialFrameWithIndex(spine.Neck);
-            MatrixFrame hA = skeleton.GetBoneEntitialFrameWithIndex(spine.Head);
+            MatrixFrame pA = skeleton.SafeGetBoneEntitialFrameWithIndex(spine.Pelvis);
+            MatrixFrame sA = skeleton.SafeGetBoneEntitialFrameWithIndex(spine.Spine);
+            MatrixFrame s1A = skeleton.SafeGetBoneEntitialFrameWithIndex(spine.Spine1);
+            MatrixFrame s2A = skeleton.SafeGetBoneEntitialFrameWithIndex(spine.Spine2);
+            MatrixFrame nA = skeleton.SafeGetBoneEntitialFrameWithIndex(spine.Neck);
+            MatrixFrame hA = skeleton.SafeGetBoneEntitialFrameWithIndex(spine.Head);
             var chain = new Chain
             {
                 PelvisToSpine = pA.TransformToLocalNonOrthogonal(sA).origin,
@@ -216,37 +217,65 @@ namespace BannerlordVR.VR
             if (eyeFromPivot.Length > 0.05f && eyeFromPivot.Length < 0.30f)
                 EyeFromPivot = eyeFromPivot;
 
-            // On foot the anchor is the body's own standing eye (TryNeutralEyeWorld),
-            // which reads no bone written here, so the eyes are taken as they are. In
-            // the saddle the anchor is the game's camera off the head bone - possibly
-            // the one written here last frame - so the target is the animated eye
-            // plus the player's own offset from the recentred neutral (RoomOffset).
-            // 353 used HeadFrame - Anchor, which carries the headset's height in the
-            // room: the rider's head target sat 1.7 m up ("head missed by 1.7 m").
-            // TEST 352d: plus the head offset the camera's anchor carries (the VR
-            // tab's, and head_offset_mounted_* in the saddle: 0.10 back) - without it
-            // the rider's head sat ahead of the camera, "chest very close to my face".
-            // TEST 414: minus the animation's upper-body lean (equip, swing, the
-            // gallop's); the camera drops its own (CameraLean, TEST 415).
+            // The rendered eye drives the body; mount/dismount transitions keep
+            // following the animation. Camera placement is not physical leaning.
             Vec3 animEye = hA.TransformToParent(chain.Eye);
+            _animEye = animEye;                         // TEST 1434: the drawn head's own eye
+            _animEyeSkeleton = skeleton.Pointer;
+            _animEyeAt = System.Diagnostics.Stopwatch.GetTimestamp();
             Vec3 lean = mounted ? SaddleLean(agent, pA, animEye, dt) : Vec3.Zero;
             _pelvisBone = spine.Pelvis;
             bool camelSaddle = VrCameraDriver.CamelSaddleActive(agent);
+            bool stableTorso = mounted && agent.HasMount && !Mounting(agent, 0) && !Mounting(agent, 1);
+            Vec3 spineBase = pA.TransformToParent(chain.PelvisToSpine);
+            // TEST 1435: the view's sideways push off the mount. The drawn body is moved
+            // by it as a whole below (on foot with the stair shift, mounted by the
+            // root), so it comes out of every target read from the view here.
+            Vec3 pushWorld = VrCameraDriver.TransitPushWorld;
+            // TEST 1436: "the body dismounts on the right, my camera and hands on the
+            // left". Through the frame the body is DRAWN with (scale and any mirror),
+            // not the orthonormalized er - which drops a mirror and turns a sideways
+            // push into the opposite side.
+            Vec3 pushLocal = agentFrame.TransformToLocalNonOrthogonal(agentFrame.origin + pushWorld);
+            LogPushFrame(agentFrame, er, k, pushWorld, pushLocal);
+            Vec3 viewEye = VrCameraDriver.HeadFrame.origin - pushWorld;
+            if (stableTorso)
+            {
+                // TEST 1438: "after I dismount then mount, my belly gets pushed back".
+                // The saddle's spine reference was taken on the mount animation's last
+                // frame - the first of the view's 0.6 s glide onto the saddle (TEST
+                // 1434/1435), ~0.5 m short - and held for the ride. It is taken afresh
+                // (the animation's own spine) until the glide is done.
+                if (!VrCameraDriver.SeamSettled)
+                    _torsoMount = null;
+                Vec3 neutralEye = viewEye - VrCameraDriver.HeadOffsetWorld
+                    - VrCameraDriver.RoomRotation.TransformToParent(VrCameraDriver.RoomOffset);
+                StabilizeMountedTorso(agent.MountAgent, agentFrame, neutralEye, ref chain, ref spineBase);
+            }
+            else
+                _torsoMount = null;
             Vec3 eye = mounted
-                ? animEye - lean
-                  + er.TransformToLocal(VrCameraDriver.HeadOffsetWorld
-                                        + VrCameraDriver.RoomRotation.TransformToParent(VrCameraDriver.RoomOffset)) * (1f / k)
-                : er.TransformToLocal(VrCameraDriver.HeadFrame.origin - agentFrame.origin) * (1f / k);
-            if (camelSaddle)
-                eye = RenderedEyeTarget(agentFrame, VrCameraDriver.HeadFrame.origin);
+                ? animEye - lean   // TEST 1436: the headset's offset through the drawn frame too
+                  + agentFrame.TransformToLocalNonOrthogonal(agentFrame.origin
+                      + VrCameraDriver.RoomRotation.TransformToParent(VrCameraDriver.RoomOffset))
+                : RenderedEyeTarget(agentFrame, VrCameraDriver.HeadFrame.origin, VrCameraDriver.HeadOffsetWorld);
+            if (camelSaddle || stableTorso)
+                eye = RenderedEyeTarget(agentFrame, viewEye, VrCameraDriver.HeadOffsetWorld);
             Mat3 dHead = Relative(er, VrCameraDriver.HeadFrame.rotation);
             Mat3 headRot = Sc(VrBodyIk.Compose(dHead, _restHead), chain.KH);
             Vec3 h = eye - headRot.TransformToParent(chain.Eye);
             _eyeSwing = headRot.TransformToParent(chain.Eye) - Sc(_restHead, chain.KH).TransformToParent(chain.Eye);
 
-            float limit = mounted ? ChestYawMounted : ChestYawFoot;
-            float yaw = Math.Max(-limit, Math.Min(limit, WeightedYaw(er, YawOf(dHead), dt)));
+            bool tracked = input.Left.IsActive != 0 && input.Right.IsActive != 0;
+            Vec3 handBase = stableTorso
+                ? spineBase - Sc(_restPelvis, chain.KP).TransformToParent(chain.PelvisToSpine) : pA.origin;
+            Vec3 handLeft = tracked ? agentFrame.TransformToLocalNonOrthogonal(
+                VrWeaponHands.HandPoint(VrHand.Left, input.Left) - VrCameraDriver.HeadOffsetWorld - pushWorld) - handBase : Vec3.Zero;
+            Vec3 handRight = tracked ? agentFrame.TransformToLocalNonOrthogonal(
+                VrWeaponHands.HandPoint(VrHand.Right, input.Right) - VrCameraDriver.HeadOffsetWorld - pushWorld) - handBase : Vec3.Zero;
+            float yaw = ChestYaw(er, YawOf(dHead), mounted, dt, handLeft, handRight, tracked);
             Mat3 yawRot = Yaw(yaw);
+            Vec3 uprightChord = yawRot.TransformToParent(_restChord) * chain.ChordLen;
             float reach = spine.LowerLen + spine.UpperLen;
 
             // ---- TEST 352c, on foot: the head's move from standing split into a
@@ -263,7 +292,8 @@ namespace BannerlordVR.VR
                 // body, it goes down or up"); before that, only the head target glided
                 // and the body crouched and stretched. The glide is a shift of hips,
                 // spine and feet together, so nothing bends by it.
-                Vec3 stair = er.TransformToLocal(new Vec3(0f, 0f, VrCameraDriver.StairShift, -1f)) * (1f / k);
+                Vec3 stair = er.TransformToLocal(new Vec3(0f, 0f, VrCameraDriver.StairShift, -1f)) * (1f / k)
+                             + pushLocal;  // TEST 1435: the push moves the whole body, like the stair glide
 
                 // TEST 352e: from the head's PIVOT, not the eyes. The eyes sit
                 // 0.14 m up and 0.10 m forward of the head bone, so looking down
@@ -284,10 +314,11 @@ namespace BannerlordVR.VR
                 shift += stair;
                 Bend(_headFromHips, h - standingHead - shift, PelvisClamp, CrouchDead, HipBack,
                      out bend, out Vec3 dir, out crouch, out slide);
-                Vec3 leanDir = dir;
-                WeightedBend(ref bend, ref leanDir, dt);   // TEST 447; the crouch and slide stay exact
+                Vec3 angularLean = SideLean(dir * bend);
+                Vec3 leanDir = Unit(angularLean);
+                // Positional leaning follows immediately; weight applies only to turning.
                 Vec3 axis = Vec3.CrossProduct(VrArmBend.Up, leanDir);
-                Mat3 tilt = Turn(axis, bend);
+                Mat3 tilt = Turn(axis, angularLean.Length);
 
                 // TEST 352d: the pelvis stands SQUARE - the rest pose's upright
                 // orientation, at the eased standing spot - not the idle
@@ -297,12 +328,38 @@ namespace BannerlordVR.VR
                 // TEST 383: and back by the slide - the hips sitting back.
                 Vec3 standing = _neutral - _neutralFromHips + shift;
                 float ahead = Math.Max(0f, leanDir.y);
-                p.rotation = VrBodyIk.Compose(Turn(axis, bend * HipHinge * ahead), Sc(_restPelvis, chain.KP));
+                p.rotation = VrBodyIk.Compose(Turn(axis, angularLean.Length * HipHinge * ahead), Sc(_restPelvis, chain.KP));
                 p.origin = new Vec3(standing.x + dir.x * slide, standing.y + dir.y * slide, standing.z - crouch, -1f);
                 dChest = VrBodyIk.Compose(tilt, yawRot);
             }
 
-            Vec3 b = p.TransformToParent(chain.PelvisToSpine);
+            // TEST 1435: "when touching the ground after the dismount it still snaps the
+            // body". The frame the dismount hands over, the hips went in one frame from
+            // the animation's pose to the standing one (and again when the standing
+            // point is retaken). They now blend from where they were drawn - kept in the
+            // WORLD, so the engine placing the agent on that frame does not move them -
+            // over mount_land_blend_s; the legs and spine follow the blended hips.
+            if (!mounted && LandBlendS > 0f && _haveLastP
+                && (_blendWasMounted || NeutralVersion != _blendNeutral))
+            {
+                _blendFromWorld = _lastPWorld;
+                _blendT = 0f;
+            }
+            if (!mounted && _blendT < LandBlendS)
+            {
+                MatrixFrame from = agentFrame.TransformToLocalNonOrthogonal(_blendFromWorld);
+                float w = Math.Min(1f, _blendT / LandBlendS);
+                w = w * w * (3f - 2f * w);
+                Vec3 scale = p.rotation.GetScaleVector();
+                p.origin = from.origin + (p.origin - from.origin) * w;
+                p.rotation = Slerp(Ortho(from.rotation), Ortho(p.rotation), w);
+                p.rotation.ApplyScaleLocal(scale);
+                _blendT += dt;
+            }
+            _blendWasMounted = mounted;
+            _blendNeutral = NeutralVersion;
+
+            Vec3 b = stableTorso ? spineBase : p.TransformToParent(chain.PelvisToSpine);
             Mat3 dNeck = Slerp(dChest, dHead, NeckShare);
             Vec3 n = h - Sc(VrBodyIk.Compose(dNeck, _restNeck), chain.KN).TransformToParent(chain.NeckToHead);
             Vec3 c = n - Sc(VrBodyIk.Compose(dChest, _restSpine2), chain.KS2).TransformToParent(chain.ChestToNeck);
@@ -311,7 +368,8 @@ namespace BannerlordVR.VR
             // trunk toward the head (two passes settle the weak coupling).
             for (int i = 0; mounted && i < 2; i++)
             {
-                dChest = VrBodyIk.Compose(Arc(yawRot.TransformToParent(_restChord), Unit(c - b)), yawRot);
+                dChest = VrBodyIk.Compose(Arc(Unit(uprightChord),
+                    Unit(uprightChord + SideLean(c - b - uprightChord))), yawRot);
                 dNeck = Slerp(dChest, dHead, NeckShare);
                 n = h - Sc(VrBodyIk.Compose(dNeck, _restNeck), chain.KN).TransformToParent(chain.NeckToHead);
                 c = n - Sc(VrBodyIk.Compose(dChest, _restSpine2), chain.KS2).TransformToParent(chain.ChestToNeck);
@@ -319,11 +377,18 @@ namespace BannerlordVR.VR
 
             // ---- the spine: the two-bone solve, never stretched -----------------
             // TEST 383: on foot the trunk never leans back past body_back_bend_deg.
-            // 352f capped only the chest's TURN; spine and spine1 were still aimed
-            // at a chest target behind the hips, so a head moved back arched the
-            // lower back anyway. Past the cap the head misses into the neck slack.
+            // Move the hips under a capped chest instead of absorbing horizontal
+            // head travel in the neck while the chest stays still.
             if (!mounted)
-                c = CapLean(b, c, Rad(BackBend));
+            {
+                Vec3 sideFollow = (c - b - uprightChord) - SideLean(c - b - uprightChord);
+                p.origin += sideFollow;
+                b += sideFollow;
+                c = FollowChest(b, c, Rad(BackBend), out Vec3 follow);
+                p.origin += follow;
+                b += follow;
+                shift += follow;
+            }
 
             // Out of reach, the chest is LOWERED to reach, its horizontal offset
             // kept - aiming at an unreachable point tipped the trunk back (352).
@@ -361,13 +426,36 @@ namespace BannerlordVR.VR
             if (!mounted)
             {
                 rootWanted = p;
-                _plantWeight = Plant && idle
+                bool water = agent.IsInWater();
+                _plantWeight = Plant && idle && !water
                     ? Math.Min(1f, _plantWeight + dt / BlendS)
                     : Math.Max(0f, _plantWeight - dt / BlendS);
 
-                wrote |= Leg(skeleton, left, 0, pA, p, agentFrame, idle, shift);
-                wrote |= Leg(skeleton, right, 1, pA, p, agentFrame, idle, shift);
+                // TEST 1460: planted feet ride the deck, or a rocking ship slides
+                // out from under them (knees 88 mm a frame, re-steps every 0.3 s).
+                if (_deckFrame != VrPlatform.Frame)
+                {
+                    _deckFrame = VrPlatform.Frame;
+                    foreach (Foot f in _feet)
+                    {
+                        f.World = VrPlatform.Carry(f.World);
+                        f.StepFrom = VrPlatform.Carry(f.StepFrom);
+                    }
+                }
+
+                wrote |= Leg(skeleton, left, 0, pA, p, agentFrame, idle, shift, water, idle && feetDown);
+                wrote |= Leg(skeleton, right, 1, pA, p, agentFrame, idle, shift, water, idle && feetDown);
             }
+            else
+                rootWanted.origin += pushLocal;     // TEST 1435: the rider, whole, off the mount's side
+
+            // TEST 1435: the hips as drawn this frame, in the world, for the landing blend.
+            MatrixFrame drawnP = p;
+            if (mounted)
+                drawnP.origin += pushLocal;
+            _lastPWorld = agentFrame.TransformToParent(drawnP);
+            _haveLastP = true;
+            LandTrace(agent, mounted, agentFrame, wH.TransformToParent(chain.Eye), shift, pushWorld);
 
             _drop = crouch;
             _hinge = bend;
@@ -378,7 +466,8 @@ namespace BannerlordVR.VR
             _residual = (h - wH.origin).Length;
             if (camelSaddle)
                 _camelEyeMax = Math.Max(_camelEyeMax,
-                    (agentFrame.TransformToParent(wH.TransformToParent(chain.Eye)) - VrCameraDriver.HeadFrame.origin).Length);
+                    (agentFrame.TransformToParent(wH.TransformToParent(chain.Eye))
+                     - (VrCameraDriver.HeadFrame.origin - VrCameraDriver.HeadOffsetWorld)).Length);
 
             // TEST 410: how far the drawn body still leads the view.
             if (VrCameraDriver.AnchorAgentValid)
@@ -393,7 +482,7 @@ namespace BannerlordVR.VR
                 {
                     int bin = speed < 3f ? 0 : speed < 7f ? 1 : 2;
                     Vec3 drawnEye = agentFrame.TransformToParent(wH.TransformToParent(chain.Eye));
-                    _ahead[bin] += Vec3.DotProduct(drawnEye - VrCameraDriver.HeadFrame.origin, travel * (1f / len));
+                    _ahead[bin] += Vec3.DotProduct(drawnEye - (VrCameraDriver.HeadFrame.origin - VrCameraDriver.HeadOffsetWorld), travel * (1f / len));
                     _aheadN[bin]++;
                 }
             }
@@ -508,58 +597,92 @@ namespace BannerlordVR.VR
             return y;
         }
 
-        /// <summary>TEST 447: the chest's yaw off the entity, following the head's
+        internal static Vec3 SideLean(Vec3 lean) => new Vec3(lean.x * 0.3f, lean.y, lean.z, -1f);
+
+        /// <summary>Hands down allow a small head turn; guarding reduces it fivefold;
+        /// wider reaches turn halfway toward the hands' midpoint independently of the head.</summary>
+        internal static float HandChestYaw(float headYaw, Vec3 left, Vec3 right)
+        {
+            float high = Math.Max(left.z, right.z);
+            float side = Math.Max(Math.Abs(left.x), Math.Abs(right.x));
+            float far = Math.Max(left.y, right.y);
+            float relaxed = (1f - VrArmBend.Ramp(high, 0.10f, 0.30f))
+                * (1f - VrArmBend.Ramp(Math.Max(Math.Abs(left.y), Math.Abs(right.y)), 0.20f, 0.40f))
+                * (1f - VrArmBend.Ramp(side, 0.35f, 0.55f));
+            float guard = VrArmBend.Ramp(Math.Min(left.y, right.y), 0.02f, 0.18f)
+                * (1f - VrArmBend.Ramp(side, 0.28f, 0.42f))
+                * (1f - VrArmBend.Ramp(far, 0.55f, 0.75f))
+                * (1f - VrArmBend.Ramp(high, 0.60f, 0.85f));
+            float head = Math.Max(-Rad(15f), Math.Min(Rad(15f), headYaw));
+            Vec3 midpoint = (left + right) * 0.5f;
+            // Hands behind the waist cannot turn the torso through a half turn.
+            float hands = 0.5f * (float)Math.Atan2(-midpoint.x, Math.Max(0.10f, midpoint.y));
+            return relaxed * head + (1f - relaxed) * (guard * head * 0.2f + (1f - guard) * hands);
+        }
+
+        /// <summary>The upper chest's turn relative to the body; disabling it
+        /// leaves the head and the agent's own facing independent.</summary>
+        internal static float ChestYaw(Mat3 er, float headYaw, bool mounted, float dt,
+                                       Vec3 left, Vec3 right, bool tracked)
+        {
+            if (!ChestFollowsHead)
+            {
+                _haveChest = false;
+                return 0f;
+            }
+            float limit = mounted ? ChestYawMounted : ChestYawFoot;
+            float target = tracked ? HandChestYaw(headYaw, left, right) : 0f;
+            if (mounted)
+            {
+                float room = YawOf(Relative(er, VrCameraDriver.RoomRotation));
+                Mat3 toRoom = Yaw(-room);
+                target = room + (tracked ? HandChestYaw(Wrap(headYaw - room),
+                    toRoom.TransformToParent(left), toRoom.TransformToParent(right)) : 0f);
+            }
+            target = Math.Max(-limit, Math.Min(limit, target));
+            return Math.Max(-limit, Math.Min(limit, WeightedYaw(er, target, dt, mounted)));
+        }
+
+        /// <summary>TEST 447: the chest's target yaw off the entity, followed
         /// with weight. Smoothed in the ROOM's frame: a stick turn (or a horse, when
         /// the room turns with it) turns head and room together and must not drag the
         /// chest, and the body's own catch-up turn (VrHeadAim) turns the entity, not
-        /// the room, so it must not swing the chest either.</summary>
-        private static float WeightedYaw(Mat3 er, float headYaw, float dt)
+        /// the room, so it must not swing the chest either. Mounted, smooth the
+        /// bounded body angle so crossing behind the saddle cannot wrap the chest.</summary>
+        private static float WeightedYaw(Mat3 er, float yaw, float dt, bool mounted)
         {
+            bool switched = _chestMounted != mounted;
+            _chestMounted = mounted;
             if (WeightS <= 0f)
             {
                 _haveChest = false;
-                return headYaw;
+                return yaw;
             }
 
-            float room = YawOf(Relative(er, VrCameraDriver.RoomRotation));   // the room in the entity's axes
-            float target = Wrap(headYaw - room);                               // the head in the room
+            float room = mounted ? 0f : YawOf(Relative(er, VrCameraDriver.RoomRotation));
+            float target = mounted ? yaw : Wrap(yaw - room);
             if (!_haveChest)
             {
                 _chestYaw = target;
                 _chestYawV = 0f;
                 _haveChest = true;
             }
-
-            _chestYaw = Wrap(Spring(_chestYaw, ref _chestYawV, _chestYaw + Wrap(target - _chestYaw), WeightS, dt));
-            _chestLagMax = Math.Max(_chestLagMax, Math.Abs(Wrap(target - _chestYaw)));
-            return Wrap(_chestYaw + room);
-        }
-
-        /// <summary>TEST 447: the trunk's bend follows with half the chest's weight.
-        /// The lean (dir x bend, entity xy) is what is smoothed, so a bend that
-        /// changes direction passes through upright instead of flipping.</summary>
-        private static void WeightedBend(ref float bend, ref Vec3 dir, float dt)
-        {
-            float tx = dir.x * bend, ty = dir.y * bend;
-            if (WeightS <= 0f || !_haveLean)
+            else if (switched)
             {
-                _leanX = tx;
-                _leanY = ty;
-                _leanVX = _leanVY = 0f;
-                _haveLean = WeightS > 0f;
-                return;
+                // TEST 1435: mounting or landing, the chest carries on from where it was
+                // drawn (now in the new frame) instead of snapping to the new target.
+                _chestYaw = mounted ? _chestOut : Wrap(_chestOut - room);
+                _chestYawV = 0f;
             }
 
-            float t = WeightS * 0.5f;
-            _leanX = Spring(_leanX, ref _leanVX, tx, t, dt);
-            _leanY = Spring(_leanY, ref _leanVY, ty, t, dt);
-            float len = (float)Math.Sqrt(_leanX * _leanX + _leanY * _leanY);
-            bend = len;
-            if (len > 1e-5f)
-                dir = new Vec3(_leanX / len, _leanY / len, 0f, -1f);
+            _chestYaw = Spring(_chestYaw, ref _chestYawV,
+                mounted ? target : _chestYaw + Wrap(target - _chestYaw), WeightS, dt);
+            if (!mounted)
+                _chestYaw = Wrap(_chestYaw);
+            _chestLagMax = Math.Max(_chestLagMax, Math.Abs(Wrap(target - _chestYaw)));
+            return _chestOut = mounted ? _chestYaw : Wrap(_chestYaw + room);
         }
 
-        private static bool _haveLean;
         private static float _shiftMax;
         private static readonly bool StepDraw = VrConfig.Bool("body_step_draw", true);   // TEST 451
 
@@ -572,6 +695,15 @@ namespace BannerlordVR.VR
             else if (a < -Math.PI)
                 a += Tau;
             return a;
+        }
+
+        /// <summary>The chest follows horizontal head travel even when the hips
+        /// must move to keep the spine within its backward-lean cap.</summary>
+        internal static Vec3 FollowChest(Vec3 b, Vec3 c, float maxBack, out Vec3 shift)
+        {
+            Vec3 capped = CapLean(b, c, maxBack);
+            shift = new Vec3(c.x - capped.x, c.y - capped.y, 0f, -1f);
+            return capped + shift;
         }
 
         /// <summary>TEST 383: the spine chord b -> c tipped forward to at most
@@ -639,19 +771,42 @@ namespace BannerlordVR.VR
         // ---- the legs and TEST 354's feet ----------------------------------------
 
         private static bool Leg(Skeleton skeleton, VrLegChain leg, int i, MatrixFrame pA, MatrixFrame p,
-                                MatrixFrame agentFrame, bool idle, Vec3 shift)
+                                MatrixFrame agentFrame, bool idle, Vec3 shift, bool water, bool standing)
         {
             if (!leg.Valid)
                 return false;
 
-            MatrixFrame thighA = skeleton.GetBoneEntitialFrameWithIndex(leg.Thigh);
-            MatrixFrame footA = skeleton.GetBoneEntitialFrameWithIndex(leg.Foot);
+            MatrixFrame thighA = skeleton.SafeGetBoneEntitialFrameWithIndex(leg.Thigh);
+            MatrixFrame footA = skeleton.SafeGetBoneEntitialFrameWithIndex(leg.Foot);
+            if (standing && !water)
+            {
+                _footRest[i] = pA.TransformToLocalNonOrthogonal(footA);
+                _haveFootRest[i] = true;
+            }
             footA.origin += shift;      // TEST 451: the feet go with the drawn body
             Vec3 hip = p.TransformToParent(pA.TransformToLocalNonOrthogonal(thighA).origin);
 
-            MatrixFrame foot = FootTarget(_feet[i], _feet[1 - i], leg, footA, hip, agentFrame, idle);
+            // TEST 1024 ("when I dive my feet twist in front of me"): the swim
+            // animation pitches the body head-down, and the legs reached from our
+            // upright hips to its feet - up past the face. In water the feet hang
+            // under the hips as they last stood idle on land.
+            MatrixFrame foot;
+            if (water)
+            {
+                _feet[i].Planted = _feet[i].Stepping = false;
+                foot = footA;
+                if (_haveFootRest[i])
+                    foot = p.TransformToParent(_footRest[i]);
+                else
+                    foot.origin = new Vec3(hip.x, hip.y, hip.z - 0.9f * (leg.ThighLen + leg.CalfLen), -1f);
+            }
+            else
+                foot = FootTarget(_feet[i], _feet[1 - i], leg, footA, hip, agentFrame, idle);
             return VrBodyIk.SolveLeg(skeleton, leg, p, hip, foot);
         }
+
+        private static readonly MatrixFrame[] _footRest = new MatrixFrame[2];
+        private static readonly bool[] _haveFootRest = new bool[2];
 
         /// <summary>Where this foot goes: the animation's, blended toward a foot
         /// planted in the WORLD while the stick is idle. z always follows the
@@ -760,9 +915,15 @@ namespace BannerlordVR.VR
             square.rotation = Sc(_restPelvis, chain.KP);
             Vec3 now = UprightEye(square, chain);
             Vec3 head = UprightHead(square, chain);
-            if (!_haveNeutral || _neutralSkeleton != skeleton.Pointer || _recapture)
+            // TEST 1431: the first standing point after a dismount is taken on the
+            // landing frame (0.24 m ahead against 0.12 standing); it is taken once more
+            // after half a second of calm, and the camera eases onto it (NeutralVersion).
+            bool settle = _settleNeutral && _calmSeconds >= 0.5f;
+            if (!_haveNeutral || _neutralSkeleton != skeleton.Pointer || _recapture || settle)
             {
                 _recapture = false;
+                _settleNeutral &= !settle;
+                NeutralVersion++;
                 _neutral = now;
                 _neutralFromHips = now - pA.origin;
                 _headFromHips = head - pA.origin;
@@ -784,13 +945,33 @@ namespace BannerlordVR.VR
             _calmSeconds += dt;
         }
 
-        private static bool _recapture;
+        private static bool _recapture, _settleNeutral;
+
+        // TEST 1435: the landing blend (see Apply).
+        private static readonly float LandBlendS = Math.Max(0f, VrConfig.Float("mount_land_blend_s", 0.5f));
+        private static MatrixFrame _lastPWorld, _blendFromWorld;
+        private static bool _haveLastP, _blendWasMounted;
+        private static int _blendNeutral;
+        private static float _blendT = float.MaxValue;
+        private static float _chestOut;
+
+        /// <summary>TEST 1431: bumped on every standing-point capture, so the camera's
+        /// seam can ease the move instead of jumping.</summary>
+        internal static int NeutralVersion { get; private set; }
+
+        /// <summary>TEST 1439: when the last dismount handed over to the standing body
+        /// (Stopwatch ticks), 0 before any.</summary>
+        internal static long LandedAt { get; private set; }
+
+        /// <summary>TEST 973: the calm riding posture has been taken (TEST 414).</summary>
+        internal static bool SaddleCaptured => _haveSaddle;
 
         /// <summary>TEST 389: an F10 / panel recentre - "this is my stance": the
         /// standing point is taken again on the next calm frame with both feet down.</summary>
         internal static void Recapture()
         {
             _recapture = true;
+            _torsoMount = null;
             _haveSaddle = false;
             _saddleCalm = 0f;   // TEST 661: a fresh 0.5 s of calm, not the last capture's
         }
@@ -864,6 +1045,23 @@ namespace BannerlordVR.VR
 
             _leanClamped++;
             return lean * (LeanMax / len);
+        }
+
+        /// <summary>TEST 1430: the engine's Mount or Dismount action is playing.</summary>
+        internal static bool MountingNow(Agent agent) => Mounting(agent, 0) || Mounting(agent, 1);
+
+        /// <summary>TEST 1444: a Dismount action plays on either channel.</summary>
+        internal static bool DismountPlaying(Agent agent)
+        {
+            try
+            {
+                return agent.GetCurrentActionType(0) == Agent.ActionCodeType.Dismount
+                       || agent.GetCurrentActionType(1) == Agent.ActionCodeType.Dismount;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
         }
 
         private static bool Mounting(Agent agent, int channel)
@@ -949,7 +1147,7 @@ namespace BannerlordVR.VR
             float k = Math.Max(1e-3f, er.s.Length);
             er.Orthonormalize();
             Vec3 dev = er.TransformToLocal(camWorld - vf.origin) * (1f / k)
-                       - skeleton.GetBoneEntitialFrameWithIndex((sbyte)_pelvisBone).origin;
+                       - skeleton.SafeGetBoneEntitialFrameWithIndex((sbyte)_pelvisBone).origin;
             if (!_haveSaddleCam)
             {
                 _saddleCamBase = dev;
@@ -978,18 +1176,36 @@ namespace BannerlordVR.VR
                 return false;
 
             // Mounted IK leaves the pelvis untouched; reading it cannot feed our head pose back.
-            Vec3 pelvis = skeleton.GetBoneEntitialFrameWithIndex((sbyte)_pelvisBone).origin;
+            Vec3 pelvis = skeleton.SafeGetBoneEntitialFrameWithIndex((sbyte)_pelvisBone).origin;
             eye = visuals.GetFrame().TransformToParent(pelvis + _saddleBase);
             return true;
         }
 
-        internal static Vec3 RenderedEyeTarget(MatrixFrame body, Vec3 eyeWorld) =>
-            body.TransformToLocalNonOrthogonal(eyeWorld);
+        internal static Vec3 RenderedEyeTarget(MatrixFrame body, Vec3 eyeWorld, Vec3 cameraOffsetWorld) =>
+            body.TransformToLocalNonOrthogonal(eyeWorld - cameraOffsetWorld);
+
+        private static void StabilizeMountedTorso(Agent mount, MatrixFrame body, Vec3 neutralEyeWorld,
+                                                  ref Chain chain, ref Vec3 spineBase)
+        {
+            Mat3 heading = VrMath.YawOnly(body.rotation);
+            if (_torsoMount != mount)
+            {
+                _torsoMount = mount;
+                _saddleChain = chain;
+                _saddleSpineOffset = heading.TransformToLocal(body.TransformToParent(spineBase) - neutralEyeWorld);
+            }
+            // The animated pelvis remains the real parent; the spine counters its stride.
+            chain = _saddleChain;
+            spineBase = body.TransformToLocalNonOrthogonal(neutralEyeWorld + heading.TransformToParent(_saddleSpineOffset));
+        }
 
         private static Vec3 _saddleBase, _saddleCamBase;
         private static bool _haveSaddle, _haveSaddleCam;
         private static int _saddleMount = -1, _pelvisBone = -1;
         private static float _saddleCalm, _leanMax, _camLeanMax;
+        private static Agent _torsoMount;
+        private static Chain _saddleChain;
+        private static Vec3 _saddleSpineOffset;
 
         /// <summary>TEST 389: the eyes from the head's pivot (the head bone) with
         /// the head level, in the body's axes (x right, y forward, z up), world
@@ -1005,8 +1221,8 @@ namespace BannerlordVR.VR
         internal static bool FeetDown(Skeleton skeleton, VrLegChain left, VrLegChain right)
         {
             return left.Valid && right.Valid
-                   && Math.Abs(skeleton.GetBoneEntitialFrameWithIndex(left.Foot).origin.z) < FeetDownM
-                   && Math.Abs(skeleton.GetBoneEntitialFrameWithIndex(right.Foot).origin.z) < FeetDownM;
+                   && Math.Abs(skeleton.SafeGetBoneEntitialFrameWithIndex(left.Foot).origin.z) < FeetDownM
+                   && Math.Abs(skeleton.SafeGetBoneEntitialFrameWithIndex(right.Foot).origin.z) < FeetDownM;
         }
 
         private const float FeetDownM = 0.40f;
@@ -1025,12 +1241,24 @@ namespace BannerlordVR.VR
         /// until neither channel plays Mount/Dismount and both feet are down (384b:
         /// never a timer alone). A fall from a dying horse plays no Dismount and may
         /// land anywhere, so 3 s ends it regardless.</summary>
-        private static void TrackSaddle(Agent agent, bool feetDown)
+        // TEST 1444: "it snaps then glides". The trace (TEST 1443) showed it in all three
+        // dismounts: ~1.21 s in, still in the Dismount action, the animation's eye jumps
+        // 58-74 cm (hips 24) in one frame, and the view riding it (TEST 1434) jumps the
+        // next. A jump that size is the hand-over: the standing body takes over on that
+        // frame (its hips blend from where they were drawn, TEST 1435) and the view
+        // glides from where it was, so the pop is never drawn or followed.
+        private static readonly float DismountPopM = Math.Max(0f, VrConfig.Float("dismount_pop_m", 0.30f));
+        private const float DismountPopAfterS = 0.6f;     // TEST 1445: never the animation's start
+        private static Vec3 _holdEye;
+        private static bool _haveHoldEye;
+
+        private static void TrackSaddle(Agent agent, bool feetDown, Vec3 animEye)
         {
             if (!DismountHold || agent.HasMount)
             {
                 _saddleHold = DismountHold && agent.HasMount;
                 _offAt = 0;
+                _haveHoldEye = false;
                 return;
             }
 
@@ -1041,7 +1269,18 @@ namespace BannerlordVR.VR
             if (_offAt == 0)
                 _offAt = now;
             float off = (float)((now - _offAt) / (double)System.Diagnostics.Stopwatch.Frequency);
-            bool done = feetDown && !Mounting(agent, 0) && !Mounting(agent, 1) && !Falling(agent);
+            float pop = _haveHoldEye ? (animEye - _holdEye).Length : 0f;
+            _holdEye = animEye;
+            _haveHoldEye = true;
+            // TEST 1445: "dismounting while looking 90 deg to the side puts me inside the
+            // horse". The animation's FIRST frame also jumps (0.36-0.46 m: the look turn
+            // on the saddled head dropping), and the hand-over then came 0.01 s in, the
+            // agent still on the horse. The real pop came at 1.21 s in every dismount.
+            bool popped = DismountPopM > 0f && pop > DismountPopM && off >= DismountPopAfterS && DismountPlaying(agent);
+            if (popped)
+                VrLog.Info("TEST 1444: the dismount animation's eye jumped " + F(pop) + " m in one frame (feet "
+                           + (feetDown ? "down" : "up") + ") - the standing body takes over now (dismount_pop_m).");
+            bool done = popped || (feetDown && !Mounting(agent, 0) && !Mounting(agent, 1) && !Falling(agent));
             // TEST 780: a fall and its get-up outlast 3 s; the view rides them on the
             // game's camera (as in the saddle) rather than standing up before the body.
             if (!done && (off < DismountHoldMaxS || (off < FallHoldMaxS && Falling(agent))))
@@ -1049,6 +1288,9 @@ namespace BannerlordVR.VR
 
             _saddleHold = false;
             _offAt = 0;
+            _haveHoldEye = false;
+            _settleNeutral = !_haveNeutral;     // TEST 1431: a landing-frame standing point gets one settle
+            LandedAt = System.Diagnostics.Stopwatch.GetTimestamp();     // TEST 1439: room scale glides the first step
             VrLog.Info("TEST 449: dismount handed over to the standing body after " + F(off) + " s ("
                        + (done ? "the animation is done and the feet are down" : "timed out")
                        + "); the view glides onto the standing point (anchor_seam_s).");
@@ -1076,6 +1318,49 @@ namespace BannerlordVR.VR
 
         /// <summary>TEST 352b: the camera's anchor on foot, in the world - false
         /// until a body has been seen, or mounted.</summary>
+        /// <summary>TEST 1434: the animation's own eye - the head the character is drawn
+        /// with, root lift included, read before any of our writes - in the world. The
+        /// engine's first-person camera is built off the rider without the root's lift
+        /// (TEST 206: ~0.9 m low), so through a mount or dismount it sat inside the
+        /// horse and pulled the head-driven body in with it. False when stale.</summary>
+        internal static bool TryAnimEyeWorld(Agent agent, out Vec3 world)
+        {
+            world = Vec3.Zero;
+            MBAgentVisuals visuals = agent?.AgentVisuals;
+            if (_animEyeAt == 0L || visuals == null || !visuals.IsValid()
+                || visuals.GetSkeleton()?.Pointer != _animEyeSkeleton
+                || System.Diagnostics.Stopwatch.GetTimestamp() - _animEyeAt > System.Diagnostics.Stopwatch.Frequency / 10)
+                return false;
+            world = visuals.GetFrame().TransformToParent(_animEye);
+            return true;
+        }
+
+        /// <summary>TEST 1436: once per push, whether the drawn frame is mirrored and how
+        /// far the orthonormal conversion (TEST 1435) was from the drawn one.</summary>
+        private static void LogPushFrame(MatrixFrame frame, Mat3 er, float k, Vec3 world, Vec3 local)
+        {
+            if (world.LengthSquared < 1e-4f)
+            {
+                _pushLogged = false;
+                return;
+            }
+            if (_pushLogged)
+                return;
+            _pushLogged = true;
+            Mat3 r = frame.rotation;
+            float det = Vec3.DotProduct(Vec3.CrossProduct(r.s, r.f), r.u);
+            Vec3 old = er.TransformToLocal(world) * (1f / k);
+            VrLog.Info("TEST 1436: transition push " + F(world.Length) + " m; the drawn frame is "
+                       + (det < 0f ? "MIRRORED" : "not mirrored") + " (det " + F(det) + "); drawn-frame push ("
+                       + F(local.x) + ", " + F(local.y) + ", " + F(local.z) + ") vs 1435's (" + F(old.x) + ", "
+                       + F(old.y) + ", " + F(old.z) + ").");
+        }
+
+        private static bool _pushLogged;
+        private static Vec3 _animEye;
+        private static UIntPtr _animEyeSkeleton = UIntPtr.Zero;
+        private static long _animEyeAt;
+
         internal static bool TryNeutralEyeWorld(Agent agent, out Vec3 world)
         {
             world = Vec3.Zero;
@@ -1130,16 +1415,17 @@ namespace BannerlordVR.VR
                 return;
 
             _rested = skeleton.Pointer;
-            _haveChest = _haveLean = false;    // TEST 447: a new body starts square under the head
-            _restPelvis = Ortho(skeleton.GetBoneEntitialRestFrame(spine.Pelvis, false).rotation);
-            MatrixFrame s = skeleton.GetBoneEntitialRestFrame(spine.Spine, false);
-            MatrixFrame s1 = skeleton.GetBoneEntitialRestFrame(spine.Spine1, false);
-            MatrixFrame s2 = skeleton.GetBoneEntitialRestFrame(spine.Spine2, false);
+            _torsoMount = null;
+            _haveChest = false;    // TEST 447: a new body starts square under the head
+            _restPelvis = Ortho(skeleton.SafeGetBoneEntitialRestFrame(spine.Pelvis, false).rotation);
+            MatrixFrame s = skeleton.SafeGetBoneEntitialRestFrame(spine.Spine, false);
+            MatrixFrame s1 = skeleton.SafeGetBoneEntitialRestFrame(spine.Spine1, false);
+            MatrixFrame s2 = skeleton.SafeGetBoneEntitialRestFrame(spine.Spine2, false);
             _restSpine = Ortho(s.rotation);
             _restSpine1 = Ortho(s1.rotation);
             _restSpine2 = Ortho(s2.rotation);
-            _restNeck = Ortho(skeleton.GetBoneEntitialRestFrame(spine.Neck, false).rotation);
-            _restHead = Ortho(skeleton.GetBoneEntitialRestFrame(spine.Head, false).rotation);
+            _restNeck = Ortho(skeleton.SafeGetBoneEntitialRestFrame(spine.Neck, false).rotation);
+            _restHead = Ortho(skeleton.SafeGetBoneEntitialRestFrame(spine.Head, false).rotation);
             _restChord = Unit(s2.origin - s.origin);
             _restCurve = VrArmBend.Perp(s1.origin - s.origin, _restChord);
             if (_restCurve.LengthSquared < 1e-6f)
@@ -1261,6 +1547,42 @@ namespace BannerlordVR.VR
             return dt <= 0f || dt > 0.25f ? 1f / 90f : dt;
         }
 
+        // TEST 1443: per-frame trace of the drawn body through a dismount and the 2 s
+        // after its hand-over - which part jumps on landing ("my body still snaps").
+        // d* = this frame's move in the world, cm: P drawn hips, E drawn eye, V the
+        // view's eye, A the agent. ponytail: diagnostic, delete once the snap is found.
+        private static Vec3 _trP, _trE, _trV, _trA;
+        private static bool _trOn;
+        private static long _trStart;
+
+        private static void LandTrace(Agent agent, bool mounted, MatrixFrame agentFrame, Vec3 eyeLocal, Vec3 shift,
+                                      Vec3 push)
+        {
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            bool on = (mounted && !agent.HasMount && MountingNow(agent))
+                      || (!mounted && LandedAt != 0L && now - LandedAt < 2L * System.Diagnostics.Stopwatch.Frequency);
+            Vec3 P = _lastPWorld.origin, E = agentFrame.TransformToParent(eyeLocal);
+            Vec3 V = VrCameraDriver.HeadFrame.origin, A = agent.Position;
+            if (on && !_trOn)
+            {
+                _trStart = now;
+                VrLog.Info("TEST 1443: dismount trace - t s, M mounted, d* cm moved this frame (P drawn hips, E drawn eye, "
+                           + "V view eye, A agent), E-V cm drawn eye off the view, push cm, shift cm, blend s, plant.");
+            }
+            if (on && _trOn)
+            {
+                float c = 100f;
+                VrLog.Info(string.Format(CultureInfo.InvariantCulture,
+                    "TEST 1443 t {0:F3} M {1} dP {2:F1} dE {3:F1} dV {4:F1} dA {5:F1} E-V {6:F1} push {7:F1} shift {8:F1} blend {9:F2} plant {10:F2}",
+                    (now - _trStart) / (double)System.Diagnostics.Stopwatch.Frequency, mounted ? 1 : 0,
+                    (P - _trP).Length * c, (E - _trE).Length * c, (V - _trV).Length * c, (A - _trA).Length * c,
+                    (E - V + VrCameraDriver.HeadOffsetWorld).Length * c, push.Length * c, shift.Length * c,
+                    Math.Min(_blendT, 9f), _plantWeight));
+            }
+            _trOn = on;
+            _trP = P; _trE = E; _trV = V; _trA = A;
+        }
+
         private static void Trace(bool mounted)
         {
             if (!_logged)
@@ -1290,7 +1612,7 @@ namespace BannerlordVR.VR
                                     + "; TEST 441 clamped to " + F(LeanMax) + " m on " + _leanClamped + " frame(s)"
                                     + (_haveSaddle ? "" : " (no calm capture yet)") : "")
                        + "; camel rendered-eye error max " + F(_camelEyeMax) + " m"
-                       + "; TEST 447 chest lagged the head by up to " + F(_chestLagMax * 57.2958f) + " deg (weight "
+                       + "; TEST 447 chest lagged its turn target by up to " + F(_chestLagMax * 57.2958f) + " deg (weight "
                        + F(WeightS) + " s); TEST 451 body drawn up to " + F(_shiftMax) + " m under a head the step had not reached.");
             _chestLagMax = 0f;
             _camelEyeMax = 0f;
@@ -1318,7 +1640,11 @@ namespace BannerlordVR.VR
         {
             _camelEyeMax = 0f;
             _rested = UIntPtr.Zero;
+            _torsoMount = null;
             _haveNeutral = false;
+            _settleNeutral = false;
+            _haveLastP = _blendWasMounted = false;      // TEST 1435
+            _blendT = float.MaxValue;
             _haveSaddle = false;
             _saddleCalm = 0f;   // TEST 661: else the next battle captures on its spawn frame
             _saddleMount = -1;
@@ -1326,7 +1652,7 @@ namespace BannerlordVR.VR
             _recapture = false;
             _saddleHold = false;
             _offAt = 0;
-            _haveChest = _haveLean = false;
+            _haveChest = false;
             _neutralSkeleton = UIntPtr.Zero;
             _logged = false;
             _plantWeight = 0f;

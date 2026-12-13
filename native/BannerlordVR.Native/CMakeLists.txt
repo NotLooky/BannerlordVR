@@ -50,9 +50,9 @@ option(BVR_ENABLE_OPENXR "Link the OpenXR loader and build the real session" ${B
 
 # Say which one is being built, every configure, so it is never a surprise.
 if(BVR_ENABLE_OPENXR)
-    message(STATUS "BannerlordVR.Native: building WITH OpenXR (0.2.7-openxr)")
+    message(STATUS "BannerlordVR.Native: building WITH OpenXR (0.3.5-openxr)")
 else()
-    message(STATUS "BannerlordVR.Native: building the STUB (0.2.7-stub)")
+    message(STATUS "BannerlordVR.Native: building the STUB (0.3.5-stub)")
 endif()
 
 # The OpenXR/D3D sources only compile when the submodules are present, so a
@@ -62,11 +62,15 @@ if(BVR_ENABLE_OPENXR)
     list(APPEND BVR_SOURCES
         src/bvr_config.cpp
         src/bvr_crash.cpp
+        src/cascade_cache.cpp
         src/bvr_log.cpp
         src/d3d_hooks.cpp
+        src/finger_skin.cpp
         src/frame_map.cpp
         src/ngx_hook.cpp
+        src/quad_compose.cpp
         src/stereo_dup.cpp
+        src/stereo_shadow.cpp
         src/stereo_perf.cpp
         src/vr_sharpen.cpp
         src/vrs.cpp

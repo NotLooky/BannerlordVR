@@ -205,7 +205,7 @@ namespace BannerlordVR.VR.Physics
                 int children = entity?.ChildCount ?? 0;
                 for (int c = 0; c < children; c++)
                 {
-                    GameEntity child = entity.GetChild(c);
+                    GameEntity child = entity.SafeGetChild(c);
                     if (child == null) continue;
                     if (!_logged) names.Append(" [child ").Append(child.Name).Append(']');
                     for (int i = 0; i < child.MultiMeshComponentCount; i++)
@@ -216,9 +216,9 @@ namespace BannerlordVR.VR.Physics
                         if (mesh != null && name.StartsWith(helmet, StringComparison.OrdinalIgnoreCase)) { mesh.SetVisibilityMask((VisibilityMaskFlags)0); hidden++; }
                     }
                 }
-                int onBone = skeleton.GetBoneComponentCount(head);
+                int onBone = skeleton.SafeGetBoneComponentCount(head);
                 for (int i = 0; i < onBone; i++)
-                    if (skeleton.GetBoneComponentAtIndex(head, i) is MetaMesh mesh)
+                    if (skeleton.SafeGetBoneComponentAtIndex(head, i) is MetaMesh mesh)
                     {
                         if (!_logged) names.Append(" [head bone] ").Append(mesh.GetName());
                         mesh.SetVisibilityMask((VisibilityMaskFlags)0); hidden++;

@@ -148,11 +148,23 @@ namespace BannerlordVR.Patches
                 }
             }
 
-            if (!VrMelee.Enabled || !VrMelee.InstantStrike || attacker == null)
+            if (attacker == null)
                 return true;
 
             Mission mission = Mission.Current;
             if (mission == null || attacker != mission.MainAgent)
+                return true;
+
+            // TEST 1522: our kick is the kick - the engine's own leg collision for
+            // the same press is dropped, so it cannot land twice.
+            if (collisionData.IsAlternativeAttack && VrPhysicalCombat.KickOwned)
+            {
+                hitParticleResultData.Reset();
+                colReaction = MeleeCollisionReaction.ContinueChecking;
+                return false;
+            }
+
+            if (!VrMelee.Enabled || !VrMelee.InstantStrike)
                 return true;
 
             long since = Stopwatch.GetTimestamp() - VrMelee.LastSwingAt;

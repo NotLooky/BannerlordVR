@@ -77,8 +77,8 @@ namespace BannerlordVR.VR.Physics
                 Perf.Mark("limb_bones");
                 // The helmet flies before the head is folded away.
                 if (kind == SliceJoint.Neck && bvr_skeleton_bone_record(skeleton.Pointer, bone, Buffer, RecordBytes) == RecordBytes)
-                    SeveredProp.ThrowHelmet(agent, skeleton.GetBoneEntitialFrameWithIndex(bone), RestFrame(),
-                        skeleton.GetBoneEntitialFrameWithIndex(parent).origin);
+                    SeveredProp.ThrowHelmet(agent, skeleton.SafeGetBoneEntitialFrameWithIndex(bone), RestFrame(),
+                        skeleton.SafeGetBoneEntitialFrameWithIndex(parent).origin);
                 Perf.Mark("helmet_prop");
                 if (kind == SliceJoint.Neck) HelmetHide.Hide(agent, bone);
                 Perf.Mark("helmet_hide");
@@ -94,8 +94,8 @@ namespace BannerlordVR.VR.Physics
                 _mission = Mission.Current;
                 Cuts.Add(new Cut { Agent = agent, Skeleton = skeleton, Kind = kind, Root = bone, Parent = parent,
                     Grandparent = skeleton.GetParentBoneIndex(parent), Bones = bones.ToArray(), Started = now, Until = now + HoldSeconds });
-                PhysicsLog.Info("LIMB_TUCK begin agent=" + agent.Index + " joint=" + kind + " root=" + skeleton.GetBoneName(bone) +
-                    " onto=" + skeleton.GetBoneName(parent) + " bones=" + bones.Count);
+                PhysicsLog.Info("LIMB_TUCK begin agent=" + agent.Index + " joint=" + kind + " root=" + skeleton.SafeGetBoneName(bone) +
+                    " onto=" + skeleton.SafeGetBoneName(parent) + " bones=" + bones.Count);
             }
             catch (Exception ex) { Fail("begin", ex); }
         }
@@ -184,7 +184,7 @@ namespace BannerlordVR.VR.Physics
             cut.Samples++;
             if (now < cut.NextLog) return;
             cut.NextLog = now + .3f;
-            MatrixFrame e = cut.Skeleton.GetBoneEntitialFrameWithIndex(cut.Root);
+            MatrixFrame e = cut.Skeleton.SafeGetBoneEntitialFrameWithIndex(cut.Root);
             Vec3 world = cut.Agent.AgentVisuals.GetGlobalFrame().TransformToParent(e).origin;
             var sb = new System.Text.StringBuilder();
             for (int b = 0; b < 16; b++) sb.Append(' ').Append((b * 16).ToString("x2")).Append(':').Append(cut.Moved[b].ToString("F3", CultureInfo.InvariantCulture));
@@ -200,7 +200,7 @@ namespace BannerlordVR.VR.Physics
         private static void CheckLayout(Cut cut)
         {
             _layoutChecked = true;
-            MatrixFrame e = cut.Skeleton.GetBoneEntitialFrameWithIndex(cut.Root);
+            MatrixFrame e = cut.Skeleton.SafeGetBoneEntitialFrameWithIndex(cut.Root);
             _layoutOk = Read(cut, cut.Root, out Pose root) && (root.P - e.origin).Length < Tolerance &&
                 Math.Abs(root.W * root.W + root.X * root.X + root.Y * root.Y + root.Z * root.Z - 1) < .01f;
             PhysicsLog.Info("LIMB_TUCK layout " + (_layoutOk ? "matches" : "does not match: folding off"));

@@ -19,6 +19,8 @@
 #include <cstdio>
 #include <atomic>
 #include <mutex>
+#include <string>
+#include <vector>
 
 namespace bvr {
 namespace {
@@ -70,6 +72,20 @@ struct OverlayState
     std::mutex settingsLock;
     OverlaySettings settings;
     bool settingsChanged = false;
+
+    /* The Calibration tool's "Any item" list: every weapon and shield, sent
+       once per mission by the game thread, drawn by the render thread.
+       itemPick is the list index clicked, taken by managed (-1 none). */
+    std::mutex itemsLock;
+    std::vector<std::string> itemNames;
+    std::vector<std::string> itemCats;
+    std::vector<std::vector<int>> catItems;
+    int itemCatShown = 0;
+    int itemRow = -1;   /* the last pick's row in the shown category */
+    std::atomic<int> itemPick{ -1 };
+
+    /* The Calibration tool tab was the one drawn, for PgUp / PgDn. */
+    std::atomic<bool> toolTabShown{ false };
 
     LARGE_INTEGER lastTick{};
     LARGE_INTEGER frequency{};
@@ -318,6 +334,8 @@ float elapsed_seconds()
  * lines, so rewording one never means re-breaking a paragraph.
  * ------------------------------------------------------------------------ */
 const ImVec4 kWarn{ 1.0f, 0.80f, 0.25f, 1.0f };
+
+static bool holster_mode_combo(const char* id, OverlaySettings& local);  /* TEST 1108 */
 
 void hint(const char* text)
 {
@@ -612,6 +630,14 @@ void build_display_ui(OverlaySettings& local, bool& changed)
 
     section("Battle HUD");
 
+    bool battleChat = local.battleChat != 0;
+    if (ImGui::Checkbox("Chat in battles", &battleChat))
+    {
+        local.battleChat = battleChat ? 1 : 0;
+        changed = true;
+    }
+    hint("Show the chat log during combat and deployment. Campaign and town chat use the game's setting.");
+
     bool uiShow = local.uiShow != 0;
     if (ImGui::Checkbox("Show HUD", &uiShow))
     {
@@ -680,6 +706,36 @@ void build_display_ui(OverlaySettings& local, bool& changed)
 
     ImGui::EndDisabled();
 
+    /* TEST 1300: the game window, for recording. Not a panel setting: it lives
+       in xr_context and applies at once; managed saves it from the poll. */
+    section("Monitor View");
+    hint("What the game window shows - and what OBS records with Game Capture.");
+    {
+        int32_t eye = 0, aspect = 0, screens = 1;
+        float zoom = 1.0f, smooth = 0.15f;
+        xr_get_monitor_view(&eye, &aspect, &zoom, &smooth, &screens);
+        int e = eye, a = aspect;
+        bool mon = false;
+        ImGui::TextUnformatted("Eye");
+        ImGui::SameLine(0.0f, 40.0f);
+        mon |= ImGui::RadioButton("Left##moneye", &e, 0);
+        ImGui::SameLine(0.0f, 40.0f);
+        mon |= ImGui::RadioButton("Right##moneye", &e, 1);
+        ImGui::TextUnformatted("Shape");
+        ImGui::SameLine(0.0f, 40.0f);
+        mon |= ImGui::RadioButton("16:9##monaspect", &a, 0);
+        ImGui::SameLine(0.0f, 40.0f);
+        mon |= ImGui::RadioButton("Square##monaspect", &a, 1);
+        ImGui::TextUnformatted("Zoom");
+        mon |= slider("##monzoom", &zoom, 1.0f, 2.5f, "x%.2f");
+        bool vrScreens = screens != 0;   /* TEST 1304 */
+        mon |= ImGui::Checkbox("Menus as in VR##monscreens", &vrScreens);
+        hint("On: town menus, the pause menu and the inventory float on black, as in the headset. "
+             "Off: they fill the window, flat.");
+        if (mon)
+            xr_set_monitor_view(e, a, zoom, smooth, vrScreens ? 1 : 0, true);
+    }
+
     /* TEST 551: "Hide my body" / "Show hands only" are off the panel - known
        issues, not fixed yet. hide_body / hands_only still work from the cfg. */
 }
@@ -692,7 +748,7 @@ void build_display_ui(OverlaySettings& local, bool& changed)
 void build_vr_ui(OverlaySettings& local, bool& changed)
 {
     section("Head camera");
-    hint("Moves the view against the body. Your hands move with it, so they stay "
+    hint("Adjusts the camera without moving the torso. Your hands move with the view, so they stay "
          "where you feel them.");
 
     ImGui::TextUnformatted("Height on foot (up / down)");
@@ -704,9 +760,22 @@ void build_vr_ui(OverlaySettings& local, bool& changed)
     if (slider("##headupmounted", &local.headUpMounted, -0.30f, 0.30f, "%.2f m"))
         changed = true;
 
-    ImGui::TextUnformatted("Forward / back");
+    ImGui::TextUnformatted("Forward / back on foot");
     if (slider("##headforward", &local.headForward, -0.30f, 0.30f, "%.2f m"))
         changed = true;
+
+    ImGui::TextUnformatted("Forward / back on a mount");
+    if (slider("##headforwardmounted", &local.headForwardMounted, -0.30f, 0.30f, "%.2f m"))
+        changed = true;
+
+    bool mountedCameraLimited = local.mountedCameraLimited != 0;
+    if (ImGui::Checkbox("Limit mounted camera movement", &mountedCameraLimited))
+    {
+        local.mountedCameraLimited = mountedCameraLimited ? 1 : 0;
+        changed = true;
+    }
+    hint("Limits leaning while riding, including bending down toward the horse. "
+         "Turn off for full, unrestricted head movement as in the public release.");
 
     section("Body turning");
     hint("How far you can turn your head before the body turns with it. "
@@ -739,13 +808,58 @@ void build_vr_ui(OverlaySettings& local, bool& changed)
         changed = true;
     }
 
-    /* TEST 447. TEST 551: the arm length slider (TEST 450) is off the panel -
-       known issues, not fixed yet; arm_length_scale still works from the cfg. */
     section("Your body");
+    bool improvedArmIk = local.improvedArmIk != 0;
+    if (ImGui::Checkbox("Improved arm IK", &improvedArmIk))
+    {
+        local.improvedArmIk = improvedArmIk ? 1 : 0;
+        changed = true;
+    }
+    hint("Off: use the original arm posing. Arm length and dynamic length still work in both modes.");
+    ImGui::TextUnformatted("Base arm length");
+    hint("The fixed arm length, or the base length when dynamic arm length is enabled. Joint limits still apply.");
+    if (slider("##armlength", &local.armScale, 0.80f, 1.30f, "%.2f x"))
+        changed = true;
+
+    bool dynamicArmLength = local.dynamicArmLength != 0;
+    if (ImGui::Checkbox("Dynamic arm length", &dynamicArmLength))
+    {
+        local.dynamicArmLength = dynamicArmLength ? 1 : 0;
+        changed = true;
+    }
+    hint("On: 14 evenly spaced levels from 90% to 103% in 1% steps, waist to raised hands, with smooth transitions. Off: keep the base length at every height.");
+
+    bool chestFollowsHead = local.chestFollowsHead != 0;
+    if (ImGui::Checkbox("Hand-guided upper chest rotation", &chestFollowsHead))
+    {
+        local.chestFollowsHead = chestFollowsHead ? 1 : 0;
+        changed = true;
+    }
+    hint("Hands down: head follows up to 15 degrees. Hands forward: one-fifth response. Wider reaches: turn halfway toward the hands' midpoint. Off: face with the body.");
     ImGui::TextUnformatted("Upper body weight");
-    hint("How slowly the chest follows your head's turns and bends. 0 is instant.");
+    hint("How slowly the chest follows its turning target. Leaning follows immediately. 0 is instant.");
     if (slider("##bodyweight", &local.bodyWeight, 0.0f, 0.60f, "%.2f s"))
         changed = true;
+
+    /* TEST 1090 */
+    bool hideShoulders = local.hideShoulders != 0;
+    if (ImGui::Checkbox("Hide shoulder pads, capes and scarves", &hideShoulders))
+    {
+        local.hideShoulders = hideShoulders ? 1 : 0;
+        changed = true;
+    }
+    hint("Whatever you wear in the shoulders slot is not drawn for you (its shadow stays), so it "
+         "cannot get in your face. Others still see it.");
+
+    /* TEST 1145 */
+    bool farWeaponLod0 = local.farWeaponLod0 != 0;
+    if (ImGui::Checkbox("Far weapons full detail (no green swords)", &farWeaponLod0))
+    {
+        local.farWeaponLod0 = farWeaponLod0 ? 1 : 0;
+        changed = true;
+    }
+    hint("Crafted swords and spears keep their full-detail mesh at any distance. Their low-detail "
+         "versions turn bright green in VR. Off = the game's own detail levels, from the next battle.");
 
     /* TEST 485. */
     section("Hands");
@@ -756,6 +870,19 @@ void build_vr_ui(OverlaySettings& local, bool& changed)
         changed = true;
     }
     hint("Your gloves bend finger by finger and close on what you hold. Off: the game's own hands.");
+    int mainHand = local.leftHanded != 0 ? 1 : 0;
+    ImGui::TextUnformatted("Main hand");
+    ImGui::SameLine(0.0f, 40.0f);
+    if (ImGui::RadioButton("Right##mainhand", &mainHand, 0))
+        changed = true;
+    ImGui::SameLine(0.0f, 40.0f);
+    if (ImGui::RadioButton("Left##mainhand", &mainHand, 1))
+        changed = true;
+    local.leftHanded = mainHand;
+    hint("Where your weapon goes when no hand chose (spawning, keys, the wheel). Whichever hand "
+         "takes a weapon - holster, ground, a catch - holds it; the other gets the shield, and a "
+         "bow or crossbow goes to the hand that took it. Let go of a weapon held in both hands "
+         "and the other hand keeps it.");
 
     section("Controller");
     bool thumbrest = local.dpadThumbrest != 0;
@@ -767,6 +894,14 @@ void build_vr_ui(OverlaySettings& local, bool& changed)
     hint("Quest Touch: rest your left thumb on the thumbrest and push the right stick for the "
          "D-pad. The right stick does not turn the camera while the thumb rests there. "
          "Holding the left stick in works either way.");
+    bool middle = local.middleThumbrest != 0;
+    if (ImGui::Checkbox("Middle mouse: right thumbrest", &middle))
+    {
+        local.middleThumbrest = middle ? 1 : 0;
+        changed = true;
+    }
+    hint("Quest Touch: resting your right thumb on the thumbrest holds the middle mouse "
+         "button down (mouse 3).");
 }
 
 /* --------------------------------------------------------------------------
@@ -934,6 +1069,21 @@ void build_calibration_ui(OverlaySettings& local, bool& changed)
              "recoil, ragdolls and dismemberment. Off: the mod's own physical combat.");
     }
 
+    /* Only meaningful while the physics is ticked: greyed otherwise. */
+    if (local.enemyPhysics >= 0 && local.enemySwingVanillaDeath >= 0)
+    {
+        ImGui::BeginDisabled(local.enemyPhysics != 1);
+        bool vanilla = local.enemySwingVanillaDeath != 0;
+        if (ImGui::Checkbox("Vanilla death on swing kills", &vanilla))
+        {
+            local.enemySwingVanillaDeath = vanilla ? 1 : 0;
+            changed = true;
+        }
+        hint("On: an enemy killed by a swing plays the game's own death animation, no "
+             "ragdoll. A rider always does. Off: a swing's kill falls as a ragdoll.");
+        ImGui::EndDisabled();
+    }
+
     bool toggleGrip = local.gripToggle != 0;
     if (ImGui::Checkbox("Toggle battle grips", &toggleGrip))
     {
@@ -943,27 +1093,14 @@ void build_calibration_ui(OverlaySettings& local, bool& changed)
     hint("Press to hold, press again to release: weapons, two-handed grips, reins "
          "and other battle holds. Bowstrings stay hold-to-draw, release-to-fire.");
 
-    /* Friendly fire (TEST 261). A separate decision from the melee itself:
-       the swings can be on while friends stay un-hittable, which is the
-       default - vanilla's own single-player rule, applied to the mod's hits. */
-    bool friendlyFire = local.friendlyFire != 0;
-    if (ImGui::Checkbox("My swings can hit friends and neutrals", &friendlyFire))
-    {
-        local.friendlyFire = friendlyFire ? 1 : 0;
-        changed = true;
-    }
-    hint("Off: only enemies can be hit (the vanilla rule). On: a physical swing "
-         "lands on anyone - a mission that forbids friendly fire still refuses.");
+    /* Owner 2026-11-06: "Original weapon weight", "My swings can hit friends
+       and neutrals" and "Body holsters" are no longer shown. Their values
+       (originalWeight, friendlyFire, holster) still come from the cfg and
+       pass through untouched. */
 
-    /* Body holsters (TEST 271). */
-    bool holster = local.holster != 0;
-    if (ImGui::Checkbox("Body holsters", &holster))
-    {
-        local.holster = holster ? 1 : 0;
+    /* TEST 1070 / 1108: the holster mode (holsterClassic carries it). */
+    if (holster_mode_combo("##holstermode_vr", local))
         changed = true;
-    }
-    hint("On: trigger over a shoulder or at the left hip draws or puts away a "
-         "weapon, and the trigger no longer attacks. Off: the trigger attacks again.");
 
     /* TEST 645: shield bashing (TEST 642). */
     bool bash = local.ownShieldBash != 0;
@@ -975,6 +1112,36 @@ void build_calibration_ui(OverlaySettings& local, bool& changed)
     hint("On: your weapon stops on your own shield and clangs - bash it. "
          "Off: it passes through your shield.");
 
+    /* TEST 853: the solid world (TEST 830-852). */
+    bool worldCollision = local.worldCollision != 0;
+    if (ImGui::Checkbox("Solid world (hands, weapons, shields)", &worldCollision))
+    {
+        local.worldCollision = worldCollision ? 1 : 0;
+        changed = true;
+    }
+    hint("On: walls, the ground and props stop your hands, weapons and shield, "
+         "and a thrust sinks into soft ground. Off: they pass through everything.");
+
+    /* TEST 1038: the shaft of a two-hander or polearm as a solid body. */
+    bool shafts = local.solidLongShafts != 0;
+    if (ImGui::Checkbox("Solid shafts on two-handed weapons", &shafts))
+    {
+        local.solidLongShafts = shafts ? 1 : 0;
+        changed = true;
+    }
+    hint("On: your hand touches and pushes the whole stick of a two-handed weapon or "
+         "polearm, and the shaft stops on walls and the ground. Off: only its head is solid.");
+
+    /* TEST 1052: a weapon caught in the air - where the hand took it, or its own grip. */
+    bool catchSpot = local.catchKeepsSpot != 0;
+    if (ImGui::Checkbox("Catch keeps the hand's spot", &catchSpot))
+    {
+        local.catchKeepsSpot = catchSpot ? 1 : 0;
+        changed = true;
+    }
+    hint("On: a weapon caught in the air is held where your hand closed on it. "
+         "Off: it goes to its usual grip and alignment.");
+
     ImGui::EndDisabled();
 
     section("Controller");  /* TEST 627: the auto/manual calibration is off the panel */
@@ -982,7 +1149,7 @@ void build_calibration_ui(OverlaySettings& local, bool& changed)
     /* Chosen, not detected: PSVR2 and Quest both report the Touch profile
        through SteamVR. SAME ORDER as ControllerSuffix in VrHandCalibration.cs. */
     static const char* const kControllers[] = {
-        "Generic", "PSVR2", "Quest",
+        "Generic", "PSVR2", "Quest", "Pimax",   /* TEST 1420 */
     };
     if (ImGui::Combo("Controller", &local.gripController, kControllers,
                      IM_ARRAYSIZE(kControllers)))
@@ -1055,12 +1222,15 @@ void build_tool_ui(OverlaySettings& local, bool& changed)
     /* TEST 751: three sets of saved weapon poses. A profile starts as a copy of
        Original and only differs where something was saved in it. */
     section("Pose profile");
-    static const char* const kProfiles[] = { "Original", "Profile 1", "Profile 2" };
+    static const char* const kProfiles[] = { "Original", "Profile 1", "Profile 2", "Old original" };
     ImGui::SetNextItemWidth(-1.0f);
     if (ImGui::Combo("##toolprofile", &local.toolProfile, kProfiles, IM_ARRAYSIZE(kProfiles)))
         changed = true;
     hint(local.toolProfile == 0
              ? "The mod's own poses. Pick Profile 1 or 2 to experiment without touching them."
+             : local.toolProfile == 3
+             ? "The poses Original had before your Profile 1 alignment replaced them. "
+               "Kept whole; saving here changes only this profile."
              : "Starts as Original; what you save here stays in this profile only. "
                "Switch back to Original at any time - nothing is lost.");
 
@@ -1070,6 +1240,9 @@ void build_tool_ui(OverlaySettings& local, bool& changed)
         changed = true;
     ImGui::SameLine(0.0f, 40.0f);
     if (ImGui::RadioButton("Hand on the controller", &mode, 1))
+        changed = true;
+    /* TEST 960: the hand's own pose while it holds a weapon - the look only. */
+    if (ImGui::RadioButton("Hand holding a weapon", &mode, 2))
         changed = true;
     local.toolMode = mode;
 
@@ -1082,10 +1255,11 @@ void build_tool_ui(OverlaySettings& local, bool& changed)
     local.toolHand = hand;
 
     const bool weapon = local.toolMode == 0;
+    const bool heldHand = local.toolMode == 2;
     const bool live = local.toolLive == 1;
 
-    /* TEST 751: wield one of your own weapons without closing the panel. */
-    if (weapon)
+    /* TEST 751: wield one of your own weapons without closing the panel.
+       TEST 963: in every mode - a hand pose needs the weapon in hand too. */
     {
         static const char kNone[] = "Nothing (weapons put away)";
         const int w = local.toolWielded;
@@ -1119,6 +1293,56 @@ void build_tool_ui(OverlaySettings& local, bool& changed)
         }
     }
 
+    /* Any weapon or shield in the game, into the hands for this mission. */
+    {
+        std::lock_guard<std::mutex> guard(g_ov.itemsLock);
+        if (!g_ov.itemCats.empty())
+        {
+            int& cat = g_ov.itemCatShown;
+            cat = (std::min)((int)g_ov.itemCats.size() - 1, (std::max)(0, cat));
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("Any item");
+            ImGui::SameLine(230.0f);
+            ImGui::SetNextItemWidth(260.0f);
+            if (ImGui::BeginCombo("##toolitemcat", g_ov.itemCats[cat].c_str()))
+            {
+                for (int i = 0; i < (int)g_ov.itemCats.size(); ++i)
+                    if (ImGui::Selectable(g_ov.itemCats[i].c_str(), i == cat) && i != cat)
+                    {
+                        cat = i;
+                        g_ov.itemRow = -1;
+                    }
+                ImGui::EndCombo();
+            }
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(-1.0f);
+            const std::vector<int>& list = g_ov.catItems[cat];
+            const int row = g_ov.itemRow < (int)list.size() ? g_ov.itemRow : -1;
+            char preview[48];
+            snprintf(preview, sizeof preview, "Pick one of %d...", (int)list.size());
+            if (ImGui::BeginCombo("##toolitem", row >= 0 ? g_ov.itemNames[list[row]].c_str() : preview,
+                                  ImGuiComboFlags_HeightLarge))
+            {
+                ImGuiListClipper clip;
+                clip.Begin((int)list.size());
+                while (clip.Step())
+                    for (int r = clip.DisplayStart; r < clip.DisplayEnd; ++r)
+                    {
+                        ImGui::PushID(r);
+                        if (ImGui::Selectable(g_ov.itemNames[list[r]].c_str(), r == row))
+                        {
+                            g_ov.itemRow = r;
+                            g_ov.itemPick.store(list[r], std::memory_order_relaxed);
+                        }
+                        ImGui::PopID();
+                    }
+                ImGui::EndCombo();
+            }
+            hint("Puts it in your hands for this mission only - your character keeps their own gear. "
+                 "PgUp / PgDn: next / previous item.");
+        }
+    }
+
     ImGui::Spacing();
     if (live)
         ImGui::TextColored(ImVec4(0.45f, 1.0f, 0.55f, 1.0f), "%s", local.toolLabel);
@@ -1131,10 +1355,12 @@ void build_tool_ui(OverlaySettings& local, bool& changed)
     bool moved = false;
 
     ImGui::BeginDisabled(!live);
-    section(weapon ? "Position (metres, in the hand)" : "Position (metres, in your body's frame)");
-    moved |= tool_row(weapon ? "X" : "Left / right", 0, &local.toolValue[0], -1.5f, 1.5f, 0.001f, "%.3f m", active);
-    moved |= tool_row(weapon ? "Y" : "Back / forward", 1, &local.toolValue[1], -1.5f, 1.5f, 0.001f, "%.3f m", active);
-    moved |= tool_row(weapon ? "Z" : "Down / up", 2, &local.toolValue[2], -1.5f, 1.5f, 0.001f, "%.3f m", active);
+    section(weapon ? "Position (metres, in the hand)"
+            : heldHand ? "Position (metres, in the hand's own frame)"
+                       : "Position (metres, in your body's frame)");
+    moved |= tool_row(weapon || heldHand ? "X" : "Left / right", 0, &local.toolValue[0], -1.5f, 1.5f, 0.001f, "%.3f m", active);
+    moved |= tool_row(weapon || heldHand ? "Y" : "Back / forward", 1, &local.toolValue[1], -1.5f, 1.5f, 0.001f, "%.3f m", active);
+    moved |= tool_row(weapon || heldHand ? "Z" : "Down / up", 2, &local.toolValue[2], -1.5f, 1.5f, 0.001f, "%.3f m", active);
 
     section("Rotation (degrees)");
     moved |= tool_row("Yaw", 3, &local.toolValue[3], -360.0f, 360.0f, 0.5f, "%.1f deg", active);
@@ -1171,13 +1397,17 @@ void build_tool_ui(OverlaySettings& local, bool& changed)
         ImGui::EndDisabled();
     };
 
-    if (weapon)
+    if (weapon || heldHand)
     {
         command("Save to this item", 300.0f, BVR_TOOL_CMD_SAVE_ITEM, local.toolLive >= 0);
         ImGui::SameLine();
         command("Save to its class", 300.0f, BVR_TOOL_CMD_SAVE_CLASS, local.toolLive >= 0);
-        hint("Item: only this weapon. Class: every weapon of its type that has no "
-             "pose of its own.");
+        hint(heldHand
+                 ? "Moves only the drawn hand while it holds this weapon - the weapon and "
+                   "your controller grip stay where they are. Item: only this weapon. "
+                   "Class: every weapon of its type with no hand pose of its own."
+                 : "Item: only this weapon. Class: every weapon of its type that has no "
+                   "pose of its own.");
     }
     else
     {
@@ -1187,6 +1417,189 @@ void build_tool_ui(OverlaySettings& local, bool& changed)
     command("Zero", 180.0f, BVR_TOOL_CMD_ZERO, live);
     ImGui::SameLine();
     command("Revert to saved", 300.0f, BVR_TOOL_CMD_REVERT, live);
+}
+
+/* TEST 1108: the holster mode - 1 classic (v0.2.7), 2 the game's spots ("Original").
+   2026-11-09: mode 0 (ours) is hidden; managed runs a saved 0 as Original. */
+static bool holster_mode_combo(const char* id, OverlaySettings& local)
+{
+    static const char* const names[] = { "Original", "Classic holsters (v0.2.7)" };
+    static const int modes[] = { 2, 1 };
+    /* TEST 1135: bit 0x100 carries "two-handed swords on the shoulders"; the mode is the low byte. */
+    const int pick = (local.holsterClassic & 0xFF) == 1 ? 1 : 0;
+    bool picked = false;
+    ImGui::TextUnformatted("Holster mode");
+    ImGui::SetNextItemWidth(-1.0f);
+    if (ImGui::BeginCombo(id, names[pick]))
+    {
+        for (int i = 0; i < 2; ++i)
+        {
+            if (ImGui::Selectable(names[i], pick == i) && i != pick)
+            {
+                local.holsterClassic = modes[i] | (local.holsterClassic & ~0xFF);
+                picked = true;
+            }
+        }
+        ImGui::EndCombo();
+    }
+    hint("Original: every weapon where the game hangs it, with your spots and poses from "
+         "the tab, and a stick or thumbrest held for a shoulder's second weapon. Classic: "
+         "as in v0.2.7, the tab below is off.");
+
+    bool twoSword = (local.holsterClassic & 0x100) != 0;
+    if (ImGui::Checkbox("Two-handed swords on the shoulders", &twoSword))
+    {
+        local.holsterClassic = (local.holsterClassic & ~0x100) | (twoSword ? 0x100 : 0);
+        picked = true;
+    }
+    hint("On: every two-handed sword hangs on a shoulder like the other two-handed weapons, "
+         "even one the game hangs on a hip. Off: a two-handed sword one hand can hold stays "
+         "where the game hangs it. Not in classic mode.");
+
+    /* 2026-11-09: bit 0x200 = hips take one weapon each (a third goes to a shoulder). */
+    bool hipOne = (local.holsterClassic & 0x200) != 0;
+    if (ImGui::Checkbox("Hips take one weapon each", &hipOne))
+    {
+        local.holsterClassic = (local.holsterClassic & ~0x200) | (hipOne ? 0x200 : 0);
+        picked = true;
+    }
+    hint("On: one weapon on each hip; a third one-handed weapon goes to a free shoulder. "
+         "Off: more weapons share the hips, each further out. Not in classic mode.");
+    return picked;
+}
+
+/* --------------------------------------------------------------------------
+ * Holsters tab (TEST 1070): each weapon on the body - which spot it hangs on,
+ * and its pose there, on the Calibration tool's rows. Managed pushes the
+ * picked slot's spot and pose every frame the panel is open.
+ * ------------------------------------------------------------------------ */
+void build_holster_ui(OverlaySettings& local, bool& changed)
+{
+    /* A push must not fight a drag (build_tool_ui's rule). */
+    static bool wasActive;
+    static float held[6];
+    if (wasActive)
+        for (int i = 0; i < 6; ++i)
+            local.holsterValue[i] = held[i];
+
+    if (holster_mode_combo("##holstermode_tab", local))
+        changed = true;
+    /* TEST 1108: only classic leaves the tab out - the game's spots take its picks too. */
+    const bool classic = (local.holsterClassic & 0xFF) == 1;
+
+    /* TEST 1083: the tab is place by hand - pick, hold it there, grip, save. */
+    const bool live = local.holsterLive == 1 && !classic;
+    const bool known = !classic && local.holsterLive >= 0;
+    auto command = [&](const char* text, float width, int cmd, bool enabled)
+    {
+        ImGui::BeginDisabled(!enabled);
+        if (ImGui::Button(text, ImVec2(width, 0.0f)))
+        {
+            local.holsterCommand = cmd;
+            changed = true;
+        }
+        ImGui::EndDisabled();
+    };
+
+    section("1. Pick the weapon");
+    {
+        const int w = (std::min)(3, (std::max)(0, local.holsterSlot));
+        char preview[64];
+        snprintf(preview, sizeof preview, "%d: %s", w + 1,
+                 local.toolSlot[w][0] != 0 ? local.toolSlot[w] : "(empty)");
+        ImGui::BeginDisabled(classic);
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::BeginCombo("##holsterslot", preview))
+        {
+            for (int i = 0; i < 4; ++i)
+            {
+                char text[64];
+                snprintf(text, sizeof text, "%d: %s##hslot%d", i + 1,
+                         local.toolSlot[i][0] != 0 ? local.toolSlot[i] : "(empty)", i);
+                if (ImGui::Selectable(text, w == i))
+                {
+                    local.holsterSlot = i;   /* only picks it: Place in my hand equips */
+                    changed = true;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::EndDisabled();
+    }
+    command("Place in my hand", 420.0f, BVR_HOLSTER_CMD_PLACE, known);
+
+    section("2. Hold it on your body where it should hang");
+    hint("Then hold a grip for half a second - either hand (the hand holding it: let go and squeeze "
+         "again, the weapon stays in it). It goes in there, on the shoulder or hip nearest your hand, "
+         "in that exact pose. The panel stays open.");
+    ImGui::Spacing();
+    if (live)
+        ImGui::TextColored(ImVec4(0.45f, 1.0f, 0.55f, 1.0f), "%s", local.holsterLabel);
+    else
+        ImGui::TextDisabled("%s", local.holsterLabel);
+    if (local.holsterStatus[0] != 0)
+        hint(local.holsterStatus);
+
+    section("3. Save it");
+    command("Save to this item", 300.0f, BVR_HOLSTER_CMD_SAVE_ITEM, live);
+    ImGui::SameLine();
+    command("Save to its class", 300.0f, BVR_HOLSTER_CMD_SAVE_CLASS, live);
+    hint("Item: only this weapon. Class: every weapon of its type with no save of its own. "
+         "Nothing is kept until you press one.");
+    command("Revert to saved", 300.0f, BVR_HOLSTER_CMD_REVERT, known);
+
+    bool active = false;
+    bool moved = false;
+
+    ImGui::Spacing();
+    ImGui::Spacing();
+    if (ImGui::CollapsingHeader("Fine tune"))
+    {
+        section("Where it hangs");
+        static const char* const kZones[] = {
+            "Automatic", "Left shoulder", "Right shoulder", "Left hip", "Right hip", "Where the game hangs it" };
+        ImGui::BeginDisabled(!known);
+        int zone = (std::min)((int)IM_ARRAYSIZE(kZones) - 1, (std::max)(0, local.holsterZone));
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::Combo("##holsterzone", &zone, kZones, IM_ARRAYSIZE(kZones)) && zone != local.holsterZone)
+        {
+            local.holsterZone = zone;
+            local.holsterCommand = BVR_HOLSTER_CMD_ZONE_0 + zone;
+            changed = true;
+        }
+        ImGui::EndDisabled();
+        hint("Automatic: the shield and heavy weapons on the shoulders, one each, the rest on the hips. "
+             "A pose belongs to the spot it was made at.");
+
+        ImGui::BeginDisabled(!live);
+        section("Position (metres, in your body's frame)");
+        moved |= tool_row("Left / right", 0, &local.holsterValue[0], -0.5f, 0.5f, 0.001f, "%.3f m", active);
+        moved |= tool_row("Back / forward", 1, &local.holsterValue[1], -0.5f, 0.5f, 0.001f, "%.3f m", active);
+        moved |= tool_row("Down / up", 2, &local.holsterValue[2], -0.5f, 0.5f, 0.001f, "%.3f m", active);
+
+        section("Rotation (degrees, about the holster)");
+        moved |= tool_row("Yaw", 3, &local.holsterValue[3], -180.0f, 180.0f, 0.5f, "%.1f deg", active);
+        moved |= tool_row("Pitch", 4, &local.holsterValue[4], -180.0f, 180.0f, 0.5f, "%.1f deg", active);
+        moved |= tool_row("Roll", 5, &local.holsterValue[5], -180.0f, 180.0f, 0.5f, "%.1f deg", active);
+        ImGui::EndDisabled();
+
+        ImGui::Spacing();
+        command("Zero", 180.0f, BVR_HOLSTER_CMD_ZERO, live);
+        ImGui::SameLine();
+        command("Mirror to the other side", 360.0f, BVR_HOLSTER_CMD_MIRROR, live);
+        hint("Mirror: this pose onto the other shoulder or hip (Save keeps both). Changes show live; "
+             "nothing is kept until you press a Save button.");
+    }
+
+    for (int i = 0; i < 6; ++i)
+        held[i] = local.holsterValue[i];
+    wasActive = active;
+
+    if (moved)
+    {
+        local.holsterCommand = BVR_HOLSTER_CMD_ADJUST;
+        changed = true;
+    }
 }
 
 /* --------------------------------------------------------------------------
@@ -1267,10 +1680,20 @@ void build_ui()
         ImGui::EndTabItem();
     }
 
-    if (ImGui::BeginTabItem("Calibration tool"))
+    const bool toolTab = ImGui::BeginTabItem("Calibration tool");
+    g_ov.toolTabShown.store(toolTab, std::memory_order_relaxed);
+    if (toolTab)
     {
         ImGui::BeginChild("##tool", ImVec2(0.0f, -footer), false);
         build_tool_ui(local, changed);
+        ImGui::EndChild();
+        ImGui::EndTabItem();
+    }
+
+    if (ImGui::BeginTabItem("Holsters"))
+    {
+        ImGui::BeginChild("##holsters", ImVec2(0.0f, -footer), false);
+        build_holster_ui(local, changed);
         ImGui::EndChild();
         ImGui::EndTabItem();
     }
@@ -1288,6 +1711,14 @@ void build_ui()
         local.sharpenMode = 0;
         local.dlssPreset = 0;
         local.gripToggle = 0;
+        local.chestFollowsHead = 1;
+        local.dynamicArmLength = 1;
+        local.improvedArmIk = 1;
+        local.originalWeight = 0;
+        local.mountedCameraLimited = 1;
+        local.worldCollision = 1;
+        local.solidLongShafts = 1;
+        local.catchKeepsSpot = 1;
         local.vrs = 0;
         local.stereoMode = 0;   /* back to the tested path, not just the numbers */
         changed = true;
@@ -1337,6 +1768,8 @@ void build_ui()
          * belongs here in the same commit. */
         g_ov.settings.hideBody = local.hideBody;
         g_ov.settings.handsOnly = local.handsOnly;
+        g_ov.settings.hideShoulders = local.hideShoulders;
+        g_ov.settings.farWeaponLod0 = local.farWeaponLod0;
         g_ov.settings.motionHands = local.motionHands;
         g_ov.settings.physicalCombat = local.physicalCombat;
         g_ov.settings.bodyIk = local.bodyIk;
@@ -1361,10 +1794,18 @@ void build_ui()
         g_ov.settings.sharpenMode = local.sharpenMode;
         g_ov.settings.dlssPreset = local.dlssPreset;
         g_ov.settings.gripToggle = local.gripToggle;
+        g_ov.settings.chestFollowsHead = local.chestFollowsHead;
         g_ov.settings.enemyPhysics = local.enemyPhysics;
+        g_ov.settings.enemySwingVanillaDeath = local.enemySwingVanillaDeath;
         g_ov.settings.vrs = local.vrs;
         g_ov.settings.vrsEye = local.vrsEye;
         g_ov.settings.headUpMounted = local.headUpMounted;
+        g_ov.settings.headForwardMounted = local.headForwardMounted;
+        g_ov.settings.dynamicArmLength = local.dynamicArmLength;
+        g_ov.settings.improvedArmIk = local.improvedArmIk;
+        g_ov.settings.originalWeight = local.originalWeight;
+        g_ov.settings.mountedCameraLimited = local.mountedCameraLimited;
+        g_ov.settings.worldCollision = local.worldCollision;
         g_ov.settings.armScale = local.armScale;
         g_ov.settings.bodyWeight = local.bodyWeight;
         g_ov.settings.hudHitMarker = local.hudHitMarker;
@@ -1372,6 +1813,11 @@ void build_ui()
         g_ov.settings.handFingers = local.handFingers;
         g_ov.settings.mapHandUiWidth = local.mapHandUiWidth;
         g_ov.settings.dpadThumbrest = local.dpadThumbrest;
+        g_ov.settings.middleThumbrest = local.middleThumbrest;
+        g_ov.settings.leftHanded = local.leftHanded;
+        g_ov.settings.battleChat = local.battleChat;
+        g_ov.settings.solidLongShafts = local.solidLongShafts;
+        g_ov.settings.catchKeepsSpot = local.catchKeepsSpot;
         g_ov.settings.uiWorldScaleBattle = local.uiWorldScaleBattle;
         g_ov.settings.uiWorldScaleMap = local.uiWorldScaleMap;
         g_ov.settings.ownShieldBash = local.ownShieldBash;
@@ -1398,6 +1844,14 @@ void build_ui()
            along with every command, so a pending save outranks an adjust. */
         if (local.toolCommand > BVR_TOOL_CMD_ADJUST || g_ov.settings.toolCommand == 0)
             g_ov.settings.toolCommand = local.toolCommand;
+
+        /* TEST 1070: the Holsters tab, the same rule for its command. */
+        g_ov.settings.holsterClassic = local.holsterClassic;
+        g_ov.settings.holsterSlot = local.holsterSlot;
+        for (int i = 0; i < 6; ++i)
+            g_ov.settings.holsterValue[i] = local.holsterValue[i];
+        if (local.holsterCommand > BVR_HOLSTER_CMD_ADJUST || g_ov.settings.holsterCommand == 0)
+            g_ov.settings.holsterCommand = local.holsterCommand;
 
         /* The click, which the panel raises and managed consumes. Listed here
            for the reason the block comment above gives: a control that is not
@@ -1488,6 +1942,61 @@ void overlay_scroll(float notches)
     }
 }
 
+void overlay_set_items(const char* text, size_t len)
+{
+    std::vector<std::string> names, cats;
+    std::vector<std::vector<int>> catItems;
+    size_t at = 0;
+    while (at < len)
+    {
+        size_t end = at;
+        while (end < len && text[end] != '\n')
+            ++end;
+        const std::string line(text + at, end - at);
+        at = end + 1;
+
+        const size_t tab = line.find('\t');
+        const std::string cat = tab == std::string::npos ? std::string("Items") : line.substr(0, tab);
+        size_t c = std::find(cats.begin(), cats.end(), cat) - cats.begin();
+        if (c == cats.size())
+        {
+            cats.push_back(cat);
+            catItems.emplace_back();
+        }
+        catItems[c].push_back((int)names.size());
+        names.push_back(tab == std::string::npos ? line : line.substr(tab + 1));
+    }
+
+    std::lock_guard<std::mutex> guard(g_ov.itemsLock);
+    g_ov.itemNames.swap(names);
+    g_ov.itemCats.swap(cats);
+    g_ov.catItems.swap(catItems);
+    g_ov.itemPick.store(-1, std::memory_order_relaxed);
+}
+
+bool overlay_step_item(int dir)
+{
+    std::lock_guard<std::mutex> guard(g_ov.itemsLock);
+    if (!g_ov.toolTabShown.load(std::memory_order_relaxed) || g_ov.itemCats.empty())
+        return false;
+
+    const int cat = (std::min)((int)g_ov.itemCats.size() - 1, (std::max)(0, g_ov.itemCatShown));
+    const std::vector<int>& list = g_ov.catItems[cat];
+    const int n = (int)list.size();
+    if (n == 0)
+        return false;
+    const int row = g_ov.itemRow >= 0 && g_ov.itemRow < n ? (g_ov.itemRow + dir + n) % n
+                                                          : (dir > 0 ? 0 : n - 1);
+    g_ov.itemRow = row;
+    g_ov.itemPick.store(list[row], std::memory_order_relaxed);
+    return true;
+}
+
+int overlay_take_item()
+{
+    return g_ov.itemPick.exchange(-1, std::memory_order_relaxed);
+}
+
 bool overlay_take_just_opened()
 {
     return g_ov.justOpened.exchange(false, std::memory_order_relaxed);
@@ -1545,6 +2054,8 @@ void overlay_set_settings(const OverlaySettings& in)
         g_ov.settings.stereoMode = held.stereoMode;
         g_ov.settings.hideBody = held.hideBody;
         g_ov.settings.handsOnly = held.handsOnly;
+        g_ov.settings.hideShoulders = held.hideShoulders;
+        g_ov.settings.farWeaponLod0 = held.farWeaponLod0;
         g_ov.settings.motionHands = held.motionHands;
         g_ov.settings.physicalCombat = held.physicalCombat;
         g_ov.settings.bodyIk = held.bodyIk;
@@ -1567,10 +2078,18 @@ void overlay_set_settings(const OverlaySettings& in)
         g_ov.settings.sharpenMode = held.sharpenMode;
         g_ov.settings.dlssPreset = held.dlssPreset;
         g_ov.settings.gripToggle = held.gripToggle;
+        g_ov.settings.chestFollowsHead = held.chestFollowsHead;
         g_ov.settings.enemyPhysics = held.enemyPhysics;
+        g_ov.settings.enemySwingVanillaDeath = held.enemySwingVanillaDeath;
         g_ov.settings.vrs = held.vrs;
         g_ov.settings.vrsEye = held.vrsEye;
         g_ov.settings.headUpMounted = held.headUpMounted;
+        g_ov.settings.headForwardMounted = held.headForwardMounted;
+        g_ov.settings.dynamicArmLength = held.dynamicArmLength;
+        g_ov.settings.improvedArmIk = held.improvedArmIk;
+        g_ov.settings.originalWeight = held.originalWeight;
+        g_ov.settings.mountedCameraLimited = held.mountedCameraLimited;
+        g_ov.settings.worldCollision = held.worldCollision;
         g_ov.settings.armScale = held.armScale;
         g_ov.settings.bodyWeight = held.bodyWeight;
         g_ov.settings.hudHitMarker = held.hudHitMarker;
@@ -1578,6 +2097,11 @@ void overlay_set_settings(const OverlaySettings& in)
         g_ov.settings.handFingers = held.handFingers;
         g_ov.settings.mapHandUiWidth = held.mapHandUiWidth;
         g_ov.settings.dpadThumbrest = held.dpadThumbrest;
+        g_ov.settings.middleThumbrest = held.middleThumbrest;
+        g_ov.settings.leftHanded = held.leftHanded;
+        g_ov.settings.battleChat = held.battleChat;
+        g_ov.settings.solidLongShafts = held.solidLongShafts;
+        g_ov.settings.catchKeepsSpot = held.catchKeepsSpot;
         g_ov.settings.uiWorldScaleBattle = held.uiWorldScaleBattle;
         g_ov.settings.uiWorldScaleMap = held.uiWorldScaleMap;
         g_ov.settings.ownShieldBash = held.ownShieldBash;
@@ -1599,6 +2123,11 @@ void overlay_set_settings(const OverlaySettings& in)
         for (int i = 0; i < 6; ++i)
             g_ov.settings.toolValue[i] = held.toolValue[i];
         g_ov.settings.toolCommand = held.toolCommand;
+        g_ov.settings.holsterClassic = held.holsterClassic;
+        g_ov.settings.holsterSlot = held.holsterSlot;
+        for (int i = 0; i < 6; ++i)
+            g_ov.settings.holsterValue[i] = held.holsterValue[i];
+        g_ov.settings.holsterCommand = held.holsterCommand;
 
         /* A click that has not been polled yet outlives the push, for exactly
            the reason the block above exists: the probe runs once, so a lost
@@ -1616,6 +2145,18 @@ void overlay_set_settings(const OverlaySettings& in)
        telling us what is already true; echoing it straight back would have the
        config file rewritten once for every push. */
     g_ov.settingsChanged = false;
+
+    /* The render-thread settings build_ui applies on a panel edit, applied from
+       the push too: the VR Settings window (managed, Gauntlet) edits through
+       VrMenu.Edit and reaches native only this way. All atomic stores; a push
+       with unchanged values is a no-op. */
+    vr_sharpen_set(g_ov.settings.sharpen);
+    vr_sharpen_set_mode(g_ov.settings.sharpenMode);
+    ngx_set_preset(g_ov.settings.dlssPreset);
+    wrist_hud_set_width(g_ov.settings.wristHudWidth);
+    map_hand_ui_set_width(g_ov.settings.mapHandUiWidth);
+    vrs_set_preset(g_ov.settings.vrs);
+    vrs_set_eye(g_ov.settings.vrsEye != 0);
 }
 
 bool overlay_take_settings(OverlaySettings* out)
@@ -1633,7 +2174,8 @@ bool overlay_take_settings(OverlaySettings* out)
                             g_ov.settings.resolutionApply != 0 ||
                             g_ov.settings.recenter != 0 ||
                             g_ov.settings.heightMeasure != 0 ||
-                            g_ov.settings.toolCommand != 0;
+                            g_ov.settings.toolCommand != 0 ||
+                            g_ov.settings.holsterCommand != 0;
     if (!g_ov.settingsChanged && !hasCommand)
         return false;
 
@@ -1646,6 +2188,7 @@ bool overlay_take_settings(OverlaySettings* out)
     g_ov.settings.recenter = 0;          /* one click, one recenter (TEST 293) */
     g_ov.settings.heightMeasure = 0;     /* one click, one measurement (TEST 356) */
     g_ov.settings.toolCommand = 0;       /* one click, one save (TEST 750) */
+    g_ov.settings.holsterCommand = 0;    /* likewise (TEST 1070) */
     return true;
 }
 

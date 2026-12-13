@@ -483,4 +483,6 @@ void vrs_report(uint64_t frames)
              vrs_supported() == 0 ? " - UNAVAILABLE on this GPU" : "");
 }
 
+int vrs_preset_peek() { return g_preset.load(std::memory_order_relaxed); }   /* TEST 1502: -1 = not read yet */
+
 } // namespace bvr

@@ -78,6 +78,11 @@ namespace BannerlordVR.VR
         /// </summary>
         private static readonly bool InDeployment = VrConfig.Bool("ui_split_deployment", true);
 
+        /// <summary>TEST 1560: the split is meant to be on in this phase. Then its being
+        /// off means a menu (or a pinned or hidden interface) fills the window, and the
+        /// hands' rectangles there hold the menu's picture, not the HUD.</summary>
+        internal static bool Expected => Enabled && (!VrMissionPhase.Deploying || InDeployment);
+
         /// <summary>TEST 643/645: the order-of-battle layer's size, x the game's UI
         /// scale - FITTED (FitDeploy) so its tallest card column fills
         /// ui_deploy_fit of the bin under the HUD (764 px at 1440p; the columns are
@@ -225,6 +230,7 @@ namespace BannerlordVR.VR
                 _platformRole = new Dictionary<object, int>();
                 _managerRole = new Dictionary<EventManager, int>();
                 Shifts = new Dictionary<Widget, Vector2>();
+                Slides = new Dictionary<Widget, Vector2>();
                 var off = new BvrUiSplit();
                 NativeMethods.bvr_set_ui_split(ref off);
                 VrLog.Error("UI split failed; the interface stays one full-window image.", ex);
@@ -260,7 +266,7 @@ namespace BannerlordVR.VR
         private static bool HandLayer(string name) =>
             name == "MainAgentHUD" || (name == "Scoreboard" && !ScoreboardOpen) || name == "MissionSPKillFeed" ||
             VrLaser.IsDeploymentLayer(name) ||   // TEST 645: its markers still land on the world panel
-            name == "MapBar" ||
+            name == "MapBar" || name == VrWristHud.BackdropLayer ||
             (name == "ChatLog" && VrMapStereo.Live && Mission.Current == null) ||
             (name == "Tooltip" && VrLaser.OnPalette);
 
@@ -372,7 +378,18 @@ namespace BannerlordVR.VR
             var s = new BvrUiSplit();
             if (Active)
             {
-                s.Active = 1;
+                // TEST 1150: 2 on the campaign map - the HUD page (settlement menus since
+                // TEST 1065) holds still until the head turns past ui_recenter_angle.
+                s.Active = VrMapStereo.Live && Mission.Current == null ? 2 : 1;
+                // A tutorial page holds the battle HUD still too, like the pinned menus
+                // (VrFlatScreen pushes its follow angle), and brings it nearer at the
+                // same apparent size.
+                if (VrTutorial.HoldHud)
+                {
+                    s.Active = 2;
+                    s.HudWidthM = hudWidthM * VrTutorial.HudNear;
+                    s.HudDistanceM = VrUiProjection.HudDistance * VrTutorial.HudNear;
+                }
                 s.ScreenWidth = Screen.RealScreenResolutionWidth;
                 s.ScreenHeight = Screen.RealScreenResolutionHeight;
                 s.WorldW = WorldW;
@@ -381,6 +398,16 @@ namespace BannerlordVR.VR
                 s.HudW = HudW;
                 s.HudH = HudH;
                 s.HudWidthM = hudWidthM;
+                // TEST 1156: "the settlement screen changes size when I look at a 3D icon" -
+                // on the map the panels hang at the depth looked at (TEST 398), and since
+                // TEST 1065 the menus ride the HUD page with them. The HUD now keeps the
+                // pinned panel's own size and distance (ui_overlay_width/_distance), as
+                // menus were in 0.2.7; only the world panel (the icons) follows the gaze.
+                if (s.Active == 2)
+                {
+                    s.HudWidthM = VrUiSettings.Width;
+                    s.HudDistanceM = VrUiSettings.Distance;
+                }
             }
             if (s.Equals(_sent))
                 return;
@@ -404,6 +431,18 @@ namespace BannerlordVR.VR
         /// after its own layout (UiHandShiftPatch). Replaced, never changed, like the
         /// role maps.</summary>
         internal static Dictionary<Widget, Vector2> Shifts = new Dictionary<Widget, Vector2>();
+
+        /// <summary>TEST 1563: widget -> how far to slide it from where its own
+        /// layout put it, page pixels. The campaign palette's groups (the status bar
+        /// with its army tab, the nav bar with its frames) move this way, so they keep
+        /// the game's spacing and animations at any scale; absolute places kept the
+        /// old offsets when the panel scaled and pulled the groups apart.</summary>
+        internal static Dictionary<Widget, Vector2> Slides = new Dictionary<Widget, Vector2>();
+
+        /// <summary>Where the last layout put each sliding widget, before the slide
+        /// (window-page pixels, global).</summary>
+        internal static readonly System.Collections.Concurrent.ConcurrentDictionary<Widget, Vector2> LaidOut =
+            new System.Collections.Concurrent.ConcurrentDictionary<Widget, Vector2>();
 
         // TEST 591: proof the placements really happen - the 590 run planned six
         // and applied none (Widget.Layout inlined), and nothing said so.

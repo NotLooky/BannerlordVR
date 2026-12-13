@@ -36,7 +36,7 @@ namespace BannerlordVR.VR.Physics
                 Skeleton skeleton = agent.IsActive() ? agent.AgentVisuals?.GetSkeleton() : null;
                 if (skeleton == null || ++w.Tick > Ticks) { Done.Add(agent); continue; }
                 MatrixFrame frame = agent.AgentVisuals.GetGlobalFrame();
-                Vec3 pelvis = frame.TransformToParent(skeleton.GetBoneEntitialFrameWithIndex(0)).origin;
+                Vec3 pelvis = frame.TransformToParent(skeleton.SafeGetBoneEntitialFrameWithIndex(0)).origin;
                 string state = skeleton.GetCurrentRagdollState() + (skeleton.IsFrozen() ? "/frozen" : "");
                 if (w.First)
                 {

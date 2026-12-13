@@ -25,7 +25,7 @@ namespace BannerlordVR.Patches
         [HarmonyPrefix]
         private static void Prefix(MBAgentVisuals __instance, MetaMesh reinMesh, ref MetaMesh ropeMesh)
         {
-            if (_failed || __instance == null || ropeMesh == null)
+            if (_failed || !VrRope.On || __instance == null || ropeMesh == null)
                 return;
 
             try

@@ -207,6 +207,8 @@ namespace BannerlordVR.VR
                 Mission mission = Mission.Current;
                 if (mission == null)
                 {
+                    VrHandMesh.ClearGpuRig();
+
                     // The stereo campaign map renders like a battle - mirror, keyed
                     // interface over the world - but never has its look driven.
                     bool map = VrMapStereo.Live;
@@ -218,6 +220,25 @@ namespace BannerlordVR.VR
                     UiWantsScreen = false;
                     UiWantsOverlay = map;
                     UiMenuOpen = false;
+                    _haveMountState = false;
+                    return;
+                }
+
+                // VR off (VrFlatMode): the game's own camera, controls and
+                // interface. Only the menu question is still asked, for the pad's
+                // held-direction repeat.
+                if (VrFlatMode.On)
+                {
+                    VrHandMesh.ClearGpuRig();
+                    VrOwnsCamera = false;
+                    VrDrivesLook = false;
+                    FlyLikeDeployment = false;
+                    Deploying = false;
+                    OrderMenuOpen = false;
+                    UiWantsScreen = false;
+                    UiWantsOverlay = false;
+                    Classify(mission, out _, out _, out bool flatMenu);
+                    UiMenuOpen = flatMenu;
                     _haveMountState = false;
                     return;
                 }
@@ -259,6 +280,8 @@ namespace BannerlordVR.VR
                 // WRITES the game's look reads this rather than VrOwnsCamera, so
                 // the free-flying camera stays entirely the player's.
                 bool noAgent = mission.MainAgent == null;
+                if (noAgent)
+                    VrHandMesh.ClearGpuRig();   // TEST 1160: no hands, nothing to search for
                 VrDrivesLook = VrOwnsCamera && !deployment && !noAgent;
                 FlyLikeDeployment = VrOwnsCamera
                     && (deployment || (mission.Mode == MissionMode.Battle && noAgent));

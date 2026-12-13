@@ -31,7 +31,7 @@ namespace BannerlordVR.VR.Physics
         private bool _deepDone, _skewerDone;
         public static BodyZone ZoneFor(EnemyBody body, BodyPoint point)
         {
-            string name = body.Skeleton.GetBoneName(point.Bone) ?? "";
+            string name = body.Skeleton.SafeGetBoneName(point.Bone) ?? "";
             switch (point.Part)
             {
                 case BoneBodyPartType.Head: return BodyZone.Head;
@@ -135,7 +135,7 @@ namespace BannerlordVR.VR.Physics
             // BrainModuleEquipment: a pierce into an arm or hand disarms that hand.
             if (!body.IsCorpse && (profile == PenetrationProfile.DaggerPierce || profile == PenetrationProfile.SwordPierce ||
                     profile == PenetrationProfile.WarpickPierce || profile == PenetrationProfile.Arrow))
-                Disarm.ArmStab(body.Agent, point.Bone, point.Part, body.Skeleton.GetBoneName(point.Bone));
+                Disarm.ArmStab(body.Agent, point.Bone, point.Part, body.Skeleton.SafeGetBoneName(point.Bone));
             if (EnemyPhysicsSettings.Trace)
                 PhysicsLog.Info(string.Format(System.Globalization.CultureInfo.InvariantCulture,
                     "PENETRATION begin profile={0} zone={1} material={2} tier={3} speed={4:F2} pressure={5} bone={6} depth_limit={7:F3} damper_x={8:F2}",
@@ -162,7 +162,7 @@ namespace BannerlordVR.VR.Physics
             WoundDecal.Stab(body.Agent, point.Bone, contact, velocity);
             _mass = EnemyPhysicsRuntime.PartMass(body, point.Bone);
             _maxDepth = 0; _maxSeparation = 0; _maxAxial = 0; _lockedLogged = false; _nextTrace = 0;
-            Disarm.ArmStab(body.Agent, point.Bone, point.Part, body.Skeleton.GetBoneName(point.Bone));
+            Disarm.ArmStab(body.Agent, point.Bone, point.Part, body.Skeleton.SafeGetBoneName(point.Bone));
             string effect;
             if (TogStab.Lethal(point.Part))
             {
@@ -209,7 +209,7 @@ namespace BannerlordVR.VR.Physics
             _bite = true; _biteNearest = float.MaxValue;
             _profile = profile; _material = MaterialFor(body.Agent, point.Part); _tier = tier; _source = source;
             _zone = ZoneFor(body, point); _part = point.Part;
-            MatrixFrame bone = body.Frame.TransformToParent(body.Skeleton.GetBoneEntitialFrameWithIndex(_bone));
+            MatrixFrame bone = body.Frame.TransformToParent(body.Skeleton.SafeGetBoneEntitialFrameWithIndex(_bone));
             _biteLocal = bone.TransformToLocalNonOrthogonal(shownHand);
             // Where on the controller's hand the axe meets the part.
             _biteHand = rawHand.TransformToLocalNonOrthogonal(new MatrixFrame(Mat3.Identity, contact));
@@ -221,7 +221,7 @@ namespace BannerlordVR.VR.Physics
         private bool TickBite()
         {
             BodyPoint p = Body.ReadContact(_bone);
-            MatrixFrame bone = Body.Frame.TransformToParent(Body.Skeleton.GetBoneEntitialFrameWithIndex(p.Bone));
+            MatrixFrame bone = Body.Frame.TransformToParent(Body.Skeleton.SafeGetBoneEntitialFrameWithIndex(p.Bone));
             MatrixFrame shown = bone.TransformToParent(_biteLocal);
             if (!PhysicalBlade.RawHand(Role, out MatrixFrame raw)) { End("no_hand"); return false; }
             float pull = (raw.origin - shown.origin).Length;
@@ -286,13 +286,13 @@ namespace BannerlordVR.VR.Physics
             _bite = true; _mounted = true; _biteNearest = float.MaxValue;
             _profile = profile; _material = MaterialFor(body.Agent, point.Part); _tier = tier; _source = source;
             _zone = ZoneFor(body, point); _part = point.Part; _lastAnchor = contact;
-            MatrixFrame bone = body.Frame.TransformToParent(body.Skeleton.GetBoneEntitialFrameWithIndex(_bone));
+            MatrixFrame bone = body.Frame.TransformToParent(body.Skeleton.SafeGetBoneEntitialFrameWithIndex(_bone));
             _biteLocal = bone.TransformToLocalNonOrthogonal(shownHand);
             _biteHand = rawHand.TransformToLocalNonOrthogonal(new MatrixFrame(Mat3.Identity, contact));
             _maxDepth = 0; _maxSeparation = 0;
             BloodFx.Burst(BloodFx.Kind.Enter, contact, Vec3.Up);
             WoundDecal.Stab(body.Agent, point.Bone, contact, velocity);
-            Disarm.ArmStab(body.Agent, point.Bone, point.Part, body.Skeleton.GetBoneName(point.Bone));
+            Disarm.ArmStab(body.Agent, point.Bone, point.Part, body.Skeleton.SafeGetBoneName(point.Bone));
             Agent victim = body.Agent;
             string effect;
             if (lethal || damage >= victim.Health - .5f)
@@ -336,7 +336,7 @@ namespace BannerlordVR.VR.Physics
             _tog = false; _togDeathAt = -1; _bite = false; _mounted = false;
             Body = body; _bone = point.Bone; _sampled = false; _anchorSampled = false; _bladeSampled = false; _bladeVelocity = Vec3.Zero; _age = 0; _lastDepth = 0; _rumbleDepth = 0; _effectDepth = 0; LastResistance = 0; _gate.Reset();
             _deepDone = _skewerDone = false; _source = null; _zone = BodyZone.Torso; _part = point.Part; _depthBase = -1; _prevSigned = float.NaN;
-            MatrixFrame bone = body.Frame.TransformToParent(body.Skeleton.GetBoneEntitialFrameWithIndex(_bone));
+            MatrixFrame bone = body.Frame.TransformToParent(body.Skeleton.SafeGetBoneEntitialFrameWithIndex(_bone));
             _localContact = bone.TransformToLocalNonOrthogonal(contact);
             _hasLocalAxis = false; _cut = false;
             if (grab && !body.IsCorpse && !EnemyPhysicsRuntime.BeginLivingGrab(body)) Release();
@@ -588,7 +588,7 @@ namespace BannerlordVR.VR.Physics
                 {
                     EnemyPhysicsRuntime.TouchLiving(Body);
                     // Held already while the ragdoll takes over.
-                    MatrixFrame bone0 = Body.Frame.TransformToParent(Body.Skeleton.GetBoneEntitialFrameWithIndex(_bone));
+                    MatrixFrame bone0 = Body.Frame.TransformToParent(Body.Skeleton.SafeGetBoneEntitialFrameWithIndex(_bone));
                     PhysicalBlade.SetBite(Role, bone0.TransformToParent(_biteLocal));
                 }
                 return Body != null;
@@ -602,7 +602,7 @@ namespace BannerlordVR.VR.Physics
             float riding = EnemyPhysicsRuntime.RiderSpeed(TaleWorlds.MountAndBlade.Mission.Current?.MainAgent);
             if (riding > RideThroughSpeed && _age > RideThroughAge) { End("ridden_through", riding); return false; }
             BodyPoint p = Body.ReadContact(_bone);
-            MatrixFrame bone = Body.Frame.TransformToParent(Body.Skeleton.GetBoneEntitialFrameWithIndex(p.Bone));
+            MatrixFrame bone = Body.Frame.TransformToParent(Body.Skeleton.SafeGetBoneEntitialFrameWithIndex(p.Bone));
             Vec3 anchor = bone.TransformToParent(_localContact);
             // The part's speed is the entry point's own, measured tick to tick
             // on the drawn body.

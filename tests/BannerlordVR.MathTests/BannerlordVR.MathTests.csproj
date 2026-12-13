@@ -27,6 +27,7 @@
 
     <BannerlordDir Condition="'$(BannerlordDir)' == ''">E:\steam\steamapps\common\Mount &amp; Blade II Bannerlord</BannerlordDir>
     <GameBinDir>$(BannerlordDir)\bin\Win64_Shipping_Client</GameBinDir>
+    <NativeModuleBinDir>$(BannerlordDir)\Modules\Native\bin\Win64_Shipping_Client</NativeModuleBinDir>
   </PropertyGroup>
 
   <ItemGroup>
@@ -38,6 +39,9 @@
   <ItemGroup>
     <Reference Include="TaleWorlds.Library">
       <HintPath>$(GameBinDir)\TaleWorlds.Library.dll</HintPath>
+    </Reference>
+    <Reference Include="TaleWorlds.InputSystem">
+      <HintPath>$(GameBinDir)\TaleWorlds.InputSystem.dll</HintPath>
     </Reference>
     <Reference Include="TaleWorlds.Engine">
       <HintPath>$(GameBinDir)\TaleWorlds.Engine.dll</HintPath>
@@ -57,12 +61,25 @@
     <Reference Include="TaleWorlds.Core">
       <HintPath>$(GameBinDir)\TaleWorlds.Core.dll</HintPath>
     </Reference>
+    <Reference Include="TaleWorlds.ObjectSystem">
+      <HintPath>$(GameBinDir)\TaleWorlds.ObjectSystem.dll</HintPath>
+    </Reference>
     <!-- TEST 590: the interface split's patches and packer live on Gauntlet types. -->
     <Reference Include="TaleWorlds.GauntletUI">
       <HintPath>$(GameBinDir)\TaleWorlds.GauntletUI.dll</HintPath>
     </Reference>
     <Reference Include="TaleWorlds.Engine.GauntletUI">
       <HintPath>$(GameBinDir)\TaleWorlds.Engine.GauntletUI.dll</HintPath>
+    </Reference>
+    <Reference Include="TaleWorlds.MountAndBlade.View">
+      <HintPath>$(NativeModuleBinDir)\TaleWorlds.MountAndBlade.View.dll</HintPath>
+    </Reference>
+    <Reference Include="TaleWorlds.MountAndBlade.GauntletUI">
+      <HintPath>$(NativeModuleBinDir)\TaleWorlds.MountAndBlade.GauntletUI.dll</HintPath>
+    </Reference>
+    <!-- The VR Settings window's dropdowns (SelectorVM), for VrSettingsWindow -->
+    <Reference Include="TaleWorlds.Core.ViewModelCollection">
+      <HintPath>$(GameBinDir)\TaleWorlds.Core.ViewModelCollection.dll</HintPath>
     </Reference>
     <Reference Include="TaleWorlds.TwoDimension">
       <HintPath>$(GameBinDir)\TaleWorlds.TwoDimension.dll</HintPath>
@@ -80,6 +97,11 @@
        therefore build the module exactly as the solution does, deploy included. -->
   <ItemGroup>
     <ProjectReference Include="..\..\managed\BannerlordVR\BannerlordVR.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="$(BannerlordDir)\Modules\Native\ModuleData\cloth_bodies.xml"
+             Link="horse-cloth-bodies.xml" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

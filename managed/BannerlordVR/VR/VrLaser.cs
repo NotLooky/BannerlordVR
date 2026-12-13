@@ -14,6 +14,7 @@ using TaleWorlds.MountAndBlade.View.Screens;
 using TaleWorlds.MountAndBlade.ViewModelCollection.OrderOfBattle;
 using TaleWorlds.ScreenSystem;
 using Vector2 = NumericsVectors::System.Numerics.Vector2;
+using Vector3 = NumericsVectors::System.Numerics.Vector3;
 
 namespace BannerlordVR.VR
 {
@@ -86,6 +87,9 @@ namespace BannerlordVR.VR
         private static bool _loggedPin;
         private static bool _loggedMap;
         private static bool _loggedSeen;
+        private static bool _loggedSiege;
+        private static bool _probeClick;
+        private static int _clickProbes;
 
         private static string F(float v) => v.ToString("F1", System.Globalization.CultureInfo.InvariantCulture);
 
@@ -137,6 +141,7 @@ namespace BannerlordVR.VR
             if (_broken)
                 return;
 
+            VrMapStereo.BeamCut = 0f;
             try
             {
                 bool panel = VrMenu.Open;
@@ -153,9 +158,6 @@ namespace BannerlordVR.VR
                         VrUiSettings.PushGeometry();
                     NativeMethods.bvr_set_ui_pin(pin ? 1 : 0);
 
-                    // Pinned, the map's nameplates would be laid out through the
-                    // head camera onto a quad that no longer follows the head.
-                    SetMapNameplates(!pin);
                     if (pin && !_loggedPin)
                     {
                         _loggedPin = true;
@@ -163,6 +165,17 @@ namespace BannerlordVR.VR
                                    + "pinned in the room until it closes (TEST 378).");
                     }
                 }
+
+                // Pinned, the map's nameplates would be laid out through the
+                // head camera onto a quad that no longer follows the head. TEST 1006:
+                // except while a siege overlay is loaded - the siege menu pins, and
+                // hiding the layer hid the machines with it; flat on the pinned
+                // panel they can still be pointed at and built.
+                // TEST 1670: every tick, not on a change - the layer is only in
+                // SortedLayers while the map is the top screen. Unpinned under VR
+                // Settings, the "show" found no layer and nothing ever showed it
+                // again (the TEST 1401 lost nameplates; for good with VR off).
+                SetMapNameplates(!Pinned || SiegeOverlay(out _) != null);
 
                 bool click = SelectHand();
 
@@ -246,6 +259,28 @@ namespace BannerlordVR.VR
                     }
                 }
 
+                // TEST 1006: the siege overlay is on the world panel, which native tests
+                // only where the head-locked HUD quad is not - so, as TEST 649 does for
+                // pre-battle markers, the beam's END on the table is projected onto the
+                // world page the overlay was laid out on, and its machines and their
+                // build popup are picked there.
+                // TEST 1064: "the laser goes behind the build popup" - the beam is first
+                // tried where it CROSSES the world panel (it then ends there, on the
+                // widget as seen); its end on the table stays the fallback.
+                if (!Active && wanted && OnMap() && VrUiSplit.Active
+                    && VrMapStereo.TryBeam(out Vec3 beamFrom, out Vec3 beamDir, out float beamHit)
+                    && SiegeHit(beamFrom, beamDir, beamHit, out Vector2 onWorld, out float cut))
+                {
+                    VrMapStereo.BeamCut = cut;
+                    Point(onWorld, click);
+                    Active = true;
+                    if (!_loggedSiege)
+                    {
+                        _loggedSiege = true;
+                        VrLog.Info("Laser (TEST 1006): a siege machine slot picked where the beam's end looks to be.");
+                    }
+                }
+
                 // TEST 629: the cursor stays where the palette hit left it.
                 if (!Active && wanted && OnMap() && _paletteGrace > 0)
                 {
@@ -264,6 +299,27 @@ namespace BannerlordVR.VR
 
                 if (!click)
                     _pressed = false;
+
+                // TEST 1007 probe: "campaign map notifications can't be clicked".
+                // Which layers are under the cursor at each A on the map, top first,
+                // and which one ScreenManager handed the mouse to.
+                if (click && !_probeClick && OnMap() && _clickProbes < 30)
+                {
+                    _clickProbes++;
+                    Vec2 m = Input.MousePositionPixel;
+                    var under = new System.Text.StringBuilder();
+                    List<ScreenLayer> all = ScreenManager.SortedLayers;
+                    for (int i = all.Count - 1; i >= 0; i--)
+                    {
+                        if (all[i] is GauntletLayer g && g.IsActive && !g.IsFinalized && g.HitTest(new Vector2(m.x, m.y)))
+                            under.Append(under.Length > 0 ? ", " : "").Append(g.Name).Append(" ")
+                                 .Append(g.UIContext?.EventManager?.HoveredWidget?.GetType().Name ?? "-");
+                    }
+                    VrLog.Info($"Laser (TEST 1007): A on the map at ({m.x:0}, {m.y:0}), laser {(Active ? "on the UI" : "off it")}; "
+                               + $"under it, top first: {(under.Length > 0 ? under.ToString() : "nothing")}; mouse went to "
+                               + $"{(ScreenManager.FirstHitLayer as GauntletLayer)?.Name ?? ScreenManager.FirstHitLayer?.GetType().Name ?? "none"}.");
+                }
+                _probeClick = click;
 
                 if (OnMap() && Active != _wasActiveOnMap)
                 {
@@ -314,7 +370,7 @@ namespace BannerlordVR.VR
                 bool lift = VrMissionPhase.Deploying && VrGamepad.DeploymentLift;
                 if (wanted && !VrStickMouse.Active && !VrGamepad.DeploymentFlying &&
                     (lift || ((OnMap() || GroundActive) && !Active && !onGround)))
-                    ParkCursor();
+                    ParkCursor(click);
                 if (seenGround != 0f)
                     groundDistance = seenGround;   // TEST 649: the dot stays on the marker
                 NativeMethods.bvr_set_laser(wanted ? 1 : 0, Hand, beamToUi ? 1 : 0,
@@ -363,7 +419,7 @@ namespace BannerlordVR.VR
                     at = _pressAt;
             }
 
-            Input.SetMousePosition((int)at.X, (int)at.Y);
+            MoveMouse(at.X, at.Y, click);
             _lastAt = at;
             _haveLast = !click;
         }
@@ -391,6 +447,7 @@ namespace BannerlordVR.VR
 
             _wasLeft = l;
             _wasRight = r;
+            TrackSwing(Hand == 0 ? input.Left : input.Right);
             return input.Right.IsActive != 0 && (VrMissionPhase.Deploying
                 ? NativeMethods.PhysicalGrip(input.Right) >= GripThreshold
                 : (input.Right.Buttons & (int)BvrButton.Primary) != 0);
@@ -443,8 +500,7 @@ namespace BannerlordVR.VR
             TaleWorlds.Library.Vec2 at = screen.SceneView.WorldPointToScreenPoint(point);
             if (at.x <= 0f || at.x >= 1f || at.y <= 0f || at.y >= 1f)
                 return false;
-            Input.SetMousePosition((int)(at.x * Screen.RealScreenResolutionWidth),
-                                   (int)(at.y * Screen.RealScreenResolutionHeight));
+            MoveMouse(at.x * Screen.RealScreenResolutionWidth, at.y * Screen.RealScreenResolutionHeight, false);
             return true;
         }
 
@@ -629,16 +685,71 @@ namespace BannerlordVR.VR
         /// out. Missions have no such layer.</summary>
         private static void SetMapNameplates(bool visible)
         {
+            float alpha = visible ? 1f : 0f;
             List<ScreenLayer> layers = ScreenManager.SortedLayers;
             for (int i = 0; i < layers.Count; i++)
             {
-                if (layers[i] is GauntletLayer g && g.Name == "MapNameplateLayer" && g.UIContext != null)
-                    g.UIContext.ContextAlpha = visible ? 1f : 0f;
+                if (layers[i] is GauntletLayer g && g.Name == "MapNameplateLayer" && g.UIContext != null
+                    && g.UIContext.ContextAlpha != alpha)
+                    g.UIContext.ContextAlpha = alpha;
             }
         }
 
         /// <summary>Is the point on a widget of any layer but the nameplates?</summary>
-        private static bool OverMapHud(Vector2 at) => OverWidget(at, false);
+        /// <summary>TEST 1064: the siege overlay under the beam - where it crosses the
+        /// world panel, else where its end projects (TEST 1006). `cut`: the beam's length
+        /// to the panel, 0 when it does not cross it before the ground.</summary>
+        private static bool SiegeHit(Vec3 from, Vec3 dir, float ground, out Vector2 at, out float cut)
+        {
+            cut = 0f;
+            if (VrUiProjection.TryPanelCross(from, dir, out float t) && t < ground)
+                cut = t;
+            if (cut > 0f && ProjectToWorldPage(from + dir * cut, out at) && OverSiegeOverlay(at))
+                return true;
+            return ProjectToWorldPage(from + dir * ground, out at) && OverSiegeOverlay(at);
+        }
+
+        private static bool OverMapHud(Vector2 at) => OverWidget(at, false) || OverSiegeOverlay(at);
+
+        /// <summary>
+        /// TEST 1006: "sieging a settlement I can't click and choose the machines".
+        /// The siege overlay (machine slots and the build popup, movie
+        /// MapSiegeOverlay) is loaded INTO the nameplate layer, which the laser
+        /// skips - so no slot and no popup row could ever be pointed at. Its own
+        /// movie is hit-tested by itself; settlement and party nameplates stay out.
+        /// </summary>
+        private static bool OverSiegeOverlay(Vector2 at)
+        {
+            Widget root = SiegeOverlay(out GauntletLayer g);
+            return root != null && g.UIContext.HitTest(root, at);
+        }
+
+        /// <summary>The MapSiegeOverlay movie's root in the nameplate layer, or null.</summary>
+        private static Widget SiegeOverlay(out GauntletLayer layer)
+        {
+            layer = null;
+            if (MovieIds == null)
+                return null;
+            List<ScreenLayer> layers = ScreenManager.SortedLayers;
+            for (int i = 0; i < layers.Count; i++)
+            {
+                if (!(layers[i] is GauntletLayer g) || g.Name != "MapNameplateLayer" || !g.IsActive || g.IsFinalized
+                    || !(MovieIds.GetValue(g) is IEnumerable<GauntletMovieIdentifier> movies))
+                    continue;
+                foreach (GauntletMovieIdentifier movie in movies)
+                {
+                    if (movie?.MovieName == "MapSiegeOverlay" && movie.Movie?.RootWidget != null)
+                    {
+                        layer = g;
+                        return movie.Movie.RootWidget;
+                    }
+                }
+            }
+            return null;
+        }
+
+        private static readonly System.Reflection.FieldInfo MovieIds = typeof(GauntletLayer).GetField(
+            "_movieIdentifiers", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
 
         private static bool OverWidget(Vector2 at, bool nameplates)
         {
@@ -669,7 +780,7 @@ namespace BannerlordVR.VR
         private static Vector2 _parked = new Vector2(-1f, -1f);
         private static bool _loggedPark;
 
-        private static void ParkCursor()
+        private static void ParkCursor(bool click)
         {
             bool deployment = VrMissionPhase.Deploying && !VrMissionPhase.UiMenuOpen;
             if (_parked.X < 0f || (deployment ? OverDeploymentUi(_parked) : OverWidget(_parked, true)))
@@ -698,7 +809,70 @@ namespace BannerlordVR.VR
             }
 
             if (_parked.X >= 0f)
-                Input.SetMousePosition((int)_parked.X, (int)_parked.Y);
+                MoveMouse(_parked.X, _parked.Y, click);
+        }
+
+        /// <summary>
+        /// TEST 1152: "the real mouse gets stuck in the middle of the screen while the
+        /// laser is on, even with the game minimised". Every laser path wrote the
+        /// cursor EVERY frame, so the mouse was overwritten the instant it moved, and
+        /// Input.SetMousePosition moves the OS cursor whether or not the game has
+        /// focus. Now the laser writes only while the game window is in front, and
+        /// only while the pointing hand is actually swinging (its aim turned more than
+        /// laser_mouse_yield_deg within the last laser_mouse_hold_s) or on an A press.
+        /// A still laser leaves the cursor to the mouse; move either and it follows.
+        /// </summary>
+        private static void MoveMouse(float x, float y, bool click)
+        {
+            if ((!click && !LaserSwinging) || !GameInFront())
+                return;
+            Input.SetMousePosition((int)x, (int)y);
+        }
+
+        private static readonly float YieldCos =
+            (float)Math.Cos(VrConfig.Float("laser_mouse_yield_deg", 1.0f) * Math.PI / 180.0);
+        private static readonly float HoldS = VrConfig.Float("laser_mouse_hold_s", 0.4f);
+        private static bool _haveAimRef;
+        private static int _aimHand = -1;
+        private static Vector3 _aimRef;
+        private static readonly System.Diagnostics.Stopwatch SinceSwing = new System.Diagnostics.Stopwatch();
+
+        private static bool LaserSwinging => SinceSwing.IsRunning && SinceSwing.Elapsed.TotalSeconds < HoldS;
+
+        /// <summary>From SelectHand each tick: restarts the swing clock when the
+        /// pointing hand's aim has turned past the yield angle since the last swing.</summary>
+        private static void TrackSwing(BvrHandState hand)
+        {
+            if (hand.IsActive == 0)
+                return;
+            BvrQuat q = hand.AimOrientation;
+            // The aim's forward (-Z) rotated by q.
+            var f = new Vector3(-2f * (q.X * q.Z + q.W * q.Y), -2f * (q.Y * q.Z - q.W * q.X),
+                                -(1f - 2f * (q.X * q.X + q.Y * q.Y)));
+            if (!_haveAimRef || _aimHand != Hand || f.X * _aimRef.X + f.Y * _aimRef.Y + f.Z * _aimRef.Z < YieldCos)
+            {
+                _haveAimRef = true;
+                _aimHand = Hand;
+                _aimRef = f;
+                SinceSwing.Restart();
+            }
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr window);
+
+        private static readonly uint OwnPid = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
+
+        private static bool GameInFront()
+        {
+            IntPtr fg = GetForegroundWindow();
+            return fg != IntPtr.Zero && !IsIconic(fg) && GetWindowThreadProcessId(fg, out uint pid) != 0 && pid == OwnPid;
         }
 
         /// <summary>A short tick in the pointing hand each time a new widget is

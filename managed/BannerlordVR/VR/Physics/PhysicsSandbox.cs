@@ -207,6 +207,13 @@ namespace BannerlordVR.VR.Physics
             if (woke && !first) PhysicsLog.Info("SANDBOX duelist " + agent.Index + " back to its AI after the physics");
         }
 
+        // The panel's box off mid-battle: every agent held still fights again.
+        public override void OnRemoveBehavior()
+        {
+            foreach (Agent agent in _hold.Keys) try { if (agent.IsActive()) Unleash(agent, false); } catch (Exception) { }
+            _hold.Clear();
+        }
+
         public override void OnAgentRemoved(Agent affectedAgent, Agent affectorAgent, AgentState agentState, KillingBlow blow)
         {
             if (_duelists.Remove(affectedAgent)) PhysicsLog.Info("SANDBOX duelist " + affectedAgent.Index + " is down (" + agentState + ").");

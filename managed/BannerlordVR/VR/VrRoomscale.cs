@@ -74,6 +74,18 @@ namespace BannerlordVR.VR
         /// </summary>
         public static bool Instant { get; } = VrConfig.Bool("roomscale_instant", true);
 
+        // TEST 1439: the landing glide (see Step).
+        private static readonly float LandStepS = Math.Max(0f, VrConfig.Float("mount_land_step_s", 1.0f));
+        private static readonly float LandStepMps = Math.Max(0.1f, VrConfig.Float("mount_land_step_mps", 2.5f));
+        private static long _stepStamp;
+        private static bool _landLogged;
+
+        /// <summary>TEST 1439: this frame's share of a pending step while landing -
+        /// eased out over a 0.12 s time constant, never faster than
+        /// mount_land_step_mps. Pure; the math tests call it.</summary>
+        internal static float LandStep(float excess, float dt) =>
+            Math.Min(excess * (1f - (float)Math.Exp(-dt / 0.12f)), LandStepMps * dt);
+
         private static float _stepped;
 
         /// <summary>Below this the player is standing still, not walking.</summary>
@@ -223,6 +235,20 @@ namespace BannerlordVR.VR
         /// </summary>
         public static void Step(Agent agent)
         {
+            // TEST 1439: "at the last moment of the dismount it still snaps". In the
+            // saddle the head drifts off the standing body, and the first step after
+            // the hand-over took all of it in one teleport - the body jumped under the
+            // view. For mount_land_step_s after a dismount the step glides instead:
+            // eased out (time constant 0.12 s), at most mount_land_step_mps.
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            float stepDt = _stepStamp == 0L ? 1f / 90f
+                : Math.Min(0.1f, (float)((now - _stepStamp) / (double)System.Diagnostics.Stopwatch.Frequency));
+            _stepStamp = now;
+            // From the body's own hand-over: Step runs only with the stick idle, so it
+            // cannot watch the ride end itself.
+            bool landing = LandStepS > 0f && VrHeadBody.LandedAt != 0L
+                           && now - VrHeadBody.LandedAt < (long)(LandStepS * System.Diagnostics.Stopwatch.Frequency);
+
             if (!Enabled || !Instant || !Walkable(agent))
                 return;
 
@@ -238,7 +264,20 @@ namespace BannerlordVR.VR
             if (mag <= StepDead)
                 return;
 
-            float take = (mag - StepDead) / mag;
+            float excess = mag - StepDead;
+            if (landing)
+            {
+                excess = LandStep(excess, stepDt);
+                if (!_landLogged)
+                {
+                    _landLogged = true;
+                    VrLog.Info("TEST 1439: dismounted - the body glides " + mag.ToString("F2", System.Globalization.CultureInfo.InvariantCulture)
+                               + " m under the view instead of stepping there in one go.");
+                }
+            }
+            else
+                _landLogged = false;
+            float take = excess / mag;
             Vec3 world = VrCameraDriver.RoomRotation.TransformToParent(
                 new Vec3(offset.x * take, offset.y * take, 0f, -1f));
 

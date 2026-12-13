@@ -1,9 +1,7 @@
 using System;
 using System.Diagnostics;
-using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 using System.Threading;
 using TaleWorlds.Engine;
 using TaleWorlds.MountAndBlade;
@@ -12,7 +10,17 @@ namespace BannerlordVR.VR.Physics
 {
     internal static class NativeRagdollBridge
     {
-        private const string EngineHash = "2a5e0e0b15513ebb7052d747a621b82c50ee834553eba283b33bbbc33766e12a";
+        // The engine's code is found by pattern in the loaded TaleWorlds.Native.dll
+        // (native engine_build.h), not trusted by its SHA-256: two pinned hashes
+        // broke on the 1.5.6 beta patch of 2026-11-06. What it could not find
+        // stays off, as an unknown hash did.
+        internal struct EngineLayout { public uint Missing; public ulong ClockTable; public int TimerStart, TimerClock, TimerDuration, Filed; }
+        internal static bool Layout(out EngineLayout layout)
+        {
+            layout = default;
+            return bvr_engine_layout(out layout.Missing, out layout.ClockTable, out layout.TimerStart,
+                out layout.TimerClock, out layout.TimerDuration, out layout.Filed) == 0;
+        }
         private static readonly FieldInfo AgentPointer = typeof(Agent).GetField("_pointer", BindingFlags.Instance | BindingFlags.NonPublic);
         private static readonly PropertyInfo MissionPointer = typeof(Mission).GetProperty("Pointer", BindingFlags.Instance | BindingFlags.NonPublic);
         private static bool _ready;
@@ -33,19 +41,14 @@ namespace BannerlordVR.VR.Physics
                 foreach (ProcessModule module in process.Modules)
                 {
                     if (!string.Equals(module.ModuleName, "TaleWorlds.Native.dll", StringComparison.OrdinalIgnoreCase)) continue;
-                    string digest;
-                    using (var hash = SHA256.Create())
-                    using (var stream = File.OpenRead(module.FileName))
-                        digest = BitConverter.ToString(hash.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
-                    if (digest != EngineHash)
-                    {
-                        PhysicsLog.Info("Living ragdoll native bridge refused: unsupported engine SHA-256.");
-                        return;
-                    }
-                    _ready = bvr_ragdoll_prepare() == 0;
+                    Layout(out EngineLayout layout);
+                    int status = bvr_ragdoll_prepare();
+                    _ready = status == 0;
                     _supported = _ready;
                     _thread = Thread.CurrentThread.ManagedThreadId;
-                    PhysicsLog.Info("Living ragdoll native bridge identity matched; ready=" + _ready + "; recovery still requires in-game validation.");
+                    PhysicsLog.Info("Living ragdoll native bridge: engine code found by pattern, missing=0x" + layout.Missing.ToString("x") +
+                        " (0 = all; 1 release, 2 palette, 4 bone refresh, 8 pose, 16 body methods, 32 corpse timer, 64 mission list); ready=" +
+                        _ready + (_ready ? "" : " (" + Failure(status) + ")") + "; " + module.FileVersionInfo.FileVersion);
                     return;
                 }
             }
@@ -158,6 +161,7 @@ namespace BannerlordVR.VR.Physics
             switch (status)
             {
                 case -1: return "bridge_thread_or_initialization";
+                case -4: return "engine_code_not_found";
                 case -20: return "agent_memory";
                 case -21: return "skeleton_memory";
                 case -22: return "mission_fields_memory";
@@ -172,6 +176,9 @@ namespace BannerlordVR.VR.Physics
 
         [DllImport("BannerlordVR.Physics.Native.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         private static extern int bvr_ragdoll_prepare();
+        [DllImport("BannerlordVR.Physics.Native.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        private static extern int bvr_engine_layout(out uint missing, out ulong clockTable, out int timerStart,
+            out int timerClock, out int timerDuration, out int filed);
         [DllImport("BannerlordVR.Physics.Native.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         private static extern int bvr_ragdoll_add_torques(UIntPtr mission, UIntPtr agent, UIntPtr skeleton,
             int boneCount, [In] float[] torques, int mode, out int applied);

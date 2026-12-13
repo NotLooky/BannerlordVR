@@ -7,6 +7,7 @@ using TaleWorlds.Core;
 using TaleWorlds.Engine;
 using TaleWorlds.Library;
 using TaleWorlds.MountAndBlade;
+using TaleWorlds.MountAndBlade.View;
 
 namespace BannerlordVR.VR
 {
@@ -51,9 +52,18 @@ namespace BannerlordVR.VR
         private static readonly float ConeDeg = VrConfig.Float("throw_assist_cone_deg", 15f);
         private static readonly float RangeM = VrConfig.Float("throw_assist_range_m", 60f);
         private static readonly float Gravity = VrConfig.Float("throw_gravity", 9.81f);
+
+        /// <summary>TEST 1052: a weapon caught in the air is held where the hand took it
+        /// (TEST 1042) - off: at its own grip. VR panel; saved as catch_keep_spot.</summary>
+        internal static bool CatchKeepsSpot = VrConfig.Bool("catch_keep_spot", true);
         private static readonly float RestS = VrConfig.Float("drop_rest_s", 1.0f);
         private static readonly float ReturnMps = Math.Max(0.5f, VrConfig.Float("drop_return_mps", 4f));
-        private static readonly float CatchM = VrConfig.Float("grab_reach_m", 0.35f);
+        /// <summary>Reach to a weapon in the air (flying or going home); one lying or
+        /// planted is a ground pickup and takes grab_reach_m.</summary>
+        private static readonly float CatchM = VrConfig.Float("catch_reach_m", 0.30f);
+        private static readonly float GroundM = VrConfig.Float("grab_reach_m", 0.65f);
+        /// <summary>A caught weapon's glide into the hand, this many times as fast.</summary>
+        private static readonly float CatchGlideSpeed = VrConfig.Float("catch_glide_speed", 1.3f);
 
         private const int History = 32;     // ~0.3 s at 90 Hz; Solve reads only the window
         private const float NearPeak = 0.7f;
@@ -67,6 +77,7 @@ namespace BannerlordVR.VR
 
         // Per controller (VrHand), a ring of world velocities and their times.
         private static readonly Vec3[,] _vel = new Vec3[2, History];
+        private static readonly Vec3[,] _own = new Vec3[2, History];   // TEST 1015: against the body
         private static readonly float[,] _time = new float[2, History];
         private static readonly int[] _head = new int[2];
         private static readonly int[] _count = new int[2];
@@ -78,14 +89,30 @@ namespace BannerlordVR.VR
             public GameEntity Entity;
             public readonly List<MetaMesh> Copies = new List<MetaMesh>();
             public MatrixFrame Frame;           // the weapon as seen: its mesh frame, world
+            public bool Reversed;               // TEST 1546: planted in the reversed grip
+            public Vec3 BladeA, BladeB;         // TEST 1630: the blade line in the hand at the plant
+            public Vec3 AxisA, AxisB;           // TEST 1041: its long axis through the mesh origin, mesh space
+            public MatrixFrame MeshLocal;       // TEST 1045: the copy's pose frame (entity -> mesh)
+            public Vec3? Pull;                  // TEST 1045: a crossbow's cocked string, entity space
+            public bool Drawn;                  // TEST 1045: VrDrawnBow draws it (its own copies hidden)
             public Vec3 Velocity;
             public Vec3 Omega;
-            public int Phase;                   // 0 flying, 1 resting, 2 going home
+            public int Phase;                   // 0 flying, 1 resting, 2 going home, 3 planted (TEST 856)
             public float PhaseAt;
             public float StartedAt;
             public MatrixFrame From;
             public float Dur;
+
+            // TEST 856: let go while stuck in the ground - where, along what line, how deep.
+            public Vec3 Entry, Axis;
+            public float Depth;
+            public Mat3 Rotation;               // TEST 862: the hand target's turn as it was left
+            public GameEntity Cloth;            // TEST 1123e: the hold's live cloth, flying with it
         }
+
+        /// <summary>TEST 856: a planted weapon stays in the ground until you are
+        /// this far from it (m), then flies home.</summary>
+        private static readonly float PlantLeaveM = Math.Max(1f, VrConfig.Float("stab_plant_leave_m", 4f));
 
         private static readonly List<Flight> _flights = new List<Flight>();
         private static readonly GameEntity[] _entity = new GameEntity[4];
@@ -101,12 +128,13 @@ namespace BannerlordVR.VR
                 return;
 
             int i = (int)hand;
-            Vec3 v = VrCameraDriver.Anchor.rotation.TransformToParent(VrMath.ToBannerlord(state.LinearVelocity))
-                     * VrCameraDriver.HandScale
-                     + VrPhysicalCombat.Carried(agent);
+            Vec3 own = VrCameraDriver.Anchor.rotation.TransformToParent(VrMath.ToBannerlord(state.LinearVelocity))
+                       * VrCameraDriver.HandScale;
+            Vec3 v = own + Carried(agent, VrWeaponHands.HandPoint(hand, state));
 
             _head[i] = (_head[i] + 1) % History;
             _vel[i, _head[i]] = v;
+            _own[i, _head[i]] = own;
             _time[i, _head[i]] = Now();
             _count[i] = Math.Min(History, _count[i] + 1);
         }
@@ -126,26 +154,46 @@ namespace BannerlordVR.VR
 
             try
             {
-                int i = (int)hand;
-                int n = _count[i];
-                var times = new float[n];
-                var vels = new Vec3[n];
-                for (int k = 0; k < n; k++)
+                Samples(hand, out float[] times, out Vec3[] vels, out Vec3[] owns);
+                int n = times.Length;
+
+                // TEST 856: stuck in the ground, it stays there - planted.
+                if (VrWorldCollide.TakePlant(role, out Vec3 entry, out Vec3 axis, out float depth, out Mat3 turn,
+                                             out Vec3 bladeA, out Vec3 bladeB))
                 {
-                    int at = (_head[i] - n + 1 + k + History) % History;
-                    times[k] = _time[i, at];
-                    vels[k] = _vel[i, at];
+                    bool reversed = VrSkinnedWeapon.Reversed(role);
+                    Flight planted = Toss(agent, slot, role, Vec3.Zero, seen, 0f, false);
+                    if (planted != null)
+                    {
+                        planted.Phase = 3;
+                        planted.Entry = entry;
+                        planted.Axis = axis;
+                        planted.Depth = depth;
+                        planted.Rotation = turn;
+                        planted.Reversed = reversed;
+                        planted.BladeA = bladeA;
+                        planted.BladeB = bladeB;
+                        VrLog.Info(string.Format(CultureInfo.InvariantCulture,
+                            "TEST 856 plant: '{0}' left standing {1:F2} m deep in the ground - grab it to pull it out; "
+                            + "walk {2:F0} m away and it flies home.", planted.ItemId, depth, PlantLeaveM));
+                    }
+
+                    return false;
                 }
 
                 bool solved = Solve(times, vels, n, Now(), WindowS, out float peak, out Vec3 dir);
 
+                // TEST 1015: a throw is the hand's speed against the BODY - at a gallop
+                // every let-go is fast in the world, and a dropped javelin was thrown.
+                Solve(times, owns, n, Now(), WindowS, out float ownPeak, out _);
+
                 MissionWeapon weapon = agent.Equipment[slot];
                 int usage = ThrownUsage(weapon);
-                if (solved && peak >= MinMps && usage >= 0 && weapon.Amount > 0
+                if (solved && ownPeak >= MinMps && usage >= 0 && weapon.Amount > 0
                     && Throw(agent, hand, slot, role, usage, peak, dir, seen))
                     return true;
 
-                Toss(agent, slot, role, solved ? dir * peak : Vec3.Zero, seen, peak, usage >= 0);
+                Toss(agent, slot, role, solved ? dir * peak : Vec3.Zero, seen, ownPeak, usage >= 0);
             }
             catch (Exception ex)
             {
@@ -154,6 +202,32 @@ namespace BannerlordVR.VR
             }
 
             return false;
+        }
+
+        /// <summary>This hand's recent velocity samples, oldest first: in the world
+        /// (the carried motion included) and against the body.</summary>
+        private static void Samples(VrHand hand, out float[] times, out Vec3[] vels, out Vec3[] owns)
+        {
+            int i = (int)hand;
+            int n = _count[i];
+            times = new float[n];
+            vels = new Vec3[n];
+            owns = new Vec3[n];
+            for (int k = 0; k < n; k++)
+            {
+                int at = (_head[i] - n + 1 + k + History) % History;
+                times[k] = _time[i, at];
+                vels[k] = _vel[i, at];
+                owns[k] = _own[i, at];
+            }
+        }
+
+        /// <summary>TEST 1125: the hand's velocity as it let go, in the world - the
+        /// same solve a throw uses; zero when there is too little to solve.</summary>
+        internal static Vec3 LetGoVelocity(VrHand hand)
+        {
+            Samples(hand, out float[] times, out Vec3[] vels, out _);
+            return Solve(times, vels, times.Length, Now(), WindowS, out float peak, out Vec3 dir) ? dir * peak : Vec3.Zero;
         }
 
         /// <summary>
@@ -384,25 +458,37 @@ namespace BannerlordVR.VR
 
         /// <summary>TEST 372: a copy of what the hand showed flies, lands and
         /// comes home; the engine has it in its holster already.</summary>
-        private static void Toss(Agent agent, EquipmentIndex slot, HandRole role, Vec3 velocity,
-                                 MatrixFrame? seen, float peak, bool throwable)
+        private static Flight Toss(Agent agent, EquipmentIndex slot, HandRole role, Vec3 velocity,
+                                   MatrixFrame? seen, float peak, bool throwable)
         {
             // Nothing hangs to come home to without the holster view: the
             // engine's own sheathe is the whole release then.
             if (!VrHolsterView.Enabled || (int)slot < 0 || (int)slot >= _entity.Length)
-                return;
+                return null;
 
             if (!VrSkinnedWeapon.TryGetVisual(role, out MatrixFrame world, out List<MetaMesh> meshes, out _,
                                               out string itemId)
                 || meshes == null || meshes.Count == 0)
-                return;
+            {
+                // TEST 1617 ("dropping the flail makes it disappear"): a flail is drawn by
+                // its chain child alone - no copy to fly, so nothing was seen until it hung
+                // at the hip. Its own sheath look (what the holster hangs) flies instead.
+                ItemObject item = agent.Equipment[slot].Item;
+                if (!VrHeldExtras.DrawsItem((int)role) || !VrSkinnedWeapon.TryPlaced(role, out world)
+                    || string.IsNullOrEmpty(item?.HolsterWithWeaponMeshName)
+                    || !(item.GetHolsterWithWeaponMeshCopy(false) is MetaMesh look))
+                    return null;
+                meshes = new List<MetaMesh> { look };
+                itemId = item.StringId;
+            }
 
             Mission mission = Mission.Current;
             Scene scene = mission?.Scene;
             if (scene == null)
-                return;
+                return null;
 
             Live(mission);
+            FinishHandoff("tossed again");   // TEST 1635: it shares the slot's entity
             End(slot, "tossed again");
             if (_flights.Count == 0)
                 _last = mission.CurrentTime;
@@ -419,10 +505,15 @@ namespace BannerlordVR.VR
                 ItemId = agent.Equipment[slot].Item?.StringId,
                 Entity = _entity[(int)slot],
                 Frame = (seen ?? world).TransformToParent(meshes[0].Frame),
+                MeshLocal = meshes[0].Frame,
                 Velocity = velocity,
                 StartedAt = mission.CurrentTime,
                 PhaseAt = mission.CurrentTime,
             };
+
+            // TEST 1123e: the live cloth flies too; its rigid copy stays hidden
+            // (kept only for the catch axis below).
+            f.Cloth = VrHeldExtras.TakeCloth((int)role, out List<MetaMesh> rigid);
 
             // Every copy shares the hand's pose frame (VrSkinnedWeapon.AddCopy),
             // so the entity carries the mesh frame and the copies sit at its origin.
@@ -433,15 +524,19 @@ namespace BannerlordVR.VR
                     continue;
 
                 copy.Frame = MatrixFrame.Identity;
+                bool hidden = f.Cloth != null && rigid.Exists(r => r.Pointer == meta.Pointer);
                 for (int m = 0; m < copy.MeshCount && m < 16; m++)
                 {
-                    Mesh mesh = copy.GetMeshAtIndex(m);
-                    if (mesh != null && mesh.VisibilityMask == 0)
-                        mesh.SetVisibilityMask((VisibilityMaskFlags)33);
+                    Mesh mesh = copy.SafeGetMeshAtIndex(m);
+                    if (mesh != null && (hidden || mesh.VisibilityMask == 0))
+                        mesh.SetVisibilityMask(hidden ? 0 : (VisibilityMaskFlags)33);
                 }
 
                 VrSkinnedWeapon.Opaque(copy);
                 f.Entity.AddMultiMesh(copy, true);
+                // The add puts the masks back (the restore in VrSkinnedWeapon.Detach sets them twice too).
+                if (hidden)
+                    copy.SetVisibilityMask(0);
                 f.Copies.Add(copy);
             }
 
@@ -451,20 +546,37 @@ namespace BannerlordVR.VR
                 f.Omega = w > MaxOmega ? omega * (MaxOmega / w) : omega;
             }
 
+            // TEST 1041: the long axis of its box, through the mesh origin (the haft).
+            if (VrBlade.Bounds(f.Copies, out Vec3 lo, out Vec3 hi))
+            {
+                Vec3 e = hi - lo;
+                int k = e.x >= e.y && e.x >= e.z ? 0 : e.y >= e.z ? 1 : 2;
+                f.AxisA = VrBlade.Unit(k) * VrBlade.Comp(lo, k);
+                f.AxisB = VrBlade.Unit(k) * VrBlade.Comp(hi, k);
+            }
+
+            // TEST 1045: a crossbow keeps its cocked string in flight.
+            if (agent.Equipment[slot].CurrentUsageItem?.IsCrossBow == true)
+                f.Pull = VrCrossbow.PullInEntity(f.ItemId);
+
             f.Entity.SetGlobalFrame(in f.Frame, true);
             f.Entity.SetVisibilityExcludeParents(true);
             _flights.Add(f);
+            Draw(f);
             VrHolsterView.Away(slot, true);
 
             VrLog.Info(string.Format(CultureInfo.InvariantCulture,
                 "TEST 372 flight: '{0}' let go at {1:F1} m/s{2} - it flies, lands, and glides home to its holster.",
                 itemId, peak, throwable && peak < MinMps ? " (a throwing weapon, under throw_min_mps " + MinMps.ToString("F1", CultureInfo.InvariantCulture) + ": dropped, not thrown)" : ""));
+            return f;
         }
 
         /// <summary>From AfterMissionTick, after the holster view: moves every
         /// flight on the mission clock (a pause freezes them).</summary>
         internal static void Tick()
         {
+            if (_handoff != null && Stopwatch.GetTimestamp() > _handoffUntil)
+                FinishHandoff("not fitted in 0.5 s");
             if (_broken || _flights.Count == 0)
                 return;
 
@@ -501,6 +613,8 @@ namespace BannerlordVR.VR
                         Fly(mission.Scene, f, now, dt);
                     else if (f.Phase == 1 && now - f.PhaseAt >= RestS)
                         GoHome(f, now);
+                    else if (f.Phase == 3 && (agent.Position - f.Frame.origin).Length > PlantLeaveM)
+                        GoHome(f, now);   // TEST 856: walked away from it
 
                     if (f.Phase == 2)
                     {
@@ -521,6 +635,8 @@ namespace BannerlordVR.VR
                     }
 
                     f.Entity.SetGlobalFrame(in f.Frame, true);
+                    f.Cloth?.SetGlobalFrame(in f.Frame, false);
+                    Draw(f);
                 }
             }
             catch (Exception ex)
@@ -592,11 +708,13 @@ namespace BannerlordVR.VR
                 return false;
 
             Flight best = null;
-            float bestD = CatchM;
+            float bestD = float.MaxValue;
             foreach (Flight f in _flights)
             {
-                float d = (f.Frame.origin - at).Length;
-                if (d < bestD)
+                // TEST 1041: anywhere along it, not only near its grip.
+                float d = ToSegment(at, f.Frame.TransformToParent(f.AxisA), f.Frame.TransformToParent(f.AxisB));
+                bool inAir = f.Phase == 0 || f.Phase == 2;
+                if (d < (inAir ? CatchM : GroundM) && d < bestD)
                 {
                     bestD = d;
                     best = f;
@@ -607,7 +725,7 @@ namespace BannerlordVR.VR
                 return false;
 
             HandRole role = VrGrab.RoleFor(agent.Equipment[best.Slot].Item);
-            VrHand wanted = role == HandRole.Main ? VrHandSlots.MainController : VrHandSlots.OffController;
+            VrHand wanted = VrHandSlots.Take(agent, role, hand);
             if (wanted != hand)
             {
                 NativeMethods.bvr_trigger_haptic((int)hand, 0.3f, 0.03f);
@@ -616,14 +734,78 @@ namespace BannerlordVR.VR
 
             MatrixFrame seen = best.Frame;
             EquipmentIndex slot = best.Slot;
-            End(slot, null);
+            bool planted = best.Phase == 3;
+            // TEST 1123f: the moving cloth goes back to the hand, not away.
+            if (best.Cloth != null)
+            {
+                VrHeldExtras.ReturnCloth(best.Cloth, best.ItemId);
+                best.Cloth = null;
+            }
+            if (planted)
+            {
+                _flights.Remove(best);
+                StartHandoff(best, role, VrGrab.EntityRole(agent.Equipment[slot].Item));   // TEST 1635
+            }
+            else
+            {
+                End(slot, null);
+            }
 
-            VrSkinnedWeapon.Glide(VrGrab.EntityRole(agent.Equipment[slot].Item), seen);
+            // TEST 856: a planted one is taken where it stands - still in the
+            // ground, to be pulled out - not glided up into the hand.
+            if (planted)
+            {
+                // TEST 1546: the plant's side and stuck pose when the hand closes the
+                // way it planted. TEST 1630: a hand turned over takes the other grip
+                // (judged from the plant's hand-local blade, not the drawn frames -
+                // those misjudged in 1542/1552), the stuck turn rebuilt from that grip.
+                float cos = VrWorldCollide.PlantGripCos(role, best.Rotation, best.BladeA, best.BladeB);
+                bool same = cos >= 0f;
+                bool reversed = same ? best.Reversed : !best.Reversed;
+                VrWorldCollide.Restick(role, best.Entry, best.Axis, best.Depth, best.Rotation, same, best.Frame);
+                VrSkinnedWeapon.HoldSide(VrGrab.EntityRole(agent.Equipment[slot].Item), reversed);
+                VrLog.Info(string.Format(CultureInfo.InvariantCulture,
+                    "TEST 1630: planted '{0}' (planted {1}) taken back {2} - {3} (cos {4:F2}).", best.ItemId,
+                    best.Reversed ? "reversed" : "plain", reversed ? "reversed" : "plain",
+                    same ? "the plant's grip" : "hand turned over, the other grip", cos));
+            }
+            else
+            {
+                VrSkinnedWeapon.Glide(VrGrab.EntityRole(agent.Equipment[slot].Item), seen, CatchGlideSpeed);
+                VrSkinnedWeapon.GrabbedAt(VrGrab.EntityRole(agent.Equipment[slot].Item), seen);   // TEST 1500
+                if (CatchKeepsSpot)
+                    VrSkinnedWeapon.CatchAt(VrGrab.EntityRole(agent.Equipment[slot].Item), seen, best.AxisA, best.AxisB);
+            }
             agent.TryToWieldWeaponInSlot(slot, Agent.WeaponWieldActionType.Instant, false);
             NativeMethods.bvr_trigger_haptic((int)hand, 0.6f, 0.06f);
             VrLog.Info("TEST 372 catch: " + hand + " caught '" + agent.Equipment[slot].Item?.StringId + "' "
                        + bestD.ToString("F2", CultureInfo.InvariantCulture) + " m from the hand.");
             return true;
+        }
+
+        /// <summary>TEST 1045: a crossbow flight drawn by VrDrawnBow - its prod and its
+        /// string as cocked - with the flight's own copy (the model's straight baked
+        /// string) hidden; any other flight shows its copy.</summary>
+        private static void Draw(Flight f)
+        {
+            if (f.Pull == null && !f.Drawn)
+                return;
+
+            MatrixFrame entity = f.Frame.TransformToParent(f.MeshLocal.TransformToLocalNonOrthogonal(MatrixFrame.Identity));
+            bool drawn = f.Pull != null && VrDrawnBow.Fly(entity, f.ItemId, entity.TransformToParent(f.Pull.Value));
+            if (drawn != f.Drawn)
+            {
+                f.Drawn = drawn;
+                f.Entity.SetVisibilityExcludeParents(!drawn);
+            }
+        }
+
+        private static float ToSegment(Vec3 p, Vec3 a, Vec3 b)
+        {
+            Vec3 ab = b - a;
+            float ll = ab.LengthSquared;
+            float t = ll < 1e-8f ? 0f : Math.Max(0f, Math.Min(1f, Vec3.DotProduct(p - a, ab) / ll));
+            return (a + ab * t - p).Length;
         }
 
         private static void End(EquipmentIndex slot, string why)
@@ -635,17 +817,63 @@ namespace BannerlordVR.VR
                     continue;
 
                 _flights.RemoveAt(k);
-                if (ReferenceEquals(Mission.Current, _mission))
-                {
-                    foreach (MetaMesh copy in f.Copies)
-                        f.Entity.RemoveMultiMesh(copy);
-                    f.Entity.SetVisibilityExcludeParents(false);
-                }
-
-                VrHolsterView.Away(slot, false);
-                if (why != null && Probe)
-                    VrLog.Info("TEST 372 flight: '" + f.ItemId + "' ended - " + why + ".");
+                Drop(f, why);
             }
+        }
+
+        private static void Drop(Flight f, string why)
+        {
+            if (f.Drawn)
+                VrDrawnBow.Land(f.ItemId);
+            if (ReferenceEquals(Mission.Current, _mission))
+            {
+                foreach (MetaMesh copy in f.Copies)
+                    f.Entity.RemoveMultiMesh(copy);
+                f.Entity.SetVisibilityExcludeParents(false);
+                f.Cloth?.Remove(79);
+            }
+
+            VrHolsterView.Away(f.Slot, false);
+            if (why != null && Probe)
+                VrLog.Info("TEST 372 flight: '" + f.ItemId + "' ended - " + why + ".");
+        }
+
+        // TEST 1635: a planted weapon taken back stays drawn as it stands, and the hand's
+        // copy stays hidden, until VrWorldCollide has fitted the hand to it (Fitted) - then
+        // the two swap in one frame, at the same pose. Before, the planted one went at the
+        // grab and the hand's copy showed a tick or two in the free grip ("changes copies").
+        private static Flight _handoff;
+        private static HandRole _handoffRole, _handoffShown;
+        private static long _handoffUntil;
+
+        private static void StartHandoff(Flight f, HandRole collideRole, HandRole shownRole)
+        {
+            FinishHandoff("another taken");
+            _handoff = f;
+            _handoffRole = collideRole;
+            _handoffShown = shownRole;
+            _handoffUntil = Stopwatch.GetTimestamp() + Stopwatch.Frequency / 2;
+            VrSkinnedWeapon.HideHeld(shownRole, true);
+        }
+
+        private static void FinishHandoff(string why)
+        {
+            Flight f = _handoff;
+            if (f == null)
+                return;
+            _handoff = null;
+            Drop(f, null);
+            VrSkinnedWeapon.HideHeld(_handoffShown, false);
+            if (Probe)
+                VrLog.Info("TEST 1635: planted '" + f.ItemId + "' handed to the hand - " + why + ".");
+        }
+
+        /// <summary>TEST 1635: this role's hand is fitted to the planted weapon it took - its
+        /// copy is drawn there from this frame on, so the planted one goes.</summary>
+        internal static void Fitted(HandRole role)
+        {
+            if (_handoff != null && _handoffRole == role)
+                FinishHandoff("fitted");
         }
 
         /// <summary>The flights belong to this mission; a new one starts clean.</summary>
@@ -663,6 +891,11 @@ namespace BannerlordVR.VR
         /// they are dropped untouched (TEST 308).</summary>
         internal static void Forget()
         {
+            if (_handoff != null)
+            {
+                VrSkinnedWeapon.HideHeld(_handoffShown, false);
+                _handoff = null;
+            }
             foreach (Flight f in _flights)
                 VrHolsterView.Away(f.Slot, false);
 
@@ -677,6 +910,50 @@ namespace BannerlordVR.VR
         // Seconds since the class loaded: a float of seconds since boot is too
         // coarse (8 ms after a day) for a 100 ms window.
         private static readonly long _t0 = Stopwatch.GetTimestamp();
+
+        // TEST 1015: the world speed the VR stage gives a point - what actually carries
+        // the hands: walking, the horse's gallop and its turns. The agent's Velocity is
+        // the locomotion's INTENDED speed: a weapon let go while moving got almost none
+        // of it and fell behind ("it flies backward"). Over ~50 ms of anchor samples, so
+        // one frame's step does not jitter it; a recentre or a teleport (past 30 m/s)
+        // falls back to the agent's (or horse's) own velocity.
+        private const int AnchorSamples = 16;
+        private const float CarryBaselineS = 0.05f;
+        private static readonly MatrixFrame[] _anchors = new MatrixFrame[AnchorSamples];
+        private static readonly float[] _anchorAt = new float[AnchorSamples];
+        private static int _anchorHead = -1, _anchorCount;
+
+        private static Vec3 Carried(Agent agent, Vec3 at)
+        {
+            float now = Now();
+            if (_anchorHead < 0 || now - _anchorAt[_anchorHead] > 0.002f)   // once a tick, both hands
+            {
+                if (_anchorHead >= 0 && now - _anchorAt[_anchorHead] > 0.25f)
+                    _anchorCount = 0;   // a gap (paused, a menu): not a motion
+                _anchorHead = (_anchorHead + 1) % AnchorSamples;
+                _anchors[_anchorHead] = VrCameraDriver.Anchor;
+                _anchorAt[_anchorHead] = now;
+                _anchorCount = Math.Min(AnchorSamples, _anchorCount + 1);
+            }
+
+            // The newest sample at least the baseline old, or the oldest kept.
+            int from = -1;
+            for (int k = 1; k < _anchorCount; k++)
+            {
+                from = (_anchorHead - k + AnchorSamples) % AnchorSamples;
+                if (now - _anchorAt[from] >= CarryBaselineS)
+                    break;
+            }
+
+            Vec3 fallback = VrPhysicalCombat.Carried(agent);
+            float dt = from < 0 ? 0f : now - _anchorAt[from];
+            if (dt < 1e-3f)
+                return fallback;
+
+            Vec3 v = (_anchors[_anchorHead].TransformToParent(_anchors[from].TransformToLocalNonOrthogonal(at)) - at)
+                     * (1f / dt);
+            return v.Length > 30f || float.IsNaN(v.x) ? fallback : v;
+        }
 
         private static float Now() => (float)((Stopwatch.GetTimestamp() - _t0) / (double)Stopwatch.Frequency);
     }

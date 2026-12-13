@@ -238,6 +238,23 @@ namespace BannerlordVR.VR
 
         private static bool _stoodDownLogged;
 
+        /// <summary>The mission's scene view draws into eye texture 0.</summary>
+        internal static bool Bound => _retargeted;
+
+        /// <summary>
+        /// VR off (VrFlatMode): the view stays bound - it cannot be unbound - but
+        /// nothing of the head reaches the render any more: no VP substitution or
+        /// late latch, no second eye. Tick puts all of it back on the first VR frame.
+        /// </summary>
+        internal static void StandDownForFlat()
+        {
+            VrVpPatch.StandDown();
+            NativeMethods.bvr_set_afr_eye(-1);
+            NativeMethods.bvr_set_draw_stereo(0);
+            NativeMethods.bvr_set_native_stereo(0);
+            NativeMethods.bvr_set_sim_generation(-1);
+        }
+
         /// <summary>How AFR gets the head pose into the engine's render camera.</summary>
         private enum CameraMode
         {

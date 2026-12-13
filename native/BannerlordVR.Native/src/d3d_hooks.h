@@ -35,6 +35,9 @@ void remove_hooks();
 ID3D11Device* engine_device();
 ID3D11DeviceContext* engine_context();
 
+/* TEST 1390: logs GPU LOST once if the device is gone (any thread; the watchdog). */
+void d3d_check_device_lost();
+
 /* Serialises access to the engine's immediate context, which we share with rgl's
    own rendering. Null if the interface was unavailable. */
 ID3D11Multithread* engine_multithread();
@@ -65,10 +68,23 @@ bool present_hook_ready();
 /* The thread the Present hook last ran on, or 0 if it never has. */
 uint32_t present_thread_id();
 
+/* TEST 1283: the OpenXR runtime's name - only SteamVR drops the D3D11
+   multithread lock under d3d_multithread_protect = -1 (auto). */
+void d3d_note_runtime(const char* name);
+
+/* TEST 1276: count a call on the engine's immediate context made off the render
+   thread (caller = _ReturnAddress() of the hook); report_ctx_calls logs and resets. */
+void note_ctx_call(ID3D11DeviceContext* c, void* caller);
+void report_ctx_calls();
+
 /* True when THIS thread is currently inside our Present tick. Thread-local, so
    asking it from the faulting thread says whether the fault happened underneath
    our own frame work or merely alongside it. */
 bool in_present_on_this_thread();
+
+/* TEST 1510: True while THIS thread is in the hooks after ours in Present (the
+   overlays). Their draws, clears and copies are not the engine's frame. */
+bool in_present_chain_on_this_thread();
 
 /* Frames presented so far, for a rough "how long had this been running". */
 uint64_t present_frame_count();

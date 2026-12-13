@@ -30,6 +30,13 @@ namespace BannerlordVR.VR
         /// <summary>TEST 309b: not gated on skin_tune - the live cfg keeps the
         /// tuner key on all the time, and that gate is why TEST 309 never trailed.</summary>
         private static readonly bool Enabled = VrConfig.Bool("weight", true);
+        internal static bool Original { get; private set; } = VrConfig.Bool("weight_original", false);
+
+        internal static void SetOriginal(bool original)
+        {
+            Original = original;
+            Reset();
+        }
 
         /// <summary>Turning: omega = weight_turn / (hand inertia + item inertia),
         /// clamped. 1/I rather than physics' 1/sqrt(I), so the step from a sword to
@@ -63,16 +70,12 @@ namespace BannerlordVR.VR
         private static readonly float PosMin = VrConfig.Float("weight_pos_min", 30f);
         private static readonly float PosMax = VrConfig.Float("weight_pos_max", 90f);
 
-        /// <summary>Damping ratio. Below 1 the weapon overshoots a little when
-        /// the hand stops - that carry-on is the momentum.</summary>
+        /// <summary>Damping ratio. Original mode keeps spring follow-through.</summary>
         private static readonly float Damping = Math.Max(0.1f, VrConfig.Float("weight_damping", 0.75f));
 
         private static readonly float TwoHandMult = Math.Max(1f, VrConfig.Float("weight_twohand_mult", 4f));
 
-        /// <summary>TEST 496: an EMPTY hand trails too, lightly - stiffer than any
-        /// weapon (a sword moves at ~78 rad/s, turns at ~44) and nearly critically
-        /// damped, so it lags ~0.7 cm at 0.5 m/s, ~2 cm at 1.5 m/s and never swings
-        /// past. 0 for either omega: the hand is locked to the controller again.</summary>
+        /// <summary>Empty-hand inertia. Zero for either omega disables it.</summary>
         private static readonly float HandPos = VrConfig.Float("weight_hand_pos_omega", 110f);
         private static readonly float HandRot = VrConfig.Float("weight_hand_rot_omega", 90f);
         private static readonly float HandDamp = Math.Max(0.1f, VrConfig.Float("weight_hand_damping", 0.9f));
@@ -108,6 +111,7 @@ namespace BannerlordVR.VR
         private sealed class Hand
         {
             public string Item;     // null: nothing weighted, the target passes through; "": an empty hand (TEST 496)
+            public WeaponComponentData Usage;
             public bool Carry;      // TEST 475: a rock or pot, carried
             public float Mass;
             public float Com;
@@ -154,6 +158,10 @@ namespace BannerlordVR.VR
         /// or null. Set and cleared by VrGrab.</summary>
         internal static VrHand? SupportHand;
 
+        /// <summary>TEST 827: this hand holds an item (its own, or a share of a
+        /// two-handed grip or crossbow) - an empty hand does not.</summary>
+        internal static bool Holds(HandRole role) => !string.IsNullOrEmpty(_hands[(int)role].Item);
+
         /// <summary>TEST 475: the main hand carries a rock or pot.</summary>
         internal static bool Carrying => _hands[0].Item != null && _hands[0].Carry;
 
@@ -182,8 +190,14 @@ namespace BannerlordVR.VR
             // weight, and the main hand too while it is on the stock. TEST 566: a
             // bow rides it too, and weighs on it alone (the string hand is free).
             bool xbow = main.Valid && main.Carrier == HandRole.Off && main.Equipment != EquipmentIndex.None;
-            _xbowBoth = xbow && VrCrossbow.Active && VrCrossbow.Holds(main.Controller);
-            if (xbow)
+            bool xbowMain = xbow && VrCrossbow.Holds(main.Controller);
+            _xbowBoth = xbowMain && VrCrossbow.Holds(off.Controller);
+            if (xbowMain && !_xbowBoth)
+            {
+                Resolve(agent, main, _hands[0], snap, false, true);
+                Resolve(agent, off, _hands[1], snap, false);
+            }
+            else if (xbow)
             {
                 Resolve(agent, main, _hands[1], snap, false, true);
                 if (_xbowBoth)
@@ -259,8 +273,9 @@ namespace BannerlordVR.VR
                 targetR = Turn(targetR, sag);
             }
 
-            Spring(ref hand.P, ref hand.V, targetP, hand.PosOmega * stiff, hand.Damp, _dt);
-            SpringTurn(ref hand.R, ref hand.W, targetR, hand.RotOmega * stiff, hand.Damp, _dt);
+            bool stopAtTarget = !Original && hand.Item.Length != 0;
+            Spring(ref hand.P, ref hand.V, targetP, hand.PosOmega * stiff, hand.Damp, _dt, stopAtTarget);
+            SpringTurn(ref hand.R, ref hand.W, targetR, hand.RotOmega * stiff, hand.Damp, _dt, stopAtTarget);
 
             float lagM = ClampMove(ref hand.P, ref hand.V, targetP, hand.Carry ? CarryMaxLagM : MaxLagM,
                                    out bool clampedMove);
@@ -284,10 +299,10 @@ namespace BannerlordVR.VR
 
         /// <summary>TEST 562: where this tick's weighted target puts the hand -
         /// false while nothing weighs on it or it has not stepped this tick.</summary>
-        internal static bool TryOut(HandRole role, out Vec3 point)
+        internal static bool TryOut(HandRole role, out MatrixFrame world)
         {
             Hand hand = _hands[(int)role];
-            point = hand.Out.origin;
+            world = hand.Out;
             return Enabled && !string.IsNullOrEmpty(hand.Item) && hand.SteppedTick == _tick;
         }
 
@@ -296,6 +311,7 @@ namespace BannerlordVR.VR
             foreach (Hand hand in _hands)
             {
                 hand.Item = null;
+                hand.Usage = null;
                 hand.Snap = true;
                 hand.SteppedTick = -1;
                 hand.HaveAxis = false;
@@ -315,11 +331,12 @@ namespace BannerlordVR.VR
                    && !(VrBow.HoldsArrow && VrBow.StringController == slot.Controller) && !VrCrossbow.Active;
         }
 
-        /// <param name="crossbow">TEST 562: <paramref name="slot"/> is the crossbow
-        /// another hand carries, and <paramref name="hand"/> is that hand.</param>
-        private static void Resolve(Agent agent, VrHandSlot slot, Hand hand, bool snap, bool light, bool crossbow = false)
+        /// <param name="carriedByOtherHand">The slot's bow or crossbow is drawn
+        /// on another hand, and <paramref name="hand"/> carries its weight.</param>
+        private static void Resolve(Agent agent, VrHandSlot slot, Hand hand, bool snap, bool light, bool carriedByOtherHand = false)
         {
             string item = null;
+            WeaponComponentData usage = null;
             bool carry = false;
             float mass = 0f;
             float inertia = 0f;
@@ -328,21 +345,17 @@ namespace BannerlordVR.VR
 
             try
             {
-                // Melee weapons and shields: a bow is aimed, and a trailing aim is
-                // just a worse aim. TEST 562: a crossbow is heavy enough that its
-                // weight is the point. TEST 664: a throwing weapon too - VrThrow takes
-                // the throw's speed and direction from the controller itself, so only
-                // what is seen trails.
-                if (slot.Valid && slot.Equipment != EquipmentIndex.None && (slot.Carrier == slot.Role || crossbow))
+                // Use every wielded weapon usage, including ranged and modded classes.
+                // VrThrow still takes release speed and direction from the controller.
+                if (slot.Valid && slot.Equipment != EquipmentIndex.None && (slot.Carrier == slot.Role || carriedByOtherHand))
                 {
                     MissionWeapon weapon = agent.Equipment[slot.Equipment];
-                    WeaponComponentData usage = weapon.IsEmpty ? null : weapon.CurrentUsageItem;
+                    usage = weapon.IsEmpty ? null : weapon.CurrentUsageItem;
                     // TEST 475: and a siege rock or pot, which is carried.
                     carry = usage != null && usage.WeaponClass == WeaponClass.Boulder;
-                    bool xbow = crossbow && usage != null && usage.IsCrossBow;
-                    bool bow = crossbow && usage != null && usage.IsBow;
-                    bool thrown = weapon.Item?.ItemType == ItemObject.ItemTypeEnum.Thrown;
-                    if (usage != null && weapon.Item != null && (usage.IsShield || usage.IsMeleeWeapon || carry || xbow || bow || thrown))
+                    bool xbow = usage != null && usage.IsCrossBow;
+                    bool bow = usage != null && usage.IsBow;
+                    if (usage != null && weapon.Item != null)
                     {
                         item = weapon.Item.StringId ?? "?";
                         mass = Math.Max(0f, weapon.Item.Weight);
@@ -368,10 +381,11 @@ namespace BannerlordVR.VR
             if (snap)
                 hand.Snap = true;
 
-            if (item == hand.Item)
+            if (item == hand.Item && ReferenceEquals(usage, hand.Usage))
                 return;
 
             hand.Item = item;
+            hand.Usage = usage;
             hand.Snap = true;
             hand.HaveAxis = false;
 
@@ -428,12 +442,13 @@ namespace BannerlordVR.VR
             if (snap)
                 off.Snap = true;
 
-            if (off.Item == main.Item)
-                return;
-
             // From passing through to trailing is seamless: its state is the
             // target until now.
+            if (off.Item != main.Item || !ReferenceEquals(off.Usage, main.Usage))
+                off.HaveAxis = false;
             off.Item = main.Item;
+            off.Usage = main.Usage;
+            off.Carry = main.Carry;
             off.Mass = main.Mass;
             off.Com = main.Com;
             off.RotOmega = main.RotOmega;
@@ -495,7 +510,8 @@ namespace BannerlordVR.VR
 
         /// <summary>A damped spring pulling p to target, substepped so it is
         /// stable at any dt.</summary>
-        internal static void Spring(ref Vec3 p, ref Vec3 v, Vec3 target, float omega, float zeta, float dt)
+        internal static void Spring(ref Vec3 p, ref Vec3 v, Vec3 target, float omega, float zeta, float dt,
+                                    bool stopAtTarget = false)
         {
             int steps = Steps(omega, dt);
             float h = dt / steps;
@@ -503,13 +519,14 @@ namespace BannerlordVR.VR
             for (int i = 0; i < steps; i++)
             {
                 v += ((target - p) * (omega * omega) - v * (2f * zeta * omega)) * h;
-                p += v * h;
+                p += stopAtTarget ? BoundedStep(ref v, target - p, h) : v * h;
             }
         }
 
         /// <summary>The same spring on a rotation: the error is the rotation
         /// vector from r to target, w the angular velocity, both in r's parent.</summary>
-        private static void SpringTurn(ref Mat3 r, ref Vec3 w, Mat3 target, float omega, float zeta, float dt)
+        private static void SpringTurn(ref Mat3 r, ref Vec3 w, Mat3 target, float omega, float zeta, float dt,
+                                       bool stopAtTarget = true)
         {
             int steps = Steps(omega, dt);
             float h = dt / steps;
@@ -518,14 +535,40 @@ namespace BannerlordVR.VR
             {
                 Vec3 error = Between(r, target);
                 w += (error * (omega * omega) - w * (2f * zeta * omega)) * h;
-                r = Turn(r, w * h);
+                r = Turn(r, stopAtTarget ? BoundedStep(ref w, error, h) : w * h);
             }
+        }
+
+        /// <summary>Keep spring momentum toward the target, without coasting
+        /// sideways, away from it on a reversal, or through it on a stop.</summary>
+        private static Vec3 BoundedStep(ref Vec3 velocity, Vec3 error, float dt)
+        {
+            if (dt <= 0f)
+                return Vec3.Zero;
+
+            float distance = error.Length;
+            if (distance < 1e-7f)
+            {
+                velocity = Vec3.Zero;
+                return error;
+            }
+
+            Vec3 direction = error * (1f / distance);
+            float speed = Math.Max(0f, Vec3.DotProduct(velocity, direction));
+            if (speed * dt >= distance)
+            {
+                velocity = Vec3.Zero;
+                return error;
+            }
+
+            velocity = direction * speed;
+            return velocity * dt;
         }
 
         private static int Steps(float omega, float dt)
         {
             int steps = (int)Math.Ceiling(omega * dt / MaxPhase);
-            return Math.Max(1, Math.Min(16, steps));
+            return Math.Max(1, steps);
         }
 
         /// <summary>Holds p within max of target and drops the velocity that

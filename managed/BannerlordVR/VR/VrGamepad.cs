@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using BannerlordVR.Interop;
 using TaleWorlds.InputSystem;
 using TaleWorlds.MountAndBlade;
@@ -63,19 +63,6 @@ namespace BannerlordVR.VR
         /// <summary>Grip travel that counts as a bumper press.</summary>
         private static readonly float GripThreshold = VrConfig.Float("gamepad_grip", 0.5f);
 
-        /// <summary>
-        /// How long after the last touch of a controller the VR pad still claims
-        /// priority over the mouse. See VrInputManager.IsMouseActive - the game
-        /// only honours controller keys while Input.IsGamepadActive, and that is
-        /// IsControllerConnected AND NOT IsMouseActive.
-        ///
-        /// 0 means "always", which is right for a player who never takes the
-        /// headset off and wrong for one who is debugging on the monitor with a
-        /// mouse in hand. A few seconds lets both work without a setting.
-        /// </summary>
-        private static readonly float PrioritySeconds =
-            VrConfig.Float("gamepad_priority_seconds", 3f);
-
         // 256 because InputKey is a byte-ranged enum and the controller keys live
         // at 222..255. A flat array indexed by the key is the whole lookup.
         private const int KeyCount = 256;
@@ -85,7 +72,6 @@ namespace BannerlordVR.VR
         private static readonly Vec2[] Analog = new Vec2[KeyCount];
 
         private static bool _tracked;
-        private static float _idleSeconds = float.MaxValue;
         private static bool _loggedFirst;
         private static bool _broken;
         private static bool _groundGripWasDown;
@@ -119,24 +105,24 @@ namespace BannerlordVR.VR
         public static bool Active => Enabled && !_broken && _tracked;
 
         /// <summary>
-        /// True while the player is actually using the controllers, as opposed to
-        /// merely wearing them. Drives the mouse hand-off.
+        /// The controllers drive the game: the game sees a connected pad with the
+        /// mouse inactive (VrInputManager.IsMouseActive), and the icons are ours.
+        /// Drives the mouse hand-off.
         /// </summary>
-        public static bool HasPriority =>
-            Active && (PrioritySeconds <= 0f || _idleSeconds < PrioritySeconds || InMenu());
+        public static bool HasPriority => Active && _padLast;
 
         /// <summary>
-        /// A menu holds the pad's priority open regardless of the idle timer.
-        ///
-        /// The timer exists so someone debugging on the monitor with a mouse in
-        /// hand can take control back, and that is worth keeping during play.
-        /// In a menu it is actively harmful: stop to read for three seconds and
-        /// priority lapses, Input.IsGamepadActive goes false, the interface drops
-        /// out of focus navigation and the highlight disappears - then the next
-        /// nudge of the stick brings it back. That flicker is what makes menu
-        /// navigation feel broken rather than smooth, and there is no mouse being
-        /// reached for inside a headset anyway.
+        /// The layout follows the device used last, as with a real pad: a key or a
+        /// mouse click (VR off: also a mouse move) gives the keyboard layout, any
+        /// controller button gives ours back. Set by a controller key going down,
+        /// cleared by <see cref="NoteKeyboardMouse"/>. It used to lapse after 3 s
+        /// of resting hands (gamepad_priority_seconds) - every icon turned into a
+        /// keyboard key while the player stood still reading.
         /// </summary>
+        private static bool _padLast = true;
+
+        internal static void NoteKeyboardMouse() => _padLast = false;
+
         /// <summary>1 (default) makes the stick fly the deployment camera without
         /// holding the left trigger. 0 restores the vanilla modifier.</summary>
         private static readonly bool FlyDeployment =
@@ -146,6 +132,15 @@ namespace BannerlordVR.VR
         /// deployment way and so reads the stick only under the trigger too
         /// (TEST 397, FreeCameraFlightPatch).</summary>
         private static bool InDeployment() => VrMissionPhase.FlyLikeDeployment;
+
+        /// <summary>TEST 826: a mission the player is fighting in, no menu up.</summary>
+        private static bool InBattle() => Mission.Current != null
+            && (VrMissionPhase.VrDrivesLook || VrFlatMode.On) && !InMenu();
+
+        private static float _lThumbHeld, _tickDt;
+        private static bool _lThumbChord;
+        private static InputKey _menuKey = InputKey.Invalid;
+        private const float TapSeconds = 0.35f;
 
         private static bool InMenu()
         {
@@ -189,6 +184,7 @@ namespace BannerlordVR.VR
         {
             if (!Enabled || _broken)
                 return;
+            _tickDt = Math.Max(dt, 0f);     // TEST 826: the L3 tap's clock
 
             try
             {
@@ -235,6 +231,11 @@ namespace BannerlordVR.VR
                     _tracked = true;
                     if (!suppressed)
                         anyInput |= Hand(input.Right, left: false);
+
+                    // TEST 1005: right hand's touch set is bits 8-15.
+                    if (!suppressed && MiddleThumbrest
+                        && ((NativeMethods.bvr_get_finger_touch() >> 8) & VrFingerRig.TouchThumbrest) != 0)
+                        Set(InputKey.MiddleMouseButton, true);
                 }
                 else
                 {
@@ -245,6 +246,7 @@ namespace BannerlordVR.VR
 
                 // TEST 443: the left stick held in recentres.
                 RecentreHold(Math.Max(dt, 0f));
+                HoldOrderProbe(Math.Max(dt, 0f));
 
                 EncyclopediaHold(Down[(int)InputKey.ControllerRUp] && !VrInputManager.PanelOpen, dt);
 
@@ -281,7 +283,10 @@ namespace BannerlordVR.VR
                 // Held directions step a menu more than once. See ApplyRepeat.
                 ApplyRepeat(Math.Max(dt, 0f));
 
-                _idleSeconds = anyInput ? 0f : _idleSeconds + Math.Max(dt, 0f);
+                // A press, not a resting finger: a key that went down this frame.
+                for (int i = 0; i < KeyCount && !_padLast; i++)
+                    if (Down[i] && !Was[i])
+                        _padLast = true;
 
                 if (_tracked && !_loggedFirst)
                 {
@@ -309,6 +314,19 @@ namespace BannerlordVR.VR
         {
             bool used = false;
 
+            // TEST 1502: a quick click of the index trigger on a held weapon flips it;
+            // the press is held back from the game until it is known to be a hold.
+            if (VrGrab.FlipTap(left, h))
+                NativeMethods.ClearPhysicalTrigger(ref h);
+
+            // On the map table the INDEX triggers are the game's triggers (MapZoomIn
+            // RT / MapZoomOut LT) and the grips its bumpers (RB fast-forward), whatever
+            // controls_swap_trigger_grip says - or, with map_zoom_grips (the default), the
+            // other way round (VR Settings > Interface). The laser points with the right
+            // hand there and clicks with A, so neither press is needed for it.
+            if (Mission.Current == null && VrMapStereo.Live)
+                NativeMethods.MapTriggerLayout(ref h, VrConfig.Bool("map_zoom_grips", true));
+
             Vec2 stick = ApplyDeadzone(h.ThumbstickX, h.ThumbstickY);
 
             // Kept for the stick mouse. The deadzoned value, not the raw one, so
@@ -321,11 +339,44 @@ namespace BannerlordVR.VR
             // first - so by the time the right hand runs, this is already known.
             bool thumbDown = (h.Buttons & (int)BvrButton.ThumbClick) != 0;
 
+            // TEST 964: both sticks in is the VR panel's chord (VrMenu) - neither
+            // click reaches the game. The right one is last tick's for the left.
+            bool panelChord = thumbDown && (left ? _rThumbDown : _lThumbDown);
             if (left)
                 _lThumbDown = thumbDown;
+            else
+                _rThumbDown = thumbDown;
 
+            // TEST 826: in battle L3 is the game's CameraToggle, and the same press
+            // is our recentre hold and D-pad chord - every recentre toggled the
+            // camera, and the engine's camera mode took the shoulder armour out of
+            // the view (mask 33 -> 32, the TEST 825 probe). There a quick tap
+            // reaches the game on release; a hold or a chord never does.
+            if (left && InBattle())
+            {
+                if (thumbDown)
+                {
+                    _lThumbHeld += _tickDt;
+                    // TEST 1106: held with a hand at a holster, it picks the shoulder's
+                    // second weapon - not the camera toggle.
+                    if (_recentreDone || panelChord || Math.Abs(_rStickX) >= DigitalThreshold
+                        || Math.Abs(_rStickY) >= DigitalThreshold
+                        || VrHolster.AtHolster(true) || VrHolster.AtHolster(false))
+                        _lThumbChord = true;
+                    used = true;
+                }
+                else if (_lThumbHeld > 0f)
+                {
+                    if (!_lThumbChord && _lThumbHeld <= TapSeconds && !VrTwoHand.ThumbOwned(true))
+                        Set(InputKey.ControllerLThumb, true);
+                    _lThumbHeld = 0f;
+                    _lThumbChord = false;
+                }
+            }
             // TEST 374: the main stick held in slides a two-handed grip - not R3.
-            if (thumbDown && !VrTwoHand.ThumbOwned(left))
+            // TEST 1106: nor while a hand is at a holster (the second weapon's modifier).
+            else if (thumbDown && !panelChord && !VrTwoHand.ThumbOwned(left)
+                     && !VrHolster.AtHolster(true) && !VrHolster.AtHolster(false))
             {
                 Set(left ? InputKey.ControllerLThumb : InputKey.ControllerRThumb, true);
                 used = true;
@@ -425,6 +476,17 @@ namespace BannerlordVR.VR
                 // stick itself is borrowed.
             }
 
+            // A real D-pad (Steam Frame, left controller) is the game's D-pad as is;
+            // the chord above still works too.
+            if (left && (h.Buttons & (int)(BvrButton.DpadUp | BvrButton.DpadDown | BvrButton.DpadLeft | BvrButton.DpadRight)) != 0)
+            {
+                Set(InputKey.ControllerLUp,    (h.Buttons & (int)BvrButton.DpadUp) != 0);
+                Set(InputKey.ControllerLDown,  (h.Buttons & (int)BvrButton.DpadDown) != 0);
+                Set(InputKey.ControllerLLeft,  (h.Buttons & (int)BvrButton.DpadLeft) != 0);
+                Set(InputKey.ControllerLRight, (h.Buttons & (int)BvrButton.DpadRight) != 0);
+                used = true;
+            }
+
             // The digital directions as well as the axis. Bannerlord binds BOTH -
             // "Up" is W or ControllerLStickUp, while "MovementAxisY" is the stick -
             // and which one a given screen reads is its business, not ours.
@@ -453,7 +515,19 @@ namespace BannerlordVR.VR
             // Pre-battle no trigger reaches the game: LTrigger hides the formation
             // screen's mouse (the left stick's fly claims it below), and RTrigger
             // is the right grip's ground click.
-            bool triggerToGame = !VrMissionPhase.Deploying && VrHolster.TriggerKeyAllowed(left);
+            // TEST 1140: the order menu's pass-through (TEST 571) is for a press made
+            // IN the menu. A trigger already held when it opens - the grip on a sword,
+            // under controls_swap_trigger_grip - reached the game as a vanilla Attack
+            // each time a tapped HoldOrder opened the menu.
+            int oi = left ? 0 : 1;
+            bool tDown = h.Trigger >= TriggerThreshold;
+            if (!tDown)
+                _orderPress[oi] = false;
+            else if (!_orderPressWas[oi])
+                _orderPress[oi] = VrMissionPhase.OrderMenuOpen;
+            _orderPressWas[oi] = tDown;
+            bool triggerToGame = !VrMissionPhase.Deploying && VrHolster.TriggerKeyAllowed(left)
+                                 && (!VrMissionPhase.OrderMenuOpen || _orderPress[oi]);
             if (h.Trigger > 0.01f)
             {
                 if (triggerToGame)
@@ -544,7 +618,29 @@ namespace BannerlordVR.VR
                     _groundGripSelectedTroop = false;
                     GroundDragging = false;
                 }
-                if (!VrMissionPhase.Deploying)
+                // TEST 1008: at a ship's helm the INDEX triggers are the ship's ballista,
+                // vanilla's own pad keys - left = ToggleRangedWeaponOrderMode (LTrigger),
+                // right = Attack (RTrigger), which fires it while aiming. The grips stay
+                // on the tiller and the sticks steer and aim, so a ship sails and shoots
+                // at once.
+                bool physTrigger = NativeMethods.PhysicalTrigger(h) >= TriggerThreshold;
+                bool helmTrigger = VrHelm.Piloting && physTrigger;
+                // TEST 1008b probe: "at the helm the triggers only open orders".
+                int ti = left ? 0 : 1;
+                if (physTrigger && !_helmProbeDown[ti] && _helmProbes < 20
+                    && Mission.Current?.MainAgent?.IsUsingGameObject == true)
+                {
+                    _helmProbes++;
+                    VrLog.Info("TEST 1008 helm: " + (left ? "left" : "right") + " index trigger while using "
+                               + (Mission.Current.MainAgent.CurrentlyUsedGameObject?.GetType().Name ?? "?")
+                               + " - at the helm " + VrHelm.Piloting + ", sent "
+                               + (helmTrigger ? (left ? "LTrigger (toggle ballista aim)" : "RTrigger (fire)")
+                                              : (left ? "LBumper" : "RBumper")) + ".");
+                }
+                _helmProbeDown[ti] = physTrigger;
+                if (helmTrigger)
+                    Set(left ? InputKey.ControllerLTrigger : InputKey.ControllerRTrigger, true);
+                else if (!VrMissionPhase.Deploying)
                     Set(left ? InputKey.ControllerLBumper : InputKey.ControllerRBumper,
                         grip && !VrCrossbow.TriggerOwned(left) && !VrSiege.TriggerOwned(left));
             }
@@ -566,9 +662,13 @@ namespace BannerlordVR.VR
             else
             {
                 // Pre-battle A is the vanilla pad's A; the right grip is the laser's click.
+                // A turning a tutorial page is not also a jump, nor B answering the
+                // welcome a game key (VrTutorial).
+                bool tutorialA = VrTutorial.Eat(0, primary);
+                bool tutorialB = VrTutorial.Eat(1, secondary);
                 Set(!VrMissionPhase.Deploying && VrLaser.Active
-                    ? InputKey.LeftMouseButton : InputKey.ControllerRDown, primary);
-                Set(InputKey.ControllerRRight, secondary); // B
+                    ? InputKey.LeftMouseButton : InputKey.ControllerRDown, primary && !tutorialA);
+                Set(InputKey.ControllerRRight, secondary && !tutorialB); // B
             }
 
             used |= primary || secondary;
@@ -576,11 +676,20 @@ namespace BannerlordVR.VR
             // Touch has one menu button, on the left hand. Start rather than Back,
             // because Start is what opens things and Back is what closes them -
             // and closing already has a face button.
+            // TEST 826: in battle ControllerROption is also SelectOrderReturn (the F9
+            // order) - "the pause button does a command". Escape is the pause menu
+            // and nothing else there.
+            // Chosen on the press and held to the release: the menu it opens ends
+            // InBattle, and switching keys mid-press would read as a second press.
             if ((h.Buttons & (int)BvrButton.Menu) != 0)
             {
-                Set(InputKey.ControllerROption, true);
+                if (_menuKey == InputKey.Invalid)
+                    _menuKey = InBattle() ? InputKey.Escape : InputKey.ControllerROption;
+                Set(_menuKey, true);
                 used = true;
             }
+            else if (left)
+                _menuKey = InputKey.Invalid;
 
             return used;
         }
@@ -622,9 +731,78 @@ namespace BannerlordVR.VR
         internal static bool DpadThumbrest = VrConfig.Bool("dpad_thumbrest", false);
         private static bool _lRestDown;
 
+        /// <summary>TEST 1005: 1: the right thumbrest touched holds the middle
+        /// mouse button. Off by default; the VR panel sets it.</summary>
+        internal static bool MiddleThumbrest = VrConfig.Bool("middle_thumbrest", false);
+
+        private static readonly bool[] _helmProbeDown = new bool[2];
+        private static int _helmProbes;
+        private static readonly bool[] _orderPress = new bool[2], _orderPressWas = new bool[2];
+
+        // TEST 1140 probe: "HoldOrder only shows the indicators, the order menu never
+        // opens". Logs what the game's order handler gates its tick on, once a press.
+        private static float _holdOrderHeld;
+        private static bool _holdOrderLogged;
+        private static int _holdOrderProbes;
+
+        private static void HoldOrderProbe(float dt)
+        {
+            Mission mission = Mission.Current;
+            if (mission == null || VrMissionPhase.Deploying || !Down[(int)InputKey.ControllerLBumper])
+            {
+                _holdOrderHeld = 0f;
+                _holdOrderLogged = false;
+                return;
+            }
+            _holdOrderHeld += dt;
+            if (_holdOrderLogged || _holdOrderHeld < 0.4f || VrMissionPhase.OrderMenuOpen || _holdOrderProbes >= 20)
+                return;
+            _holdOrderLogged = true;
+            _holdOrderProbes++;
+            try
+            {
+                var screen = TaleWorlds.ScreenSystem.ScreenManager.TopScreen as TaleWorlds.MountAndBlade.View.Screens.MissionScreen;
+                string radial = "?";
+                if (screen != null
+                    && HarmonyLib.AccessTools.Field(screen.GetType(), "_objectsWithActiveRadialMenu")?.GetValue(screen)
+                        is System.Collections.IEnumerable owners)
+                {
+                    radial = "";
+                    foreach (object o in owners)
+                        radial += (radial.Length > 0 ? ", " : "") + (o?.GetType().Name ?? "null");
+                }
+                string handler = "no order handler";
+                foreach (MissionBehavior b in mission.MissionBehaviors)
+                {
+                    if (b.GetType().Name != "MissionGauntletSingleplayerOrderUIHandler")
+                        continue;
+                    object vm = HarmonyLib.AccessTools.Field(b.GetType(), "_dataSource")?.GetValue(b);
+                    object layer = HarmonyLib.AccessTools.Field(b.GetType(), "_gauntletLayer")?.GetValue(b);
+                    handler = "toggle shown " + (vm?.GetType().GetProperty("IsToggleOrderShown")?.GetValue(vm) ?? "?")
+                              + ", holding " + (vm?.GetType().GetProperty("IsHolding")?.GetValue(vm) ?? "?")
+                              + ", layer active " + ((layer as TaleWorlds.ScreenSystem.ScreenLayer)?.IsActive.ToString() ?? "?")
+                              + ", hold handled " + (HarmonyLib.AccessTools.Field(b.GetType(), "_holdHandled")?.GetValue(b) ?? "?")
+                              + ", scene hit " + (screen?.SceneLayer?.IsHitThisFrame.ToString() ?? "?")
+                              + ", layer hit " + ((layer as TaleWorlds.ScreenSystem.ScreenLayer)?.IsHitThisFrame.ToString() ?? "?");
+                    break;
+                }
+                VrLog.Info("TEST 1140 probe: HoldOrder (LBumper) held 0.4 s and no order menu - radial owners ["
+                           + radial + "], photo mode " + (screen?.IsPhotoModeEnabled.ToString() ?? "?")
+                           + ", dialog " + (screen?.GetType().GetInterface("IMissionScreen")?.GetMethod("GetDisplayDialog")?.Invoke(screen, null) ?? "?")
+                           + ", state disabled " + TaleWorlds.Core.GameStateManager.Current?.ActiveStateDisabledByUser
+                           + ", gamepad " + TaleWorlds.InputSystem.Input.IsGamepadActive
+                           + ", mission " + mission.CurrentState + "/" + mission.Mode + "; " + handler + ".");
+            }
+            catch (Exception ex)
+            {
+                VrLog.Warn("TEST 1140 probe failed: " + ex.Message);
+            }
+        }
+
         /// <summary>The left stick pressed in, from the frame's own sample. The
         /// left hand is read first, so the right hand can rely on it.</summary>
         private static bool _lThumbDown;
+        private static bool _rThumbDown;
 
         /// <summary>
         /// TEST 443: holding the left stick in for recenter_hold_seconds (3) is the
@@ -644,8 +822,8 @@ namespace BannerlordVR.VR
                 return;
             }
 
-            if (Math.Abs(_rStickX) >= DigitalThreshold || Math.Abs(_rStickY) >= DigitalThreshold)
-                _recentreDone = true;   // the D-pad chord: void until released
+            if (Math.Abs(_rStickX) >= DigitalThreshold || Math.Abs(_rStickY) >= DigitalThreshold || _rThumbDown)
+                _recentreDone = true;   // the D-pad chord or the panel's (TEST 964): void until released
             if (_recentreDone)
                 return;
 

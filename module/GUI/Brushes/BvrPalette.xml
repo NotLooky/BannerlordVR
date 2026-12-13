@@ -1,0 +1,14 @@
+<Brushes>
+  <!-- BannerlordVR TEST 1564: the stone border of vanilla Frame1Brush without its dark
+       canvas, so the campaign palette's fill can be the map bar's own stone. -->
+  <Brush Name="BvrPalette.Frame">
+    <Layers>
+      <BrushLayer Name="Default" ExtendTop="27" ExtendLeft="26" ExtendRight="27" ExtendBottom="29" Sprite="Frame1_frame" OverlayMethod="CoverWithTexture" OverlaySprite="stone_texture_overlay" />
+    </Layers>
+    <Styles>
+      <Style Name="Default">
+        <BrushLayer Name="Default" />
+      </Style>
+    </Styles>
+  </Brush>
+</Brushes>

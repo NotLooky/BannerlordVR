@@ -116,7 +116,7 @@ namespace BannerlordVR.VR
         /// </summary>
         private static readonly string[] ControllerSuffix =
         {
-            "", "psvr2", "quest3",
+            "", "psvr2", "quest3", "pimax",
         };
 
         private static int _controller;
@@ -368,6 +368,8 @@ namespace BannerlordVR.VR
 
             _controller = index;
             VrConfig.Save("grip_controller", ControllerSuffix[index]);
+            VrConfig.ReloadForController();   // TEST 1420: that controller's own weapon/hand alignment
+            VrSkinnedWeapon.ReloadPoses();
 
             for (int i = 0; i < Roles; i++)
             {
@@ -904,12 +906,12 @@ namespace BannerlordVR.VR
         private static string ReadAdj(HandRole role)
         {
             string own = Read(AdjKey(role));
-            return !string.IsNullOrEmpty(own) || _profile == 0
+            return !string.IsNullOrEmpty(own) || _profile == 0 || _profile == 3
                 ? own
                 : Read(role == HandRole.Main ? "grip_adjust_main" : "grip_adjust_off");
         }
 
-        private static int _profile = Math.Max(0, Math.Min(2, VrConfig.Int("skin_profile", 0)));
+        private static int _profile = Math.Max(0, Math.Min(3, VrConfig.Int("skin_profile", 0)));
 
         /// <summary>TEST 752: both hands' adjustments follow the pose profile;
         /// unsaved slider edits are dropped, like the weapons'. The measured

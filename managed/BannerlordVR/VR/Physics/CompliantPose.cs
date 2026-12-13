@@ -16,14 +16,14 @@ namespace BannerlordVR.VR.Physics
             bool found = false;
             for (int n = 0; n < 16 && ancestor >= 0; n++)
             {
-                string name = (skeleton.GetBoneName(ancestor) ?? "").ToLowerInvariant();
+                string name = (skeleton.SafeGetBoneName(ancestor) ?? "").ToLowerInvariant();
                 if (ancestor == shoulder || (shoulder < 0 && (name.Contains("upperarm") || name.Contains("upper_arm"))))
                 { shoulder = ancestor; found = true; break; }
                 ancestor = skeleton.GetParentBoneIndex(ancestor);
             }
             if (!found || shoulder < 0) return false;
-            Vec3 shoulderPos = skeleton.GetBoneEntitialFrameWithIndex(shoulder).origin;
-            Vec3 handPos = skeleton.GetBoneEntitialFrameWithIndex(hand).origin;
+            Vec3 shoulderPos = skeleton.SafeGetBoneEntitialFrameWithIndex(shoulder).origin;
+            Vec3 handPos = skeleton.SafeGetBoneEntitialFrameWithIndex(hand).origin;
             // Native humans contain foretwist and upperarm_twist nodes. Select
             // the actual bend from the chain's geometry rather than skipping
             // every node named twist (which skipped the native elbow entirely).
@@ -34,7 +34,7 @@ namespace BannerlordVR.VR.Physics
             ancestor = skeleton.GetParentBoneIndex(hand);
             for (int n = 0; n < 16 && ancestor >= 0 && ancestor != shoulder; n++)
             {
-                Vec3 position = skeleton.GetBoneEntitialFrameWithIndex(ancestor).origin;
+                Vec3 position = skeleton.SafeGetBoneEntitialFrameWithIndex(ancestor).origin;
                 float projection = InteractionMath.Dot(position - shoulderPos, arm) / armLength2;
                 float bend = (position - (shoulderPos + arm * projection)).LengthSquared;
                 float score = bend - Math.Abs(projection - .5f) * .0001f;
@@ -43,7 +43,7 @@ namespace BannerlordVR.VR.Physics
                 ancestor = skeleton.GetParentBoneIndex(ancestor);
             }
             if (elbow < 0) return false;
-            Vec3 elbowPos = skeleton.GetBoneEntitialFrameWithIndex(elbow).origin;
+            Vec3 elbowPos = skeleton.SafeGetBoneEntitialFrameWithIndex(elbow).origin;
             float reach = (shoulderPos - elbowPos).Length + (elbowPos - handPos).Length;
             target.origin = shoulderPos + InteractionMath.ClampMagnitude(target.origin - shoulderPos, reach * .98f);
             for (int pass = 0; pass < 4; pass++)
@@ -52,7 +52,7 @@ namespace BannerlordVR.VR.Physics
                 Aim(skeleton, shoulder, hand, target.origin, .30f);
             }
             // Wrist orientation follows the grip; its position comes from the solved chain.
-            MatrixFrame wrist = skeleton.GetBoneEntitialFrameWithIndex(hand);
+            MatrixFrame wrist = skeleton.SafeGetBoneEntitialFrameWithIndex(hand);
             wrist.rotation = target.rotation;
             WriteEntity(skeleton, hand, wrist);
             return true;
@@ -60,8 +60,8 @@ namespace BannerlordVR.VR.Physics
 
         public static void Aim(Skeleton skeleton, sbyte joint, sbyte endpoint, Vec3 target, float maxAngle)
         {
-            MatrixFrame frame = skeleton.GetBoneEntitialFrameWithIndex(joint);
-            Vec3 from = skeleton.GetBoneEntitialFrameWithIndex(endpoint).origin - frame.origin;
+            MatrixFrame frame = skeleton.SafeGetBoneEntitialFrameWithIndex(joint);
+            Vec3 from = skeleton.SafeGetBoneEntitialFrameWithIndex(endpoint).origin - frame.origin;
             Vec3 to = target - frame.origin;
             frame.rotation.s = InteractionMath.RotateTowards(from, to, frame.rotation.s, maxAngle);
             frame.rotation.f = InteractionMath.RotateTowards(from, to, frame.rotation.f, maxAngle);
@@ -73,12 +73,12 @@ namespace BannerlordVR.VR.Physics
         {
             sbyte parent = skeleton.GetParentBoneIndex(bone);
             if (parent < 0) return; // Never drag or rotate the root.
-            MatrixFrame local = skeleton.GetBoneEntitialFrameWithIndex(parent).TransformToLocalNonOrthogonal(entityFrame);
+            MatrixFrame local = skeleton.SafeGetBoneEntitialFrameWithIndex(parent).TransformToLocalNonOrthogonal(entityFrame);
             skeleton.SetBoneLocalFrame(bone, local);
             // Rebuilding from locals otherwise loses the placed root (including rider lift).
             for (sbyte i = 0; i < skeleton.GetBoneCount(); i++)
                 if (skeleton.GetParentBoneIndex(i) < 0)
-                    skeleton.SetBoneLocalFrame(i, skeleton.GetBoneEntitialFrameWithIndex(i));
+                    skeleton.SetBoneLocalFrame(i, skeleton.SafeGetBoneEntitialFrameWithIndex(i));
             skeleton.UpdateEntitialFramesFromLocalFrames();
         }
     }

@@ -35,6 +35,7 @@ $allowed = @(
     'BannerlordVR.pdb',
     'BannerlordVR.Native.dll',
     'BannerlordVR.Native.pdb',
+    'BannerlordVR.Physics.Native.dll',   # enemy physics (PR 5); purged by mistake 2026-11-05
     'openxr_loader.dll',
     'nvngx_dlss.dll'      # bundled DLSS; managed startup upgrades an older game runtime
 )
@@ -63,7 +64,10 @@ foreach ($src in $sources) {
 }
 
 # --- 2. module manifest ---------------------------------------------------
-Get-ChildItem (Join-Path $repoRoot 'module') -File -Recurse | ForEach-Object {
+# Not BannerlordVR.default.cfg: step 2b writes it, and copying the repo's over it first
+# lost the weapon poses the mod had saved into the deployed one (2026-11-24).
+Get-ChildItem (Join-Path $repoRoot 'module') -File -Recurse |
+    Where-Object { $_.Name -ne 'BannerlordVR.default.cfg' } | ForEach-Object {
     Write-Host "  copy  $($_.Name)"
     if (-not $DryRun) {
         Copy-Item $_.FullName -Destination $moduleDir -Force

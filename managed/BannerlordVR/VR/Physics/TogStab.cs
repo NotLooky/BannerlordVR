@@ -85,7 +85,7 @@ namespace BannerlordVR.VR.Physics
                 return false;
             sbyte head = agent.Monster != null ? agent.Monster.HeadLookDirectionBoneIndex : (sbyte)-1;
             if (head < 0 || head >= body.Skeleton.GetBoneCount()) return false;
-            MatrixFrame bone = body.Frame.TransformToParent(body.Skeleton.GetBoneEntitialFrameWithIndex(head));
+            MatrixFrame bone = body.Frame.TransformToParent(body.Skeleton.SafeGetBoneEntitialFrameWithIndex(head));
             // BannerlordVR's head sphere sits 0.1 m over the head bone, at the eyes.
             Vec3 d = at.Value - (bone.origin + new Vec3(0, 0, .1f));
             Vec2 flat = d.AsVec2, look = agent.LookDirection.AsVec2;
@@ -142,6 +142,6 @@ namespace BannerlordVR.VR.Physics
         public static bool Lethal(BoneBodyPartType part) =>
             part == BoneBodyPartType.Head || part == BoneBodyPartType.Neck || part == BoneBodyPartType.Chest || part == BoneBodyPartType.Abdomen;
 
-        public static bool Hand(EnemyBody body, sbyte bone) => (body.Skeleton.GetBoneName(bone) ?? "").EndsWith("hand");
+        public static bool Hand(EnemyBody body, sbyte bone) => (body.Skeleton.SafeGetBoneName(bone) ?? "").EndsWith("hand");
     }
 }

@@ -31,7 +31,7 @@ namespace BannerlordVR.VR.Physics
                 if (mission == null || skeleton == null || bone < 0 || !InteractionMath.IsFinite(world)) return;
                 if (mission != _mission) { Flows.Clear(); _mission = mission; }
                 if (Flows.Count >= MaxFlows) Flows.RemoveAt(0);
-                MatrixFrame frame = agent.AgentVisuals.GetGlobalFrame().TransformToParent(skeleton.GetBoneEntitialFrameWithIndex(bone));
+                MatrixFrame frame = agent.AgentVisuals.GetGlobalFrame().TransformToParent(skeleton.SafeGetBoneEntitialFrameWithIndex(bone));
                 Vec3 local = frame.TransformToLocalNonOrthogonal(world);
                 if (!InteractionMath.IsFinite(local)) return;
                 float now = mission.CurrentTime;
@@ -58,7 +58,7 @@ namespace BannerlordVR.VR.Physics
                 Flows[i] = flow;
                 try
                 {
-                    MatrixFrame frame = flow.Agent.AgentVisuals.GetGlobalFrame().TransformToParent(skeleton.GetBoneEntitialFrameWithIndex(flow.Bone));
+                    MatrixFrame frame = flow.Agent.AgentVisuals.GetGlobalFrame().TransformToParent(skeleton.SafeGetBoneEntitialFrameWithIndex(flow.Bone));
                     BloodFx.Burst(BloodFx.Kind.Flow, frame.TransformToParent(flow.Local), -Vec3.Up);
                 }
                 catch (Exception) { Flows.RemoveAt(i); }
