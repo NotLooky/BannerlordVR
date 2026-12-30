@@ -6,6 +6,7 @@
 #include "bvr_config.h"
 #include "bvr_log.h"
 #include "d3d_hooks.h"
+#include "gpu_vendor.h"
 
 #include <atomic>
 #include <math.h>
@@ -234,7 +235,9 @@ void main(uint3 grid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             float3 bp = r.bind;
             pos = bp * rest + Xf(j, bp) * r.w.x + Xf(j + 1, bp) * r.w.y + Xf(j + 2, bp) * r.w.z;
             nrm = nrm * rest + Rf(j, nrm) * r.w.x + Rf(j + 1, nrm) * r.w.y + Rf(j + 2, nrm) * r.w.z;
-            tan = tan * rest + Rf(j, tan) * r.w.x + Rf(j + 1, tan) * r.w.y + Rf(j + 2, tan) * r.w.z;
+            #ifndef AMD_SKIP_FINGER_TANGENT
+                tan = tan * rest + Rf(j, tan) * r.w.x + Rf(j + 1, tan) * r.w.y + Rf(j + 2, tan) * r.w.z;
+            #endif
         }
 
         uint bi = g_bone_index.Load(((uint)info.bone_index_offset_ + v) * 4);
@@ -328,13 +331,24 @@ thread_local bool          t_in = false;
 std::atomic<int32_t> g_hitCount[kFingerPieces];
 std::atomic<int32_t> g_seen{0};
 
-ID3DBlob* compile(const char* entry, bool find)
+ID3DBlob* compile(const char* entry, bool find, bool amd = false)
 {
-    const D3D_SHADER_MACRO defs[] = { { "FIND", "1" }, { nullptr, nullptr } };
+    const D3D_SHADER_MACRO defs[] = {
+        { "FIND", "1" }, { nullptr, nullptr }
+    };
+
+    const D3D_SHADER_MACRO amdDefs[] = {
+        { "AMD_SKIP_FINGER_TANGENT", "1" }, { nullptr, nullptr }
+    };
+
     ID3DBlob* code = nullptr;
     ID3DBlob* err = nullptr;
-    HRESULT hr = D3DCompile(kFingerCs, strlen(kFingerCs), "bvr_finger_skin", find ? defs : nullptr, nullptr, entry, "cs_5_0",
-                            D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err);
+
+    HRESULT hr = D3DCompile(
+        kFingerCs, strlen(kFingerCs), "bvr_finger_skin",
+        find ? defs : (amd ? amdDefs : nullptr),
+        nullptr, entry, "cs_5_0",
+        D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err);
     if (FAILED(hr) || code == nullptr)
     {
         BVR_ERR("TEST 870 finger joints: shader '%s' compile failed (0x%08X) %s", entry, hr,
@@ -353,6 +367,7 @@ ID3DBlob* compile(const char* entry, bool find)
 std::once_flag       g_compileOnce;
 std::atomic<int>     g_compiled{0};   /* 0 running, 1 done, -1 failed */
 ID3DBlob*            g_blobMain = nullptr;
+ID3DBlob*            g_blobMainAmd = nullptr;
 ID3DBlob*            g_blobFind = nullptr;
 ULONGLONG            g_compileMs = 0;
 
@@ -362,6 +377,7 @@ void start_compile()
         std::thread([] {
             const ULONGLONG t0 = GetTickCount64();
             g_blobMain = compile("main", false);
+            g_blobMainAmd = compile("main", false, true);
             g_blobFind = compile("find", true);
             g_compileMs = GetTickCount64() - t0;
             g_compiled.store(g_blobMain != nullptr && g_blobFind != nullptr ? 1 : -1, std::memory_order_release);
@@ -411,8 +427,27 @@ bool prepare(ID3D11Device* dev)
     if (g_compiled.load(std::memory_order_acquire) == 0)
         return false;   /* still compiling: the hands go unbent a moment, the frame does not wait */
 
-    g_cs = create(dev, g_blobMain);
+    const GpuVendor vendor = get_gpu_vendor(dev);
+    const UINT vendorId = static_cast<UINT>(vendor);
+    const bool amd = vendor == GpuVendor::AMD;
+
+    g_cs = create(dev, amd ? g_blobMainAmd : g_blobMain);
     g_find = create(dev, g_blobFind);
+
+    if (g_blobMain)
+    {
+        g_blobMain->Release();
+        g_blobMain = nullptr;
+    }
+
+    if (g_blobMainAmd)
+    {
+        g_blobMainAmd->Release();
+        g_blobMainAmd = nullptr;
+    }
+
+    BVR_INFO("Finger skinning: GPU vendor 0x%04X, AMD tangent workaround %s.",
+            vendorId, amd ? "ON" : "OFF");
 
     D3D11_BUFFER_DESC bd = {};
     bd.ByteWidth = (sizeof(OursCb) + 15) & ~15u;
