@@ -14,6 +14,7 @@
 #include "xr_context.h"
 #include "ngx_hook.h"
 #include "ui_supersample.h"
+#include "gpu_vendor.h"
 
 #include <d3d11_1.h>
 
@@ -8367,32 +8368,23 @@ bool vp_install_hooks(ID3D11DeviceContext* context)
     g_maxCbBytes = static_cast<uint32_t>(config_float("vp_max_cb_bytes", 65536.0f));
 
     {
-        UINT vendor = 0;
         ID3D11Device* dev = nullptr;
         context->GetDevice(&dev);
-        IDXGIDevice* dxgiDev = nullptr;
-        if (dev != nullptr &&
-            SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgiDev))))
-        {
-            IDXGIAdapter* adapter = nullptr;
-            DXGI_ADAPTER_DESC desc = {};
-            if (SUCCEEDED(dxgiDev->GetAdapter(&adapter)) && SUCCEEDED(adapter->GetDesc(&desc)))
-                vendor = desc.VendorId;
-            if (adapter != nullptr)
-                adapter->Release();
-            dxgiDev->Release();
-        }
+
+        const GpuVendor vendor = get_gpu_vendor(dev);
+
         if (dev != nullptr)
             dev->Release();
 
         const float want = config_float("vp_map_shadow", -1.0f);
-        g_mapShadow = want > 0.0f || (want < 0.0f && vendor == 0x1002);
+        g_mapShadow = want > 0.0f || (want < 0.0f && vendor == GpuVendor::AMD);
+
         BVR_INFO("Constant-buffer map shadow %s (vendor 0x%04X, vp_map_shadow %.0f): %s",
-                 g_mapShadow ? "ON" : "off", vendor, want,
-                 g_mapShadow ? "the engine writes into cached memory of ours and it is "
-                               "copied to the driver at Unmap, so nothing here reads "
-                               "write-combined memory."
-                             : "scanning reads the driver's mapped memory directly.");
+                g_mapShadow ? "ON" : "off", static_cast<UINT>(vendor), want,
+                g_mapShadow ? "the engine writes into cached memory of ours and it is "
+                            "copied to the driver at Unmap, so nothing here reads "
+                            "write-combined memory."
+                            : "scanning reads the driver's mapped memory directly.");
     }
 
     hook_context(context, "ID3D11DeviceContext(immediate)", false);
